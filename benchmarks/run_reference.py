@@ -37,13 +37,8 @@ def grid_input(side, queries, warmups, samples):
     return num_nodes, len(edges), "\n".join(lines) + "\n"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--reference", type=Path, default=BENCHMARK_DIR.parent.parent / "pcst_fast"
-    )
-    args = parser.parse_args()
-    reference = args.reference.resolve()
+def checked_reference(path):
+    reference = path.resolve()
 
     def reference_git(*command):
         return subprocess.check_output(
@@ -51,11 +46,24 @@ def main():
         ).strip()
 
     if not (reference / "src" / "pcst_fast.cc").is_file():
-        parser.error(f"pcst_fast source checkout not found at {reference}")
+        raise ValueError(f"pcst_fast source checkout not found at {reference}")
     if reference_git("rev-parse", "HEAD") != REFERENCE_COMMIT:
-        parser.error(f"the reference checkout must be at {REFERENCE_COMMIT}")
+        raise ValueError(f"the reference checkout must be at {REFERENCE_COMMIT}")
     if reference_git("status", "--porcelain", "--untracked-files=no"):
-        parser.error("the reference checkout has changes to tracked files")
+        raise ValueError("the reference checkout has changes to tracked files")
+    return reference
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--reference", type=Path, default=BENCHMARK_DIR.parent.parent / "pcst_fast"
+    )
+    args = parser.parse_args()
+    try:
+        reference = checked_reference(args.reference)
+    except ValueError as error:
+        parser.error(str(error))
 
     compiler = os.environ.get("CXX", "c++")
     compiler_version = subprocess.check_output([compiler, "--version"], text=True)

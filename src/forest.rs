@@ -2,6 +2,10 @@ use std::{fmt, sync::Arc};
 
 use crate::Graph;
 
+mod pruning;
+
+pub use pruning::{PruneError, strong_prune};
+
 /// A selection of vertices and edges from one graph, with no cycles.
 ///
 /// The selected vertex IDs include singleton trees. Edge IDs refer to the

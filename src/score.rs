@@ -8,19 +8,12 @@ use crate::Forest;
 /// nonnegative. The caller can reuse a forest to evaluate other prize vectors.
 pub fn score(forest: &Forest, prizes: &[f64]) -> Result<f64, ScoreError> {
     let graph = forest.graph();
-    if prizes.len() != graph.num_nodes() {
-        return Err(ScoreError::LengthMismatch {
-            num_nodes: graph.num_nodes(),
-            num_prizes: prizes.len(),
-        });
-    }
+    check_prize_count(graph.num_nodes(), prizes.len())?;
 
     let mut remaining_selected = forest.node_indices();
     let mut omitted_prizes = 0.0;
     for (node_index, &prize) in prizes.iter().enumerate() {
-        if !prize.is_finite() || prize < 0.0 {
-            return Err(ScoreError::InvalidPrize { node_index, prize });
-        }
+        check_prize(node_index, prize)?;
         if remaining_selected.first() == Some(&node_index) {
             remaining_selected = &remaining_selected[1..];
         } else {
@@ -38,6 +31,25 @@ pub fn score(forest: &Forest, prizes: &[f64]) -> Result<f64, ScoreError> {
         Ok(objective)
     } else {
         Err(ScoreError::ObjectiveOverflow)
+    }
+}
+
+pub(crate) fn check_prize_count(num_nodes: usize, num_prizes: usize) -> Result<(), ScoreError> {
+    if num_nodes == num_prizes {
+        Ok(())
+    } else {
+        Err(ScoreError::LengthMismatch {
+            num_nodes,
+            num_prizes,
+        })
+    }
+}
+
+pub(crate) fn check_prize(node_index: usize, prize: f64) -> Result<(), ScoreError> {
+    if prize.is_finite() && prize >= 0.0 {
+        Ok(())
+    } else {
+        Err(ScoreError::InvalidPrize { node_index, prize })
     }
 }
 
