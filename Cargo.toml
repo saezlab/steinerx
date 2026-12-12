@@ -1,0 +1,6 @@
+[package]
+name = "steinerx"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Graph construction routines for use inside other algorithms"
