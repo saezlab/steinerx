@@ -22,6 +22,7 @@ SteinerX is an early experimental research library. Its API and internals are pr
   - `pixi run test-rust-core` (compiles and runs the zero-dependency Rust core tests directly with `rustc`, useful in offline/sandboxed environments when workspace `crates/steinerx-py` dependencies are not cached)
   - `pixi run develop` / `pixi run test-py` (builds the PyO3 extension with `maturin` and runs `pytest`)
   - `pixi run fmt-check`, `pixi run clippy`, `pixi run verify-parity`, `pixi run bench-full`
+  - `pixi run -e bench bench-scalability --preset quick --plot` / `pixi run -e bench plot-scalability --latest` (optional `bench` environment with `matplotlib-base` and `scipy`)
 
 ## Validation and packaging
 

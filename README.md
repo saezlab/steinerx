@@ -35,6 +35,10 @@ pixi run test-py
 pixi run build-wheel
 pixi run verify-parity
 pixi run bench-full
+
+# Optional scalability benchmarks & plots (matplotlib + scipy in dedicated bench env):
+pixi install -e bench
+pixi run -e bench bench-scalability --preset quick --plot
 ```
 
 ## Benchmarks and parity

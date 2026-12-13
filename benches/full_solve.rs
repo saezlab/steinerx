@@ -1,6 +1,7 @@
 use std::{
+    fs::File,
     hint::black_box,
-    io::{self, Read},
+    io::{self, BufReader, Read},
     sync::Arc,
     time::Instant,
 };
@@ -100,74 +101,185 @@ fn solve_once(
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if !args.iter().any(|a| a == "--bench") {
-        return;
-    }
+struct WorkloadCase {
+    name: String,
+    num_nodes: usize,
+    num_edges: usize,
+    num_queries: usize,
+    warmups: usize,
+    samples: usize,
+    root: isize,
+    num_trees: usize,
+    input_pruning: Pruning,
+    endpoints: Vec<[usize; 2]>,
+    costs: Vec<f64>,
+    prize_vectors: Vec<Vec<f64>>,
+}
 
-    let mut cli_pruning: Option<Pruning> = None;
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--pruning" {
-            i += 1;
-            let val = args.get(i).expect("missing value for --pruning");
-            cli_pruning = Some(Pruning::parse(val).expect("unsupported pruning mode"));
+fn read_u32_le<R: Read>(reader: &mut R) -> u32 {
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .expect("unexpected EOF reading u32");
+    u32::from_le_bytes(buf)
+}
+
+fn read_i32_le<R: Read>(reader: &mut R) -> i32 {
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .expect("unexpected EOF reading i32");
+    i32::from_le_bytes(buf)
+}
+
+fn read_f64_vec_le<R: Read>(reader: &mut R, len: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(len);
+    const CHUNK: usize = 4096;
+    let mut buf = vec![0u8; CHUNK * 8];
+    let mut remaining = len;
+    while remaining > 0 {
+        let count = remaining.min(CHUNK);
+        let slice = &mut buf[..count * 8];
+        reader
+            .read_exact(slice)
+            .expect("unexpected EOF reading f64 array");
+        for chunk in slice.as_chunks::<8>().0 {
+            out.push(f64::from_le_bytes(*chunk));
         }
-        i += 1;
+        remaining -= count;
     }
+    out
+}
 
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input).unwrap();
-    let mut tokens = input.split_whitespace();
+fn read_case_binary<R: Read>(reader: &mut R) -> WorkloadCase {
+    let name_len = read_u32_le(reader) as usize;
+    let mut name_bytes = vec![0u8; name_len];
+    reader
+        .read_exact(&mut name_bytes)
+        .expect("unexpected EOF reading name");
+    let name = String::from_utf8(name_bytes).expect("invalid UTF-8 workload name");
 
-    let num_cases: usize = tokens
-        .next()
-        .expect("missing num_cases")
-        .parse()
-        .expect("invalid num_cases");
+    let num_nodes = read_u32_le(reader) as usize;
+    let num_edges = read_u32_le(reader) as usize;
+    let num_queries = read_u32_le(reader) as usize;
+    let warmups = read_u32_le(reader) as usize;
+    let samples = read_u32_le(reader) as usize;
+    let root = read_i32_le(reader) as isize;
+    let num_trees = read_u32_le(reader) as usize;
+    let pruning_code = read_u32_le(reader);
+    let input_pruning = match pruning_code {
+        0 => Pruning::Strong,
+        1 => Pruning::Gw,
+        _ => panic!("invalid binary pruning code {pruning_code}"),
+    };
 
-    println!(
-        "workload,pruning,nodes,edges,prize_vectors,root,num_trees,warmups,samples,\
-         graph_prep_ns,cold_median_ns,median_ns,p95_ns,repeated_throughput_qps,\
-         peak_rss_kb,node_count,edge_count,component_count,has_required_node,objective"
-    );
-
-    for _ in 0..num_cases {
-        let name = tokens.next().expect("missing workload name");
-        let num_nodes: usize = tokens.next().unwrap().parse().unwrap();
-        let num_edges: usize = tokens.next().unwrap().parse().unwrap();
-        let num_queries: usize = tokens.next().unwrap().parse().unwrap();
-        let warmups: usize = tokens.next().unwrap().parse().unwrap();
-        let samples: usize = tokens.next().unwrap().parse().unwrap();
-        let root: isize = tokens.next().unwrap().parse().unwrap();
-        let num_trees: usize = tokens.next().unwrap().parse().unwrap();
-        let input_pruning = Pruning::parse(tokens.next().unwrap()).expect("invalid pruning mode");
-        let pruning = cli_pruning.unwrap_or(input_pruning);
-
-        let mut endpoints = Vec::with_capacity(num_edges);
-        let mut costs = Vec::with_capacity(num_edges);
-        for _ in 0..num_edges {
-            let u: usize = tokens.next().unwrap().parse().unwrap();
-            let v: usize = tokens.next().unwrap().parse().unwrap();
-            let c: f64 = tokens.next().unwrap().parse().unwrap();
+    let mut endpoints = Vec::with_capacity(num_edges);
+    const EDGE_CHUNK: usize = 4096;
+    let mut edge_buf = vec![0u8; EDGE_CHUNK * 8];
+    let mut remaining_edges = num_edges;
+    while remaining_edges > 0 {
+        let count = remaining_edges.min(EDGE_CHUNK);
+        let slice = &mut edge_buf[..count * 8];
+        reader
+            .read_exact(slice)
+            .expect("unexpected EOF reading edges");
+        for chunk in slice.as_chunks::<8>().0 {
+            let u = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) as usize;
+            let v = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
             endpoints.push([u, v]);
-            costs.push(c);
         }
+        remaining_edges -= count;
+    }
 
-        let mut prize_vectors = Vec::with_capacity(num_queries);
-        for _ in 0..num_queries {
-            let mut prizes = Vec::with_capacity(num_nodes);
-            for _ in 0..num_nodes {
-                prizes.push(tokens.next().unwrap().parse().unwrap());
-            }
-            prize_vectors.push(prizes);
+    let costs = read_f64_vec_le(reader, num_edges);
+    let mut prize_vectors = Vec::with_capacity(num_queries);
+    for _ in 0..num_queries {
+        prize_vectors.push(read_f64_vec_le(reader, num_nodes));
+    }
+
+    WorkloadCase {
+        name,
+        num_nodes,
+        num_edges,
+        num_queries,
+        warmups,
+        samples,
+        root,
+        num_trees,
+        input_pruning,
+        endpoints,
+        costs,
+        prize_vectors,
+    }
+}
+
+fn read_case_text<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> WorkloadCase {
+    let name = tokens.next().expect("missing workload name").to_string();
+    let num_nodes: usize = tokens.next().unwrap().parse().unwrap();
+    let num_edges: usize = tokens.next().unwrap().parse().unwrap();
+    let num_queries: usize = tokens.next().unwrap().parse().unwrap();
+    let warmups: usize = tokens.next().unwrap().parse().unwrap();
+    let samples: usize = tokens.next().unwrap().parse().unwrap();
+    let root: isize = tokens.next().unwrap().parse().unwrap();
+    let num_trees: usize = tokens.next().unwrap().parse().unwrap();
+    let input_pruning = Pruning::parse(tokens.next().unwrap()).expect("invalid pruning mode");
+
+    let mut endpoints = Vec::with_capacity(num_edges);
+    let mut costs = Vec::with_capacity(num_edges);
+    for _ in 0..num_edges {
+        let u: usize = tokens.next().unwrap().parse().unwrap();
+        let v: usize = tokens.next().unwrap().parse().unwrap();
+        let c: f64 = tokens.next().unwrap().parse().unwrap();
+        endpoints.push([u, v]);
+        costs.push(c);
+    }
+
+    let mut prize_vectors = Vec::with_capacity(num_queries);
+    for _ in 0..num_queries {
+        let mut prizes = Vec::with_capacity(num_nodes);
+        for _ in 0..num_nodes {
+            prizes.push(tokens.next().unwrap().parse().unwrap());
         }
+        prize_vectors.push(prizes);
+    }
 
-        // Measure Graph::new prep time separately.
-        let prep_samples = 5usize;
-        let mut prep_times = Vec::with_capacity(prep_samples);
-        for _ in 0..prep_samples {
+    WorkloadCase {
+        name,
+        num_nodes,
+        num_edges,
+        num_queries,
+        warmups,
+        samples,
+        root,
+        num_trees,
+        input_pruning,
+        endpoints,
+        costs,
+        prize_vectors,
+    }
+}
+
+fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usize) {
+    let WorkloadCase {
+        name,
+        num_nodes,
+        num_edges,
+        num_queries,
+        warmups,
+        samples,
+        root,
+        num_trees,
+        input_pruning,
+        endpoints,
+        costs,
+        prize_vectors,
+    } = case;
+    let pruning = cli_pruning.unwrap_or(input_pruning);
+
+    // Measure Graph::new prep time and cold single-solve latency when requested.
+    let (graph_prep_ns, cold_median_ns) = if cold_samples > 0 {
+        let mut prep_times = Vec::with_capacity(cold_samples);
+        for _ in 0..cold_samples {
             let ep = endpoints.clone();
             let cs = costs.clone();
             let start = Instant::now();
@@ -176,10 +288,8 @@ fn main() {
             drop(g);
         }
         prep_times.sort_unstable();
-        let graph_prep_ns = prep_times[prep_samples / 2];
+        let prep_med = prep_times[cold_samples / 2];
 
-        // Measure cold single-solve latency (Graph::new + solve on query 0 + drop).
-        let cold_samples = 5usize;
         let mut cold_times = Vec::with_capacity(cold_samples);
         for _ in 0..cold_samples {
             let ep = endpoints.clone();
@@ -194,69 +304,138 @@ fn main() {
             cold_times.push(start.elapsed().as_nanos() as u64);
         }
         cold_times.sort_unstable();
-        let cold_median_ns = cold_times[cold_samples / 2];
+        (prep_med, cold_times[cold_samples / 2])
+    } else {
+        (0u64, 0u64)
+    };
 
-        // Build shared Arc<Graph> once and measure warm / repeated solves.
-        let graph = Arc::new(Graph::new(num_nodes, endpoints, costs).unwrap());
-        let mut timings_ns = Vec::with_capacity(samples);
-        let mut total_ns: u128 = 0;
-        let mut q0_result: Option<(Forest, f64)> = None;
+    // Build shared Arc<Graph> once and measure warm / repeated solves.
+    let graph = Arc::new(Graph::new(num_nodes, endpoints, costs).unwrap());
+    let mut timings_ns = Vec::with_capacity(samples);
+    let mut total_ns: u128 = 0;
+    let mut q0_result: Option<(Forest, f64)> = None;
 
-        for iter in 0..(warmups + samples) {
-            let q = iter % num_queries;
-            let prizes = prize_vectors[q].clone();
-            let g = Arc::clone(&graph);
-            let save_q0 = iter >= warmups && q == 0 && q0_result.is_none();
-            let start = Instant::now();
-            let result = black_box(solve_once(g, prizes, root, num_trees, pruning));
-            if !save_q0 {
-                drop(result);
-                let elapsed = start.elapsed().as_nanos();
-                if iter >= warmups {
-                    timings_ns.push(elapsed as u64);
-                    total_ns += elapsed;
-                }
-            } else {
-                let elapsed = start.elapsed().as_nanos();
+    for iter in 0..(warmups + samples) {
+        let q = iter % num_queries;
+        let prizes = prize_vectors[q].clone();
+        let g = Arc::clone(&graph);
+        let save_q0 = iter >= warmups && q == 0 && q0_result.is_none();
+        let start = Instant::now();
+        let result = black_box(solve_once(g, prizes, root, num_trees, pruning));
+        if !save_q0 {
+            drop(result);
+            let elapsed = start.elapsed().as_nanos();
+            if iter >= warmups {
                 timings_ns.push(elapsed as u64);
                 total_ns += elapsed;
-                q0_result = Some(result);
             }
+        } else {
+            let elapsed = start.elapsed().as_nanos();
+            timings_ns.push(elapsed as u64);
+            total_ns += elapsed;
+            q0_result = Some(result);
         }
+    }
 
-        let (feas_forest, objective) = q0_result.unwrap_or_else(|| {
-            solve_once(
-                Arc::clone(&graph),
-                prize_vectors[0].clone(),
-                root,
-                num_trees,
-                pruning,
-            )
-        });
-        let node_count = feas_forest.node_indices().len();
-        let edge_count = feas_forest.edge_indices().len();
-        let component_count = feas_forest.num_components();
-        let has_required_node = if root >= 0 {
-            feas_forest.node_indices().contains(&(root as usize))
-        } else {
-            true
-        };
+    let (feas_forest, objective) = q0_result.unwrap_or_else(|| {
+        solve_once(
+            Arc::clone(&graph),
+            prize_vectors[0].clone(),
+            root,
+            num_trees,
+            pruning,
+        )
+    });
+    let node_count = feas_forest.node_indices().len();
+    let edge_count = feas_forest.edge_indices().len();
+    let component_count = feas_forest.num_components();
+    let has_required_node = if root >= 0 {
+        feas_forest.node_indices().contains(&(root as usize))
+    } else {
+        true
+    };
 
-        let peak_rss_kb = get_peak_rss_kb();
-        timings_ns.sort_unstable();
-        let median_ns = timings_ns[samples / 2];
-        let p95_ns = timings_ns[(95 * samples).div_ceil(100) - 1];
-        let throughput_qps = if total_ns > 0 {
-            (samples as f64) * 1e9 / (total_ns as f64)
-        } else {
-            0.0
-        };
+    let peak_rss_kb = get_peak_rss_kb();
+    timings_ns.sort_unstable();
+    let median_ns = timings_ns[samples / 2];
+    let p95_ns = timings_ns[(95 * samples).div_ceil(100) - 1];
+    let throughput_qps = if total_ns > 0 {
+        (samples as f64) * 1e9 / (total_ns as f64)
+    } else {
+        0.0
+    };
 
-        println!(
-            "{name},{},{num_nodes},{num_edges},{num_queries},{root},{num_trees},{warmups},{samples},\
-             {graph_prep_ns},{cold_median_ns},{median_ns},{p95_ns},{throughput_qps:.10},\
-             {peak_rss_kb},{node_count},{edge_count},{component_count},{has_required_node},{objective}",
-            pruning.as_str()
-        );
+    println!(
+        "{name},{},{num_nodes},{num_edges},{num_queries},{root},{num_trees},{warmups},{samples},\
+         {graph_prep_ns},{cold_median_ns},{median_ns},{p95_ns},{throughput_qps:.10},\
+         {peak_rss_kb},{node_count},{edge_count},{component_count},{has_required_node},{objective}",
+        pruning.as_str()
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--bench") {
+        return;
+    }
+
+    let mut cli_pruning: Option<Pruning> = None;
+    let mut input_bin: Option<String> = None;
+    let mut cold_samples: usize = 5;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--pruning" {
+            i += 1;
+            let val = args.get(i).expect("missing value for --pruning");
+            cli_pruning = Some(Pruning::parse(val).expect("unsupported pruning mode"));
+        } else if args[i] == "--input-bin" {
+            i += 1;
+            let val = args.get(i).expect("missing value for --input-bin");
+            input_bin = Some(val.clone());
+        } else if args[i] == "--cold-samples" {
+            i += 1;
+            let val = args.get(i).expect("missing value for --cold-samples");
+            cold_samples = val.parse().expect("invalid --cold-samples value");
+        }
+        i += 1;
+    }
+
+    println!(
+        "workload,pruning,nodes,edges,prize_vectors,root,num_trees,warmups,samples,\
+         graph_prep_ns,cold_median_ns,median_ns,p95_ns,repeated_throughput_qps,\
+         peak_rss_kb,node_count,edge_count,component_count,has_required_node,objective"
+    );
+
+    if let Some(path) = input_bin {
+        let file = File::open(&path).expect("failed to open binary fixture");
+        let mut reader = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        reader
+            .read_exact(&mut magic)
+            .expect("failed to read binary magic");
+        assert_eq!(&magic, b"SXBENCH1", "invalid binary fixture magic");
+        let num_cases = read_u32_le(&mut reader) as usize;
+        for c in 0..num_cases {
+            let case = read_case_binary(&mut reader);
+            if c + 1 == num_cases {
+                drop(reader);
+                run_case(case, cli_pruning, cold_samples);
+                return;
+            }
+            run_case(case, cli_pruning, cold_samples);
+        }
+    } else {
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input).unwrap();
+        let mut tokens = input.split_whitespace();
+        let num_cases: usize = tokens
+            .next()
+            .expect("missing num_cases")
+            .parse()
+            .expect("invalid num_cases");
+        for _ in 0..num_cases {
+            let case = read_case_text(&mut tokens);
+            run_case(case, cli_pruning, cold_samples);
+        }
     }
 }

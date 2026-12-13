@@ -2,6 +2,42 @@
 
 Correctness tests answer whether a result satisfies the problem and has the expected objective. Run those with `cargo test` as the Rust core takes shape. Benchmarks report performance from optimized builds and run separately. [Cargo test documentation](https://doc.rust-lang.org/cargo/commands/cargo-test.html) · [Cargo bench documentation](https://doc.rust-lang.org/cargo/commands/cargo-bench.html)
 
+## Reproducible scalability benchmarks and plots
+
+The scalability suite decouples measurement (`benchmarks/run_scalability.py`) from figure rendering (`benchmarks/plot_scalability.py`) and uses an optional Pixi `bench` environment (`matplotlib-base` + `scipy`) pinned in `pixi.lock`:
+
+```bash
+# Install the optional bench environment (matplotlib + scipy) once:
+pixi install -e bench
+
+# Quick preset (~2 min, n up to 65k, 3 alternating runs, native + Python API + plots):
+pixi run -e bench bench-scalability --preset quick --plot
+
+# Full publication preset (n up to 131k, 5 alternating runs):
+pixi run -e bench bench-scalability --preset full --plot
+
+# Re-render plots from the latest saved run in <2s without re-benchmarking:
+pixi run -e bench plot-scalability --latest
+```
+
+Optional CLI flags for `run_scalability.py`:
+
+- `--suites size,density,sparsity,modes,repeated` (or `all`) to select specific sweeps
+- `--runs N` to override the alternating-run count
+- `--seed S` to change the base PCG64 seed
+- `--no-python` to measure native C++ vs Rust only
+- `--output-dir PATH` to pick a custom artifact directory (defaults to gitignored `benchmarks/results/<preset>_<timestamp>/`)
+
+Each run writes `metadata.json` (git commits for SteinerX and `pcst_fast`, `rustc -Vv`, C++ compiler/flags, CPU/OS, library versions, seed, and parity status), `results.jsonl` (raw per-run timings and peak RSS), `summary.json` (medians, IQRs, and speedups), and five figures in `figures/` (both 300 DPI `.png` and `.svg`):
+
+1. `fig1_size_scaling`: Log-log runtime vs edges $m$ (with $O(m \log n)$ slope guide) and speedup ratio across **2D Grid**, **Barabási–Albert**, **Erdős–Rényi**, and **2D Geometric k-NN**.
+2. `fig2_memory_scaling`: Peak RSS (MB) scaling across all four topologies (native C++, native Rust, and Python NumPy).
+3. `fig3_density_and_sparsity`: Edge-density sensitivity ($\bar{d} \in \{3, 6, 12, 24, 48\}$) and terminal-sparsity sweep (sparse GraphRAG 5 terminals → dense) across `strong` and `gw` pruning.
+4. `fig4_repeated_queries`: Cumulative wall time and speedup over $Q = 1 \dots 32/64$ queries on a shared graph, comparing native C++ `pcst_fast` against SteinerX Rust, Python NumPy, and Python Labeled (plus Python `pcst_fast` automatically when importable).
+5. `fig5_modes_summary`: Speedup across problem constraints (`unrooted`, `rooted`, `4-tree forest`, `16-tree forest`) and pruning modes (`strong`, `gw`).
+
+Both native drivers (`full_solve_cpp_driver.cc` and `benches/full_solve.rs`) accept compact `SXBENCH1` binary fixtures (`--input-bin`) so large graphs load without text-parse overhead or inflated peak RSS, and every continuous-weight measurement asserts 100% exact node/edge/objective parity against `pcst_fast`.
+
 ## Compare full solves on identical workloads
 
 ```bash

@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -136,7 +138,136 @@ PCSTFast::PruningMethod parse_pruning(const std::string& mode) {
 }
 
 void print_usage(const char* prog) {
-    std::cerr << "Usage: " << prog << " [--pruning strong|gw] [--format csv|json]\n";
+    std::cerr << "Usage: " << prog
+              << " [--pruning strong|gw] [--format csv|json] [--input-bin PATH]\n";
+}
+
+struct WorkloadCase {
+    std::string name;
+    std::string pruning_name;
+    int num_nodes = 0;
+    int num_edges = 0;
+    int num_queries = 0;
+    int warmups = 0;
+    int samples = 0;
+    int root = -1;
+    int num_trees = 1;
+    std::vector<std::pair<int, int>> edges;
+    std::vector<double> costs;
+    std::vector<std::vector<double>> prize_vectors;
+};
+
+template <typename T>
+bool read_pod(std::istream& in, T& out) {
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(&out), sizeof(T)));
+}
+
+bool read_case_text(std::istream& in, WorkloadCase& out) {
+    if (!(in >> out.name >> out.num_nodes >> out.num_edges >> out.num_queries >> out.warmups
+             >> out.samples >> out.root >> out.num_trees >> out.pruning_name)) {
+        std::cerr << "Invalid workload header\n";
+        return false;
+    }
+    if (out.num_nodes < 1 || out.num_edges < 0 || out.num_queries < 1 || out.warmups < 0 ||
+        out.samples < 1 || out.root < -1 || out.root >= out.num_nodes || out.num_trees < 1 ||
+        out.num_trees > out.num_nodes) {
+        std::cerr << "Out-of-range workload parameters for " << out.name << '\n';
+        return false;
+    }
+    out.edges.resize(out.num_edges);
+    out.costs.resize(out.num_edges);
+    for (int i = 0; i < out.num_edges; ++i) {
+        if (!(in >> out.edges[i].first >> out.edges[i].second >> out.costs[i])) {
+            std::cerr << "Incomplete edge list for " << out.name << '\n';
+            return false;
+        }
+    }
+    out.prize_vectors.assign(out.num_queries, std::vector<double>(out.num_nodes));
+    for (auto& prizes : out.prize_vectors) {
+        for (auto& prize : prizes) {
+            if (!(in >> prize)) {
+                std::cerr << "Incomplete prize vector for " << out.name << '\n';
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool read_case_binary(std::istream& in, WorkloadCase& out) {
+    uint32_t name_len = 0;
+    if (!read_pod(in, name_len)) {
+        std::cerr << "Incomplete binary workload name length\n";
+        return false;
+    }
+    out.name.resize(name_len);
+    if (name_len > 0 && !in.read(&out.name[0], name_len)) {
+        std::cerr << "Incomplete binary workload name\n";
+        return false;
+    }
+    uint32_t u_nodes = 0, u_edges = 0, u_queries = 0, u_warmups = 0, u_samples = 0;
+    int32_t i_root = -1;
+    uint32_t u_trees = 1, u_pruning = 0;
+    if (!read_pod(in, u_nodes) || !read_pod(in, u_edges) || !read_pod(in, u_queries) ||
+        !read_pod(in, u_warmups) || !read_pod(in, u_samples) || !read_pod(in, i_root) ||
+        !read_pod(in, u_trees) || !read_pod(in, u_pruning)) {
+        std::cerr << "Incomplete binary workload header for " << out.name << '\n';
+        return false;
+    }
+    out.num_nodes = static_cast<int>(u_nodes);
+    out.num_edges = static_cast<int>(u_edges);
+    out.num_queries = static_cast<int>(u_queries);
+    out.warmups = static_cast<int>(u_warmups);
+    out.samples = static_cast<int>(u_samples);
+    out.root = static_cast<int>(i_root);
+    out.num_trees = static_cast<int>(u_trees);
+    out.pruning_name = (u_pruning == 0) ? "strong" : (u_pruning == 1 ? "gw" : "unknown");
+
+    if (out.num_nodes < 1 || out.num_edges < 0 || out.num_queries < 1 || out.warmups < 0 ||
+        out.samples < 1 || out.root < -1 || out.root >= out.num_nodes || out.num_trees < 1 ||
+        out.num_trees > out.num_nodes) {
+        std::cerr << "Out-of-range binary workload parameters for " << out.name << '\n';
+        return false;
+    }
+
+    out.edges.resize(out.num_edges);
+    constexpr size_t kChunkEdges = 8192;
+    std::vector<uint32_t> chunk(kChunkEdges * 2);
+    size_t read_edges = 0;
+    while (read_edges < static_cast<size_t>(out.num_edges)) {
+        const size_t batch =
+            std::min(kChunkEdges, static_cast<size_t>(out.num_edges) - read_edges);
+        if (!in.read(reinterpret_cast<char*>(chunk.data()),
+                     static_cast<std::streamsize>(batch * 2 * sizeof(uint32_t)))) {
+            std::cerr << "Incomplete binary edge list for " << out.name << '\n';
+            return false;
+        }
+        for (size_t i = 0; i < batch; ++i) {
+            out.edges[read_edges + i] = {
+                static_cast<int>(chunk[2 * i]),
+                static_cast<int>(chunk[2 * i + 1]),
+            };
+        }
+        read_edges += batch;
+    }
+
+    out.costs.resize(out.num_edges);
+    if (out.num_edges > 0 &&
+        !in.read(reinterpret_cast<char*>(out.costs.data()),
+                 static_cast<std::streamsize>(out.num_edges * sizeof(double)))) {
+        std::cerr << "Incomplete binary edge costs for " << out.name << '\n';
+        return false;
+    }
+
+    out.prize_vectors.assign(out.num_queries, std::vector<double>(out.num_nodes));
+    for (auto& prizes : out.prize_vectors) {
+        if (!in.read(reinterpret_cast<char*>(prizes.data()),
+                     static_cast<std::streamsize>(out.num_nodes * sizeof(double)))) {
+            std::cerr << "Incomplete binary prize vector for " << out.name << '\n';
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -147,12 +278,15 @@ int main(int argc, char** argv) {
 
     std::string cli_pruning;
     std::string format = "csv";
+    std::string input_bin;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--pruning" && i + 1 < argc) {
             cli_pruning = argv[++i];
         } else if (arg == "--format" && i + 1 < argc) {
             format = argv[++i];
+        } else if (arg == "--input-bin" && i + 1 < argc) {
+            input_bin = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -171,8 +305,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::ifstream bin_file;
     int num_cases = 0;
-    if (!(std::cin >> num_cases) || num_cases < 1) {
+    if (!input_bin.empty()) {
+        bin_file.open(input_bin, std::ios::binary);
+        if (!bin_file) {
+            std::cerr << "Failed to open binary fixture: " << input_bin << '\n';
+            return 1;
+        }
+        char magic[8];
+        uint32_t u_cases = 0;
+        if (!bin_file.read(magic, 8) || std::memcmp(magic, "SXBENCH1", 8) != 0 ||
+            !read_pod(bin_file, u_cases) || u_cases < 1) {
+            std::cerr << "Invalid binary fixture header in " << input_bin << '\n';
+            return 1;
+        }
+        num_cases = static_cast<int>(u_cases);
+    } else if (!(std::cin >> num_cases) || num_cases < 1) {
         std::cerr << "Invalid number of cases\n";
         return 1;
     }
@@ -185,45 +334,33 @@ int main(int argc, char** argv) {
     }
 
     for (int c = 0; c < num_cases; ++c) {
-        std::string name;
-        std::string input_pruning;
-        int num_nodes = 0, num_edges = 0, num_queries = 0, warmups = 0, samples = 0;
-        int root = -1, num_trees = 1;
-        if (!(std::cin >> name >> num_nodes >> num_edges >> num_queries >> warmups >> samples
-                       >> root >> num_trees >> input_pruning)) {
-            std::cerr << "Invalid workload header\n";
+        WorkloadCase wc;
+        const bool ok = input_bin.empty() ? read_case_text(std::cin, wc)
+                                          : read_case_binary(bin_file, wc);
+        if (!ok) {
             return 1;
         }
-        if (num_nodes < 1 || num_edges < 0 || num_queries < 1 || warmups < 0 || samples < 1 ||
-            root < -1 || root >= num_nodes || num_trees < 1 || num_trees > num_nodes) {
-            std::cerr << "Out-of-range workload parameters for " << name << '\n';
-            return 1;
+        if (!input_bin.empty() && c + 1 == num_cases) {
+            bin_file.close();
         }
 
-        const std::string pruning_name = cli_pruning.empty() ? input_pruning : cli_pruning;
+        const std::string& name = wc.name;
+        const int num_nodes = wc.num_nodes;
+        const int num_edges = wc.num_edges;
+        const int num_queries = wc.num_queries;
+        const int warmups = wc.warmups;
+        const int samples = wc.samples;
+        const int root = wc.root;
+        const int num_trees = wc.num_trees;
+        const auto& edges = wc.edges;
+        const auto& costs = wc.costs;
+        const auto& prize_vectors = wc.prize_vectors;
+
+        const std::string pruning_name = cli_pruning.empty() ? wc.pruning_name : cli_pruning;
         const PCSTFast::PruningMethod pruning = parse_pruning(pruning_name);
         if (pruning == PCSTFast::kUnknownPruning) {
             std::cerr << "Invalid pruning mode: " << pruning_name << '\n';
             return 1;
-        }
-
-        std::vector<std::pair<int, int>> edges(num_edges);
-        std::vector<double> costs(num_edges);
-        for (int i = 0; i < num_edges; ++i) {
-            if (!(std::cin >> edges[i].first >> edges[i].second >> costs[i])) {
-                std::cerr << "Incomplete edge list for " << name << '\n';
-                return 1;
-            }
-        }
-
-        std::vector<std::vector<double>> prize_vectors(num_queries, std::vector<double>(num_nodes));
-        for (auto& prizes : prize_vectors) {
-            for (auto& prize : prizes) {
-                if (!(std::cin >> prize)) {
-                    std::cerr << "Incomplete prize vector for " << name << '\n';
-                    return 1;
-                }
-            }
         }
 
         // pcst_fast convention: when root >= 0, target_num_active_clusters is 0.

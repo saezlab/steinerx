@@ -4,8 +4,11 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+python/steinerx/_core*.so
+python/steinerx/_core*.pyd
 dist/
 *.egg-info/
 .venv/
 /private/
 /docs/
+/benchmarks/results/
