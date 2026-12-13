@@ -1,0 +1,426 @@
+//! Two-tier index-based pairing-heap arena for adaptive Goemans-Williamson growth.
+//!
+//! Adapted from the reference pairing heap in `pcst_fast` (`src/pairing_heap.h`,
+//! commit `25ab31a245b2278848b5a8814924cdb3039b4279`, MIT License).
+//! Uses a non-reallocating contiguous primary slab for single-indirection hot-path
+//! indexing, backed by fixed-size 160 KiB overflow chunks and an intrusive
+//! free-list so stale-node bursts never trigger multi-MiB `Vec` reallocations.
+
+pub(crate) const NONE: usize = usize::MAX;
+
+// 4,096 nodes * 40 bytes = 160 KiB per overflow chunk: well below multi-MiB
+// allocator large-cache thresholds so pathological stale bursts never cause
+// multi-MiB `Vec::realloc` churn across repeated solves.
+const OVERFLOW_SHIFT: usize = 12;
+const OVERFLOW_LEN: usize = 1 << OVERFLOW_SHIFT;
+const OVERFLOW_MASK: usize = OVERFLOW_LEN - 1;
+
+#[derive(Clone, Copy, Debug)]
+struct HeapNode {
+    sibling: usize,
+    child: usize,
+    value: f64,
+    child_offset: f64,
+    payload: usize,
+}
+
+/// Shared arena holding all pairing-heap nodes and scratch storage for a solve.
+#[derive(Debug)]
+pub(crate) struct PairingHeapArena {
+    primary: Vec<HeapNode>,
+    primary_cap: usize,
+    overflow: Vec<Vec<HeapNode>>,
+    free_head: usize,
+    scratch: Vec<usize>,
+}
+
+impl PairingHeapArena {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let primary_cap = if capacity == 0 {
+            0
+        } else {
+            capacity.saturating_add((capacity / 8).max(64))
+        };
+        Self {
+            primary: Vec::with_capacity(primary_cap),
+            primary_cap,
+            overflow: Vec::new(),
+            free_head: NONE,
+            scratch: Vec::new(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_node(&self, handle: usize) -> &HeapNode {
+        debug_assert!(handle >= self.primary_cap);
+        let idx = handle - self.primary_cap;
+        &self.overflow[idx >> OVERFLOW_SHIFT][idx & OVERFLOW_MASK]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_node_mut(&mut self, handle: usize) -> &mut HeapNode {
+        debug_assert!(handle >= self.primary_cap);
+        let idx = handle - self.primary_cap;
+        &mut self.overflow[idx >> OVERFLOW_SHIFT][idx & OVERFLOW_MASK]
+    }
+
+    #[inline(always)]
+    fn node(&self, handle: usize) -> &HeapNode {
+        match self.primary.get(handle) {
+            Some(node) => node,
+            None => self.overflow_node(handle),
+        }
+    }
+
+    #[inline(always)]
+    fn node_mut(&mut self, handle: usize) -> &mut HeapNode {
+        if handle < self.primary.len() {
+            &mut self.primary[handle]
+        } else {
+            self.overflow_node_mut(handle)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_overflow(&mut self, node: HeapNode) -> usize {
+        debug_assert_eq!(self.primary.len(), self.primary_cap);
+        if self.overflow.last().is_none_or(|c| c.len() == OVERFLOW_LEN) {
+            self.overflow.push(Vec::with_capacity(OVERFLOW_LEN));
+        }
+        let chunk_idx = self.overflow.len() - 1;
+        let chunk = &mut self.overflow[chunk_idx];
+        let offset = chunk.len();
+        chunk.push(node);
+        self.primary_cap + ((chunk_idx << OVERFLOW_SHIFT) | offset)
+    }
+
+    fn alloc(&mut self, value: f64, payload: usize) -> usize {
+        let node = HeapNode {
+            sibling: NONE,
+            child: NONE,
+            value,
+            child_offset: 0.0,
+            payload,
+        };
+        if self.free_head != NONE {
+            let handle = self.free_head;
+            let slot = self.node_mut(handle);
+            let next = slot.sibling;
+            *slot = node;
+            self.free_head = next;
+            handle
+        } else if self.primary.len() < self.primary_cap {
+            let handle = self.primary.len();
+            self.primary.push(node);
+            handle
+        } else {
+            self.alloc_overflow(node)
+        }
+    }
+
+    #[inline]
+    fn free(&mut self, handle: usize) {
+        let next = self.free_head;
+        let slot = self.node_mut(handle);
+        slot.sibling = next;
+        slot.payload = NONE;
+        self.free_head = handle;
+    }
+
+    #[inline]
+    pub(crate) fn mark_stale(&mut self, handle: usize) {
+        if handle != NONE {
+            self.node_mut(handle).payload = NONE;
+        }
+    }
+
+    fn link(&mut self, a: usize, b: usize) -> usize {
+        if a == NONE {
+            return b;
+        }
+        if b == NONE {
+            return a;
+        }
+        let (smaller, larger) = if self.node(a).value < self.node(b).value {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (smaller_child, smaller_offset) = {
+            let smaller_node = self.node(smaller);
+            (smaller_node.child, smaller_node.child_offset)
+        };
+
+        let larger_node = self.node_mut(larger);
+        larger_node.sibling = smaller_child;
+        larger_node.value -= smaller_offset;
+        larger_node.child_offset -= smaller_offset;
+        self.node_mut(smaller).child = larger;
+        smaller
+    }
+}
+
+/// A meldable min-heap handle referencing nodes inside a [`PairingHeapArena`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairingHeap {
+    root: usize,
+}
+
+impl PairingHeap {
+    pub(crate) const fn new() -> Self {
+        Self { root: NONE }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.root == NONE
+    }
+
+    #[inline]
+    pub(crate) fn get_min(&self, arena: &PairingHeapArena) -> Option<(f64, usize)> {
+        if self.root == NONE {
+            None
+        } else {
+            let node = arena.node(self.root);
+            Some((node.value, node.payload))
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        arena: &mut PairingHeapArena,
+        value: f64,
+        payload: usize,
+    ) -> usize {
+        let handle = arena.alloc(value, payload);
+        self.root = arena.link(self.root, handle);
+        handle
+    }
+
+    #[inline]
+    pub(crate) fn add_to_heap(&mut self, arena: &mut PairingHeapArena, delta: f64) {
+        if self.root != NONE {
+            let node = arena.node_mut(self.root);
+            node.value += delta;
+            node.child_offset += delta;
+        }
+    }
+
+    /// Lazily pops stale (`payload == NONE`) or otherwise dead root nodes
+    /// until the heap is empty or its root satisfies `is_live(payload)`,
+    /// returning the live minimum `(value, payload)` if any.
+    pub(crate) fn clean_min<F>(
+        &mut self,
+        arena: &mut PairingHeapArena,
+        mut is_live: F,
+    ) -> Option<(f64, usize)>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        while let Some((val, payload)) = self.get_min(arena) {
+            if payload != NONE && is_live(payload) {
+                return Some((val, payload));
+            }
+            let _ = self.delete_min(arena);
+        }
+        None
+    }
+
+    pub(crate) fn delete_min(&mut self, arena: &mut PairingHeapArena) -> Option<(f64, usize)> {
+        if self.root == NONE {
+            return None;
+        }
+        let result = self.root;
+        let (result_value, result_payload, result_offset, mut cur_child) = {
+            let root = arena.node(result);
+            (root.value, root.payload, root.child_offset, root.child)
+        };
+
+        arena.scratch.clear();
+        while cur_child != NONE {
+            arena.scratch.push(cur_child);
+            let child = arena.node_mut(cur_child);
+            let next_child = child.sibling;
+            child.sibling = NONE;
+            child.value += result_offset;
+            child.child_offset += result_offset;
+            cur_child = next_child;
+        }
+
+        let len = arena.scratch.len();
+        let mut i = 0;
+        while i + 2 <= len {
+            let a = arena.scratch[i];
+            let b = arena.scratch[i + 1];
+            let linked = arena.link(a, b);
+            arena.scratch[i / 2] = linked;
+            i += 2;
+        }
+        let new_len = if i != len {
+            let last = arena.scratch[i];
+            arena.scratch[i / 2] = last;
+            i / 2 + 1
+        } else {
+            i / 2
+        };
+        arena.scratch.truncate(new_len);
+
+        if new_len > 0 {
+            let mut new_root = arena.scratch[new_len - 1];
+            for idx in (0..new_len - 1).rev() {
+                let next = arena.scratch[idx];
+                new_root = arena.link(new_root, next);
+            }
+            self.root = new_root;
+        } else {
+            self.root = NONE;
+        }
+
+        arena.free(result);
+        Some((result_value, result_payload))
+    }
+
+    pub(crate) fn meld(
+        arena: &mut PairingHeapArena,
+        a: &mut PairingHeap,
+        b: &mut PairingHeap,
+    ) -> PairingHeap {
+        let root = arena.link(a.root, b.root);
+        a.root = NONE;
+        b.root = NONE;
+        PairingHeap { root }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OVERFLOW_LEN, PairingHeap, PairingHeapArena};
+
+    #[test]
+    fn insert_add_meld_and_pop_in_sorted_order() {
+        let mut arena = PairingHeapArena::with_capacity(8);
+        let mut h1 = PairingHeap::new();
+        let mut h2 = PairingHeap::new();
+
+        h1.insert(&mut arena, 5.0, 0);
+        let handle = h1.insert(&mut arena, 10.0, 1);
+        h1.add_to_heap(&mut arena, 2.0); // now {7, 12}
+        arena.mark_stale(handle);
+        h1.insert(&mut arena, 3.0, 1); // now {3, 7} (plus stale 12)
+
+        h2.insert(&mut arena, 4.0, 2);
+        h2.insert(&mut arena, 8.0, 3);
+        h2.add_to_heap(&mut arena, 1.0); // now {5, 9}
+
+        let mut merged = PairingHeap::meld(&mut arena, &mut h1, &mut h2);
+        assert!(h1.is_empty());
+        assert!(h2.is_empty());
+
+        let mut popped = Vec::new();
+        loop {
+            merged.clean_min(&mut arena, |_| true);
+            match merged.delete_min(&mut arena) {
+                Some(item) => popped.push(item),
+                None => break,
+            }
+        }
+        assert_eq!(popped, vec![(3.0, 1), (5.0, 2), (7.0, 0), (9.0, 3)]);
+    }
+
+    #[test]
+    fn clean_min_discards_invalidated_root_and_preserves_descendant_offsets() {
+        let mut arena = PairingHeapArena::with_capacity(4);
+        let mut heap = PairingHeap::new();
+        let root_handle = heap.insert(&mut arena, 10.0, 0);
+        heap.insert(&mut arena, 20.0, 1);
+        heap.add_to_heap(&mut arena, 5.0); // {15 (0), 25 (1)}
+        arena.mark_stale(root_handle);
+        heap.insert(&mut arena, 30.0, 0); // new key larger than stale root
+
+        assert_eq!(heap.clean_min(&mut arena, |_| true), Some((25.0, 1)));
+        assert_eq!(heap.delete_min(&mut arena), Some((25.0, 1)));
+        assert_eq!(heap.clean_min(&mut arena, |_| true), Some((30.0, 0)));
+        assert_eq!(heap.delete_min(&mut arena), Some((30.0, 0)));
+        assert_eq!(heap.clean_min(&mut arena, |_| true), None);
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn spills_from_primary_into_overflow_chunks_and_recycles_via_free_head() {
+        // Small primary slab spilling across >2 overflow chunks without ever
+        // reallocating `primary`, exercising boundary handles and cross-tier
+        // intrusive free-list recycling.
+        let mut arena = PairingHeapArena::with_capacity(16);
+        let primary_cap = arena.primary_cap;
+        let primary_ptr = arena.primary.as_ptr();
+        let total = primary_cap + OVERFLOW_LEN * 2 + 17;
+        let mut heap = PairingHeap::new();
+        let mut handles = Vec::with_capacity(total);
+
+        for i in 0..total {
+            let key = ((i * 7919) % total) as f64;
+            handles.push(heap.insert(&mut arena, key, i));
+        }
+        // Primary slab must never reallocate.
+        assert_eq!(arena.primary.len(), primary_cap);
+        assert_eq!(arena.primary.capacity(), primary_cap);
+        assert_eq!(arena.primary.as_ptr(), primary_ptr);
+        assert_eq!(arena.overflow.len(), 3);
+        assert_eq!(arena.overflow[0].len(), OVERFLOW_LEN);
+        assert_eq!(arena.overflow[1].len(), OVERFLOW_LEN);
+        assert_eq!(arena.overflow[2].len(), 17);
+
+        let boundary_indices = [
+            0,
+            primary_cap - 1,
+            primary_cap,
+            primary_cap + OVERFLOW_LEN - 1,
+            primary_cap + OVERFLOW_LEN,
+            primary_cap + OVERFLOW_LEN + 1,
+            total - 1,
+        ];
+        for &idx in &boundary_indices {
+            arena.mark_stale(handles[idx]);
+        }
+        heap.add_to_heap(&mut arena, 3.5);
+
+        let mut popped = Vec::with_capacity(total);
+        while heap.clean_min(&mut arena, |_| true).is_some() {
+            popped.push(heap.delete_min(&mut arena).unwrap());
+        }
+        assert_eq!(popped.len(), total - boundary_indices.len());
+        assert!(popped.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!(heap.is_empty());
+
+        // Re-inserting `total` nodes must reuse both primary and overflow via free_head.
+        let overflow_chunks_before = arena.overflow.len();
+        let tail_len_before = arena.overflow[overflow_chunks_before - 1].len();
+        for i in 0..total {
+            heap.insert(&mut arena, (total - i) as f64, i);
+        }
+        assert_eq!(arena.primary.as_ptr(), primary_ptr);
+        assert_eq!(arena.overflow.len(), overflow_chunks_before);
+        assert_eq!(
+            arena.overflow[overflow_chunks_before - 1].len(),
+            tail_len_before
+        );
+        assert_eq!(heap.get_min(&arena), Some((1.0, total - 1)));
+    }
+
+    #[test]
+    fn zero_capacity_arena_allocates_directly_in_overflow() {
+        let mut arena = PairingHeapArena::with_capacity(0);
+        assert_eq!(arena.primary_cap, 0);
+        let mut heap = PairingHeap::new();
+        for i in 0..32 {
+            heap.insert(&mut arena, (32 - i) as f64, i);
+        }
+        assert!(arena.primary.is_empty());
+        assert_eq!(arena.overflow.len(), 1);
+        assert_eq!(heap.delete_min(&mut arena), Some((1.0, 31)));
+    }
+}

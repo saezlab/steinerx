@@ -1,0 +1,202 @@
+//! Indexed binary min-heap with deterministic `(value, id)` tie-breaking.
+
+const ABSENT: usize = usize::MAX;
+
+#[inline]
+fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
+    if a.0 == b.0 {
+        a.1 < b.1
+    } else {
+        a.0.total_cmp(&b.0).is_lt()
+    }
+}
+
+/// An indexed binary min-heap keyed by finite `f64` values with `usize` IDs.
+///
+/// Ties are broken deterministically by smaller `id`. After warmup, operations
+/// perform no heap allocations.
+#[derive(Debug)]
+pub(crate) struct IndexedMinHeap {
+    heap: Vec<(f64, usize)>,
+    positions: Vec<usize>,
+}
+
+impl IndexedMinHeap {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            heap: Vec::with_capacity(capacity),
+            positions: vec![ABSENT; capacity],
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: usize) -> bool {
+        id < self.positions.len() && self.positions[id] != ABSENT
+    }
+
+    #[inline]
+    pub(crate) fn peek_min(&self) -> Option<(f64, usize)> {
+        self.heap.first().copied()
+    }
+
+    pub(crate) fn pop_min(&mut self) -> Option<(f64, usize)> {
+        let min = self.heap.first().copied()?;
+        self.positions[min.1] = ABSENT;
+        let last = self.heap.pop().unwrap();
+        if !self.heap.is_empty() {
+            self.heap[0] = last;
+            self.positions[last.1] = 0;
+            self.sift_down(0);
+        }
+        Some(min)
+    }
+
+    pub(crate) fn insert(&mut self, value: f64, id: usize) {
+        debug_assert!(!value.is_nan());
+        if id >= self.positions.len() {
+            self.positions.resize(id + 1, ABSENT);
+        }
+        debug_assert_eq!(self.positions[id], ABSENT, "id {id} already in heap");
+        let idx = self.heap.len();
+        self.heap.push((value, id));
+        self.positions[id] = idx;
+        self.sift_up(idx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn decrease_key(&mut self, new_value: f64, id: usize) {
+        debug_assert!(!new_value.is_nan());
+        let idx = self.positions[id];
+        debug_assert_ne!(idx, ABSENT, "id {id} not in heap");
+        debug_assert!(
+            new_value <= self.heap[idx].0,
+            "decrease_key increased key for id {id}"
+        );
+        self.heap[idx].0 = new_value;
+        self.sift_up(idx);
+    }
+
+    pub(crate) fn delete_if_present(&mut self, id: usize) {
+        if self.contains(id) {
+            self.delete(id);
+        }
+    }
+
+    pub(crate) fn delete(&mut self, id: usize) {
+        let idx = self.positions[id];
+        debug_assert_ne!(idx, ABSENT, "id {id} not in heap");
+        self.positions[id] = ABSENT;
+        let last_idx = self.heap.len() - 1;
+        let last = self.heap.pop().unwrap();
+        if idx < last_idx {
+            self.heap[idx] = last;
+            self.positions[last.1] = idx;
+            if self.sift_up(idx) == idx {
+                self.sift_down(idx);
+            }
+        }
+    }
+
+    fn sift_up(&mut self, mut idx: usize) -> usize {
+        let entry = self.heap[idx];
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            let parent_entry = self.heap[parent];
+            if entry_less(entry, parent_entry) {
+                self.heap[idx] = parent_entry;
+                self.positions[parent_entry.1] = idx;
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        self.heap[idx] = entry;
+        self.positions[entry.1] = idx;
+        idx
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let len = self.heap.len();
+        let entry = self.heap[idx];
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let best_child = if right < len && entry_less(self.heap[right], self.heap[left]) {
+                right
+            } else {
+                left
+            };
+            let child_entry = self.heap[best_child];
+            if entry_less(child_entry, entry) {
+                self.heap[idx] = child_entry;
+                self.positions[child_entry.1] = idx;
+                idx = best_child;
+            } else {
+                break;
+            }
+        }
+        self.heap[idx] = entry;
+        self.positions[entry.1] = idx;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexedMinHeap;
+
+    #[test]
+    fn maintains_order_and_breaks_ties_by_id() {
+        let mut heap = IndexedMinHeap::with_capacity(6);
+        heap.insert(2.0, 3);
+        heap.insert(2.0, 1);
+        heap.insert(1.0, 4);
+        heap.insert(2.0, 0);
+        heap.decrease_key(0.5, 3);
+        heap.delete(4);
+        heap.insert(-0.0, 5);
+        heap.insert(0.0, 2);
+
+        assert_eq!(heap.peek_min(), Some((0.0, 2)));
+        let mut out = Vec::new();
+        while let Some((v, id)) = heap.pop_min() {
+            out.push((v, id));
+        }
+        assert_eq!(out, vec![(0.0, 2), (0.0, 5), (0.5, 3), (2.0, 0), (2.0, 1)]);
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn delete_supports_both_sift_directions() {
+        let mut heap = IndexedMinHeap::with_capacity(8);
+        for (val, id) in [
+            (1.0, 0),
+            (5.0, 1),
+            (2.0, 2),
+            (10.0, 3),
+            (11.0, 4),
+            (3.0, 5),
+            (4.0, 6),
+        ] {
+            heap.insert(val, id);
+        }
+        heap.delete(3); // replaced with 4.0, which sifts up past 5.0
+        heap.delete(2); // replaced with 3.0, checks sift down/up
+        let mut out = Vec::new();
+        while let Some(item) = heap.pop_min() {
+            out.push(item);
+        }
+        assert_eq!(
+            out,
+            vec![(1.0, 0), (3.0, 5), (4.0, 6), (5.0, 1), (11.0, 4)]
+        );
+    }
+}

@@ -1,0 +1,46 @@
+SteinerX Attribution Notice
+===========================
+
+SteinerX is licensed under the MIT License (see LICENSE).
+
+Algorithm and upstream reference
+--------------------------------
+
+The prize-collecting Steiner solver in SteinerX follows the fast
+Goemans-Williamson variant described in:
+
+  Chinmay Hegde, Piotr Indyk, and Ludwig Schmidt.
+  "A Fast, Adaptive Variant of the Goemans-Williamson Scheme for the
+  Prize-Collecting Steiner Tree Problem."
+  11th DIMACS Implementation Challenge Workshop, 2014.
+  https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf
+
+The adaptive growth and pruning routines are adapted from the upstream
+`pcst_fast` reference implementation at commit
+25ab31a245b2278848b5a8814924cdb3039b4279:
+
+  https://github.com/fraenkel-lab/pcst_fast
+
+Upstream `pcst_fast` license:
+
+  MIT License
+
+  Copyright (c) 2017 Ludwig Schmidt
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.

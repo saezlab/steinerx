@@ -1,19 +1,34 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
-use crate::Forest;
+use crate::{Forest, Problem};
 
 /// Returns the selected edge costs plus the prizes of omitted vertices.
 ///
-/// Prizes are in the original graph's vertex order and must be finite and
-/// nonnegative. The caller can reuse a forest to evaluate other prize vectors.
-pub fn score(forest: &Forest, prizes: &[f64]) -> Result<f64, ScoreError> {
-    let graph = forest.graph();
-    check_prize_count(graph.num_nodes(), prizes.len())?;
+/// Validates that `selection` belongs to the same graph instance as `problem`,
+/// matches the requested component count, and contains the required vertex if
+/// one is specified.
+pub fn score(selection: &Forest, problem: &Problem) -> Result<f64, ScoreError> {
+    if !Arc::ptr_eq(selection.graph_arc(), problem.graph_arc()) {
+        return Err(ScoreError::GraphMismatch);
+    }
+    let expected_components = problem.num_trees();
+    let actual_components = selection.num_components();
+    if actual_components != expected_components {
+        return Err(ScoreError::ComponentCountMismatch {
+            expected: expected_components,
+            actual: actual_components,
+        });
+    }
+    if let Some(node) = problem.required_node()
+        && selection.node_indices().binary_search(&node).is_err()
+    {
+        return Err(ScoreError::MissingRequiredNode(node));
+    }
 
-    let mut remaining_selected = forest.node_indices();
+    let graph = selection.graph();
+    let mut remaining_selected = selection.node_indices();
     let mut omitted_prizes = 0.0;
-    for (node_index, &prize) in prizes.iter().enumerate() {
-        check_prize(node_index, prize)?;
+    for (node_index, &prize) in problem.prizes().iter().enumerate() {
         if remaining_selected.first() == Some(&node_index) {
             remaining_selected = &remaining_selected[1..];
         } else {
@@ -21,7 +36,7 @@ pub fn score(forest: &Forest, prizes: &[f64]) -> Result<f64, ScoreError> {
         }
     }
 
-    let edge_cost: f64 = forest
+    let edge_cost: f64 = selection
         .edge_indices()
         .iter()
         .map(|&edge| graph.edge_costs()[edge])
@@ -34,47 +49,28 @@ pub fn score(forest: &Forest, prizes: &[f64]) -> Result<f64, ScoreError> {
     }
 }
 
-pub(crate) fn check_prize_count(num_nodes: usize, num_prizes: usize) -> Result<(), ScoreError> {
-    if num_nodes == num_prizes {
-        Ok(())
-    } else {
-        Err(ScoreError::LengthMismatch {
-            num_nodes,
-            num_prizes,
-        })
-    }
-}
-
-pub(crate) fn check_prize(node_index: usize, prize: f64) -> Result<(), ScoreError> {
-    if prize.is_finite() && prize >= 0.0 {
-        Ok(())
-    } else {
-        Err(ScoreError::InvalidPrize { node_index, prize })
-    }
-}
-
-/// Invalid prize input or an objective outside the finite floating-point range.
-#[derive(Debug)]
+/// Invalid selection for a problem or an objective outside the finite f64 range.
+#[derive(Debug, PartialEq, Eq)]
 pub enum ScoreError {
-    LengthMismatch { num_nodes: usize, num_prizes: usize },
-    InvalidPrize { node_index: usize, prize: f64 },
+    GraphMismatch,
+    ComponentCountMismatch { expected: usize, actual: usize },
+    MissingRequiredNode(usize),
     ObjectiveOverflow,
 }
 
 impl fmt::Display for ScoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LengthMismatch {
-                num_nodes,
-                num_prizes,
-            } => write!(
+            Self::GraphMismatch => {
+                write!(formatter, "selection does not belong to the problem's graph")
+            }
+            Self::ComponentCountMismatch { expected, actual } => write!(
                 formatter,
-                "received {num_prizes} prizes for {num_nodes} vertices"
+                "selection has {actual} components, expected {expected}"
             ),
-            Self::InvalidPrize { node_index, prize } => write!(
-                formatter,
-                "vertex {node_index} has prize {prize}, which must be finite and nonnegative"
-            ),
+            Self::MissingRequiredNode(node) => {
+                write!(formatter, "required vertex {node} is not in the selection")
+            }
             Self::ObjectiveOverflow => write!(formatter, "objective exceeds the finite f64 range"),
         }
     }
@@ -85,7 +81,7 @@ impl std::error::Error for ScoreError {}
 #[cfg(test)]
 mod tests {
     use super::{ScoreError, score};
-    use crate::{Forest, Graph};
+    use crate::{Forest, Graph, Problem};
     use std::sync::Arc;
 
     #[test]
@@ -93,31 +89,51 @@ mod tests {
         let graph = Arc::new(Graph::new(3, vec![[0, 1], [1, 2]], vec![2.0, 4.0]).unwrap());
         let full = Forest::new(Arc::clone(&graph), vec![0, 1, 2], vec![0, 1]).unwrap();
         let pruned = Forest::new(Arc::clone(&graph), vec![0, 1], vec![0]).unwrap();
-        let with_singleton = Forest::new(graph, vec![0, 1, 2], vec![0]).unwrap();
+        let with_singleton = Forest::new(Arc::clone(&graph), vec![0, 1, 2], vec![0]).unwrap();
 
-        assert_eq!(score(&full, &[6.0, 5.0, 1.0]).unwrap(), 6.0);
-        assert_eq!(score(&pruned, &[6.0, 5.0, 1.0]).unwrap(), 3.0);
-        assert_eq!(score(&with_singleton, &[6.0, 5.0, 1.0]).unwrap(), 2.0);
+        let tree_problem = Problem::tree(Arc::clone(&graph), vec![6.0, 5.0, 1.0], None).unwrap();
+        let forest_problem = Problem::forest(Arc::clone(&graph), vec![6.0, 5.0, 1.0], 2).unwrap();
+        let huge_prize_problem =
+            Problem::tree(Arc::clone(&graph), vec![1e30, 5.0, 1.0], None).unwrap();
+
+        assert_eq!(score(&full, &tree_problem).unwrap(), 6.0);
+        assert_eq!(score(&pruned, &tree_problem).unwrap(), 3.0);
+        assert_eq!(score(&with_singleton, &forest_problem).unwrap(), 2.0);
         // A small omitted prize still counts when a selected prize is much larger.
-        assert_eq!(score(&pruned, &[1e30, 5.0, 1.0]).unwrap(), 3.0);
+        assert_eq!(score(&pruned, &huge_prize_problem).unwrap(), 3.0);
     }
 
     #[test]
-    fn rejects_invalid_prizes_and_overflow() {
+    fn rejects_mismatched_selections_and_overflow() {
         let graph = Arc::new(Graph::new(3, vec![], vec![]).unwrap());
-        let forest = Forest::new(graph, vec![0], vec![]).unwrap();
+        let other = Arc::new(Graph::new(3, vec![], vec![]).unwrap());
+        let forest = Forest::new(Arc::clone(&graph), vec![0], vec![]).unwrap();
 
-        assert!(matches!(
-            score(&forest, &[0.0]),
-            Err(ScoreError::LengthMismatch { .. })
-        ));
-        assert!(matches!(
-            score(&forest, &[f64::NAN, 1.0, 2.0]),
-            Err(ScoreError::InvalidPrize { node_index: 0, .. })
-        ));
-        assert!(matches!(
-            score(&forest, &[0.0, f64::MAX, f64::MAX]),
-            Err(ScoreError::ObjectiveOverflow)
-        ));
+        let other_problem = Problem::tree(other, vec![0.0, 1.0, 2.0], None).unwrap();
+        assert_eq!(
+            score(&forest, &other_problem).unwrap_err(),
+            ScoreError::GraphMismatch
+        );
+
+        let forest_problem = Problem::forest(Arc::clone(&graph), vec![0.0, 1.0, 2.0], 2).unwrap();
+        assert_eq!(
+            score(&forest, &forest_problem).unwrap_err(),
+            ScoreError::ComponentCountMismatch {
+                expected: 2,
+                actual: 1
+            }
+        );
+
+        let rooted_problem = Problem::tree(Arc::clone(&graph), vec![0.0, 1.0, 2.0], Some(1)).unwrap();
+        assert_eq!(
+            score(&forest, &rooted_problem).unwrap_err(),
+            ScoreError::MissingRequiredNode(1)
+        );
+
+        let overflow_problem = Problem::tree(graph, vec![0.0, f64::MAX, f64::MAX], None).unwrap();
+        assert_eq!(
+            score(&forest, &overflow_problem).unwrap_err(),
+            ScoreError::ObjectiveOverflow
+        );
     }
 }

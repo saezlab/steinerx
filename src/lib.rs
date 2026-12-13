@@ -1,12 +1,18 @@
-//! Native graph construction routines for SteinerX.
+//! Native graph construction and prize-collecting Steiner routines for SteinerX.
 
 mod forest;
 mod graph;
+mod growth;
+mod problem;
 mod score;
+mod solver;
 
 #[cfg(test)]
 mod growth_tests;
 
-pub use forest::{Forest, ForestError, PruneError, strong_prune};
+pub use forest::{Forest, ForestError, PruneError, gw_prune, strong_prune};
 pub use graph::{Graph, GraphError};
+pub use growth::{GrowthError, GrowthResult, grow_moats};
+pub use problem::{Constraint, Problem, ProblemError};
 pub use score::{ScoreError, score};
+pub use solver::{Solution, SolveError, prize_collecting_forest, prize_collecting_tree};

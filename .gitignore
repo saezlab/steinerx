@@ -1,2 +1,11 @@
 /target/
-/benchmarks/__pycache__/
+.pixi/
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+*.egg-info/
+.venv/
+/private/
+/docs/

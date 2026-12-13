@@ -4,7 +4,7 @@ use crate::Graph;
 
 mod pruning;
 
-pub use pruning::{PruneError, strong_prune};
+pub use pruning::{PruneError, gw_prune, strong_prune};
 
 /// A selection of vertices and edges from one graph, with no cycles.
 ///
@@ -70,7 +70,31 @@ impl Forest {
         })
     }
 
+    /// Constructs a forest from already-validated, strictly ascending vertex IDs and acyclic edges.
+    pub(crate) fn new_unchecked(
+        graph: Arc<Graph>,
+        node_indices: Vec<usize>,
+        edge_indices: Vec<usize>,
+    ) -> Self {
+        debug_assert!(node_indices.windows(2).all(|pair| pair[0] < pair[1]));
+        debug_assert!(Self::new(
+            Arc::clone(&graph),
+            node_indices.clone(),
+            edge_indices.clone()
+        )
+        .is_ok());
+        Self {
+            graph,
+            node_indices,
+            edge_indices,
+        }
+    }
+
     pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn graph_arc(&self) -> &Arc<Graph> {
         &self.graph
     }
 
@@ -185,5 +209,15 @@ mod tests {
                 ForestError::Cycle { edge_index }
             );
         }
+    }
+
+    #[test]
+    fn new_unchecked_constructs_valid_forest() {
+        let graph = Arc::new(Graph::new(4, vec![[0, 1], [1, 2]], vec![1.0, 2.0]).unwrap());
+        let forest = Forest::new_unchecked(graph, vec![0, 1, 3], vec![0]);
+
+        assert_eq!(forest.node_indices(), &[0, 1, 3]);
+        assert_eq!(forest.edge_indices(), &[0]);
+        assert_eq!(forest.num_components(), 2);
     }
 }

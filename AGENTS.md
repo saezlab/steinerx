@@ -1,6 +1,6 @@
 # AGENTS.md
 
-SteinerX is an early experimental research library. Its API and internals are provisional. Treat the [technical design](docs/design.md) and [API proposal](docs/api.md) as working documents and update them when experiments change the design.
+SteinerX is an early experimental research library. Its API and internals are provisional. Treat the [technical design](private/design.md) and [API proposal](private/api.md) as working documents and update them when experiments change the design.
 
 ## Development approach
 
@@ -13,6 +13,15 @@ SteinerX is an early experimental research library. Its API and internals are pr
 - Start with prize-collecting Steiner trees and forests. Use `pcst_fast` as the solver behavior and performance reference. Single-threaded parity is the first performance milestone.
 - Keep the solver usable as a component in other algorithms. Share immutable graph data and keep mutable state per solve when adding support for repeated or concurrent calls.
 - Keep growth, pruning, and scoring callable as separate native stages. Use those stages in both the high-level solvers and the experimental Python API.
+
+## Toolchain
+
+- SteinerX uses Pixi (`pixi.toml` and `pixi.lock`) to provide `rust`, `python`, `numpy`, `maturin`, and `pytest`. Commit `pixi.toml` and `pixi.lock`; never commit `.pixi/`.
+- Run development commands through Pixi tasks:
+  - `pixi run test-rust` (`cargo test -p steinerx --lib`)
+  - `pixi run test-rust-core` (compiles and runs the zero-dependency Rust core tests directly with `rustc`, useful in offline/sandboxed environments when workspace `crates/steinerx-py` dependencies are not cached)
+  - `pixi run develop` / `pixi run test-py` (builds the PyO3 extension with `maturin` and runs `pytest`)
+  - `pixi run fmt-check`, `pixi run clippy`, `pixi run bench-full`
 
 ## Validation and packaging
 

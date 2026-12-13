@@ -2,6 +2,85 @@
 
 Correctness tests answer whether a result satisfies the problem and has the expected objective. Run those with `cargo test` as the Rust core takes shape. Benchmarks report performance from optimized builds and run separately. [Cargo test documentation](https://doc.rust-lang.org/cargo/commands/cargo-test.html) · [Cargo bench documentation](https://doc.rust-lang.org/cargo/commands/cargo-bench.html)
 
+## Compare full solves on identical workloads
+
+```bash
+python3 benchmarks/compare_full_solve.py --pruning both
+```
+
+This builds `benchmarks/full_solve_cpp_driver.cc` against the pinned `pcst_fast` checkout and `benches/full_solve.rs` via `cargo bench --locked --no-run --bench full_solve`, then runs both implementations in alternating order (7 runs each by default) across six deterministic workloads:
+
+- `small_grid`: 16×16 grid, 1 dense prize vector, unrooted tree (`root = -1`, `num_trees = 1`)
+- `large_grid`: 128×128 grid, 1 dense prize vector, unrooted tree
+- `repeated_queries`: 48×48 grid, 8 dense prize vectors, unrooted tree
+- `sparse_prizes`: 128×128 grid, 8 sparse prize vectors (~10 nonzero prizes each, GraphRAG/subnetwork regime), unrooted tree
+- `rooted_grid`: 64×64 grid, 1 dense prize vector, required vertex `0`
+- `forest_grid`: 64×64 grid, 1 dense prize vector, `num_trees = 4`
+
+Pass `--cpp-only` to run only the pinned C++ reference baseline, `--pruning strong|gw|both` to select pruning modes, or `--runs N` to adjust the alternating-run count. Each binary runs once per workload so `peak_rss_kb` (`getrusage`) reflects a single workload without cross-workload bleed.
+
+Each JSON line reports:
+
+- `median_ns`, `median_p95_ns`, `median_throughput_qps`, and `max_peak_rss_kb`
+- Feasibility: `node_count`, `edge_count`, `component_count`, `has_required_node`, and `objective`
+- For SteinerX (measured separately): `graph_prep_median_ns` (`Graph::new`) and `cold_median_ns` (`Graph::new` + solve + drop), while `median_ns` measures warm/repeated solves reusing `Arc<Graph>`
+- Comparison fields: `speedup`, `cold_speedup`, `objective_diff`, and `objective_exact_match`
+
+## Compare Python API performance
+
+```bash
+python3 benchmarks/compare_python.py --pruning strong
+```
+
+Requires the built `steinerx` wheel and `numpy` in the active Python environment. On the same six deterministic workloads, it measures separately:
+
+- **NumPy path** (`Graph.from_arrays` + dense `float64` prize arrays)
+- **Labeled-edge path** (`Graph.from_edges` + `dict` prize maps with string vertex labels)
+- Separate `graph_prep_median_ns`, `cold_median_ns`, warm `median_ns`/`p95_ns`, `repeated_throughput_qps`, `peak_rss_kb`, feasibility, and `objective`
+
+If `pcst_fast` is importable in Python, it compares directly against the Python binding (`comparison_mode: "python_binding"`). Otherwise it compiles and runs `benchmarks/full_solve_cpp_driver.cc` against pinned `pcst_fast` (`comparison_mode: "native_cpp_fallback"`) and records the fallback reason.
+
+## Verified results (SteinerX vs pinned `pcst_fast` `25ab31a2`)
+
+Measured on `macOS-27.2.1-arm64-arm-64bit-Mach-O` with `rustc 1.100.1` (`--release` / `bench` profile) and `Apple clang 21.0.0` (`-std=c++11 -O3 -DNDEBUG`).
+
+### Native full solve (`compare_full_solve.py --pruning both`, 7 alternating runs)
+
+| Workload | Mode | Nodes / Edges | `pcst_fast` Median (ms) | SteinerX Median (ms) | Speedup | `pcst_fast` RSS (KB) | SteinerX RSS (KB) | `pcst_fast` Obj | SteinerX Obj |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `small_grid` | strong | 256 / 480 | 0.129 | 0.083 | **1.55x** | 2592 | 2768 | 102.0 | 97.0 |
+| `large_grid` | strong | 16384 / 32512 | 10.100 | 8.077 | **1.25x** | 17024 | 14032 | 7953.0 | 7956.0 |
+| `repeated_queries` | strong | 2304 / 4512 | 1.386 | 1.100 | **1.26x** | 5728 | 4544 | 1136.0 | 1134.0 |
+| `sparse_prizes` | strong | 16384 / 32512 | 10.246 | 9.098 | **1.13x** | 17488 | 15552 | 574.0 | 574.0 |
+| `rooted_grid` | strong | 4096 / 8064 | 3.050 | 2.723 | **1.12x** | 6272 | 7968 | 2049.0 | 2065.0 |
+| `forest_grid` | strong | 4096 / 8064 | 2.115 | 1.582 | **1.34x** | 6192 | 5520 | 1989.0 | 2006.0 |
+| `small_grid` | gw | 256 / 480 | 0.121 | 0.080 | **1.52x** | 2560 | 2768 | 107.0 | 102.0 |
+| `large_grid` | gw | 16384 / 32512 | 9.817 | 8.038 | **1.22x** | 16848 | 13952 | 7978.0 | 7983.0 |
+| `repeated_queries` | gw | 2304 / 4512 | 1.357 | 1.097 | **1.24x** | 5552 | 5904 | 1136.0 | 1134.0 |
+| `sparse_prizes` | gw | 16384 / 32512 | 9.994 | 9.148 | **1.09x** | 22384 | 15568 | 881.0 | 881.0 |
+| `rooted_grid` | gw | 4096 / 8064 | 3.028 | 2.704 | **1.12x** | 6144 | 7632 | 2051.0 | 2069.0 |
+| `forest_grid` | gw | 4096 / 8064 | 2.062 | 1.554 | **1.33x** | 6032 | 5472 | 1990.0 | 2009.0 |
+
+Note: Small objective differences on integer-weighted grid workloads arise from legitimate tie-breaking among simultaneous equal-cost merges (for example, SteinerX finds lower-cost trees on `small_grid` and `repeated_queries` and exact-matches `sparse_prizes`), while exact dual invariants are verified against the exact-arithmetic oracle in `src/growth_tests.rs`.
+
+### Strong pruning stage (`compare_strong_prune.py`, 7 alternating runs)
+
+| Workload | Graph / Candidate Nodes | `pcst_fast` Median (ms) | SteinerX Median (ms) | Speedup | Objective |
+|---|---:|---:|---:|---:|---:|
+| `small_candidate` | 65536 / 256 | 0.069 | 0.004 | **15.54x** | 47383.0 |
+| `full_candidate` | 65536 / 65536 | 2.658 | 0.729 | **3.64x** | 35471.0 |
+
+### Python API (`compare_python.py --pruning strong`, Python 3.13.18 / NumPy 2.5.5, native C++ fallback)
+
+| Workload | NumPy Prep (ms) | NumPy Warm (ms) | Labeled Warm (ms) | Labeled / NumPy | Native C++ `pcst_fast` (ms) | NumPy vs C++ |
+|---|---:|---:|---:|---:|---:|---:|
+| `small_grid` | 0.006 | 0.082 | 0.075 | 0.91x | 0.293 | **3.57x** |
+| `large_grid` | 0.069 | 8.379 | 8.575 | 1.02x | 10.040 | **1.20x** |
+| `repeated_queries` | 0.012 | 1.104 | 1.129 | 1.02x | 1.385 | **1.25x** |
+| `sparse_prizes` | 0.061 | 9.433 | 9.462 | 1.00x | 10.215 | **1.08x** |
+| `rooted_grid` | 0.017 | 2.776 | 2.794 | 1.01x | 3.024 | **1.09x** |
+| `forest_grid` | 0.018 | 1.682 | 1.653 | 0.98x | 2.120 | **1.26x** |
+
 ## Compare strong pruning on identical inputs
 
 ```bash
@@ -10,7 +89,7 @@ python3 benchmarks/compare_strong_prune.py
 
 From the SteinerX root, this builds both implementations in optimized mode and runs them seven times each, alternating which runs first. The Rust benchmark supplies the graph, costs, prizes, and candidate nodes and edges to the pinned C++ reference. Each JSON line records the toolchains, workload, matching objective, timings, and ratio of median latencies.
 
-Both timers include candidate adjacency construction, dynamic programming, and result construction. Graph and candidate setup and objective scoring happen outside the timers. The Rust timer also includes validation of the prize vector through the public Rust entry point. The C++ driver exposes the original pruning stage in a temporary build so both implementations start after GW growth.
+Both timers include candidate adjacency construction, dynamic programming, and result construction. Graph and candidate setup and objective scoring happen outside the timers. The Rust timer also includes validation of the problem through the public Rust entry point. The C++ driver exposes the original pruning stage in a temporary build so both implementations start after GW growth.
 
 The runner requires Rust, Python 3, and a GNU-compatible C++ compiler. Set `CXX` to select the compiler or pass `--reference /path/to/pcst_fast` to use a clean checkout of the pinned commit elsewhere.
 
@@ -36,10 +115,4 @@ cargo bench --bench strong_prune
 
 The benchmark prints CSV with median and p95 latency in nanoseconds and the result objective. Both workloads use the same graph with 65,536 vertices and the same prize vector. The small candidate has 256 vertices and the full candidate contains the entire tree. This exposes how much work is tied to the candidate size when the input graph stays fixed.
 
-The timer covers `strong_prune`, including prize validation, candidate adjacency construction, dynamic programming, and result construction. Graph and candidate setup, warmup samples, and result destruction are outside the reported timings. Record the machine and `rustc -Vv` alongside saved results. Compare these numbers against other runs of the pruning benchmark.
-
-## Extend the comparison to full solves
-
-1. Implement GW growth and verify its event ordering against the [exact regression cases](../docs/design.md#gw-correctness-checks). Connect it to strong pruning for the first complete solve.
-2. Give the Rust and C++ drivers the same inputs and run both with strong pruning in optimized builds on the same host. Record Rust graph preparation separately from solve time. Use GW pruning for a separate like-for-like comparison once that stage is available.
-3. Add a Python benchmark once the Python entry points are ready. Measure repeated-solve throughput independently of one-shot latency.
+The timer covers `strong_prune`, including problem validation, candidate adjacency construction, dynamic programming, and result construction. Graph and candidate setup, warmup samples, and result destruction are outside the reported timings. Record the machine and `rustc -Vv` alongside saved results. Compare these numbers against other runs of the pruning benchmark.

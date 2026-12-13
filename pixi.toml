@@ -1,0 +1,22 @@
+[workspace]
+name = "steinerx"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+rust = ">=1.85"
+python = ">=3.11,<3.14"
+numpy = ">=1.24"
+maturin = ">=1.9,<2.0"
+pytest = ">=7.0"
+
+[tasks]
+test-rust = "cargo test -p steinerx --lib"
+test-rust-core = "mkdir -p target && rustc --edition 2024 --test src/lib.rs -o target/steinerx_core_test && ./target/steinerx_core_test"
+fmt = "cargo fmt --all"
+fmt-check = "cargo fmt --all -- --check"
+clippy = "cargo clippy -p steinerx --all-targets"
+develop = "maturin develop --release"
+build-wheel = "maturin build --release"
+test-py = { cmd = "pytest", depends-on = ["develop"] }
+bench-full = "python benchmarks/compare_full_solve.py --pruning both"

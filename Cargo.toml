@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/steinerx-py"]
+resolver = "2"
+
 [package]
 name = "steinerx"
 version = "0.1.0"
@@ -7,5 +11,10 @@ description = "Graph construction routines for use inside other algorithms"
 
 [[bench]]
 name = "strong_prune"
+harness = false
+test = false
+
+[[bench]]
+name = "full_solve"
 harness = false
 test = false

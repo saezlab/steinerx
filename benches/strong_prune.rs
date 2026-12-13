@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use steinerx::{Forest, Graph, score, strong_prune};
+use steinerx::{Forest, Graph, Problem, score, strong_prune};
 
 const GRAPH_NODES: usize = 65_536;
 const WARMUPS: usize = 5;
@@ -40,6 +40,8 @@ fn main() {
         return;
     }
 
+    let problem = Problem::tree(Arc::clone(&graph), prizes, None).unwrap();
+
     println!(
         "workload,graph_nodes,candidate_nodes,candidate_edges,warmups,samples,median_ns,p95_ns,objective"
     );
@@ -50,7 +52,7 @@ fn main() {
             (0..num_nodes - 1).collect(),
         )
         .unwrap();
-        measure(name, &candidate, &prizes);
+        measure(name, &candidate, &problem);
     }
 }
 
@@ -80,12 +82,12 @@ fn write_workload(graph: &Graph, prizes: &[f64], mut output: impl Write) -> io::
     output.flush()
 }
 
-fn measure(name: &str, candidate: &Forest, prizes: &[f64]) {
+fn measure(name: &str, candidate: &Forest, problem: &Problem) {
     let mut times = Vec::with_capacity(SAMPLES);
     for sample in 0..WARMUPS + SAMPLES {
         let start = Instant::now();
         let result =
-            black_box(strong_prune(black_box(candidate), black_box(prizes), None).unwrap());
+            black_box(strong_prune(black_box(candidate), black_box(problem)).unwrap());
         let elapsed = start.elapsed().as_nanos();
         drop(result);
         if sample >= WARMUPS {
@@ -96,7 +98,7 @@ fn measure(name: &str, candidate: &Forest, prizes: &[f64]) {
     times.sort_unstable();
     let median = times[SAMPLES / 2];
     let p95 = times[(95 * SAMPLES).div_ceil(100) - 1];
-    let objective = score(&strong_prune(candidate, prizes, None).unwrap(), prizes).unwrap();
+    let objective = score(&strong_prune(candidate, problem).unwrap(), problem).unwrap();
     println!(
         "{name},{},{},{},{WARMUPS},{SAMPLES},{median},{p95},{objective}",
         candidate.graph().num_nodes(),

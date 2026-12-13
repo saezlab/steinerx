@@ -1,23 +1,28 @@
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use super::Forest;
-use crate::score::{ScoreError, check_prize, check_prize_count};
+use crate::{GrowthResult, Problem};
+
+const NONE: usize = usize::MAX;
 
 /// Finds the best nonempty subtree of each component in the candidate forest.
 ///
-/// A required vertex must belong to the candidate. The subtree selected for
-/// its component contains it. Prizes are in the original graph's vertex order.
+/// The candidate must belong to the same graph instance as `problem`, have the
+/// requested number of components, and include the required vertex if present.
 /// The returned forest uses the candidate's graph and original edge IDs.
-pub fn strong_prune(
-    candidate: &Forest,
-    prizes: &[f64],
-    required_node: Option<usize>,
-) -> Result<Forest, PruneError> {
-    check_prize_count(candidate.graph.num_nodes(), prizes.len()).map_err(PruneError::Prizes)?;
-    for (node, &prize) in prizes.iter().enumerate() {
-        check_prize(node, prize).map_err(PruneError::Prizes)?;
+pub fn strong_prune(candidate: &Forest, problem: &Problem) -> Result<Forest, PruneError> {
+    if !Arc::ptr_eq(candidate.graph_arc(), problem.graph_arc()) {
+        return Err(PruneError::GraphMismatch);
     }
-    let required = match required_node {
+    let expected_components = problem.num_trees();
+    let actual_components = candidate.num_components();
+    if actual_components != expected_components {
+        return Err(PruneError::ComponentCountMismatch {
+            expected: expected_components,
+            actual: actual_components,
+        });
+    }
+    let required = match problem.required_node() {
         Some(node) => Some(
             candidate
                 .node_indices
@@ -27,6 +32,7 @@ pub fn strong_prune(
         None => None,
     };
 
+    let prizes = problem.prizes();
     let (offsets, adjacency) = candidate_adjacency(candidate);
     let num_nodes = candidate.node_indices.len();
     let mut payoffs: Vec<_> = candidate
@@ -86,7 +92,7 @@ pub fn strong_prune(
             let Some((parent, edge)) = parent_edge[node] else {
                 continue;
             };
-            if kept_nodes[parent] && payoffs[node] > costs[candidate.edge_indices[edge]] {
+            if kept_nodes[parent] && payoffs[node] - costs[candidate.edge_indices[edge]] > 0.0 {
                 kept_nodes[node] = true;
                 kept_edges[edge] = true;
             }
@@ -110,19 +116,189 @@ pub fn strong_prune(
     })
 }
 
+/// Applies Goemans-Williamson reverse-delete pruning using the growth history.
+///
+/// Allocates fresh local state on each call so `growth` can be borrowed
+/// repeatedly and combined with [`strong_prune`].
+pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
+    let candidate = growth.candidate();
+    let graph = candidate.graph();
+    let endpoints = graph.endpoints();
+    let cand_nodes = candidate.node_indices().len();
+
+    let node_to_local = NodeToLocal::new(candidate);
+    let (offsets, neighbors) = candidate_node_adjacency(candidate, &node_to_local);
+    let mut necessary = vec![false; growth.merged_into.len()];
+    let mut node_deleted = vec![false; cand_nodes];
+    let mut kept_edges = Vec::with_capacity(candidate.edge_indices().len());
+    let mut queue = Vec::new();
+
+    for &edge_index in candidate.edge_indices().iter().rev() {
+        let [u, v] = endpoints[edge_index];
+        let local_u = node_to_local.map(u);
+        let local_v = node_to_local.map(v);
+        if node_deleted[local_u] && node_deleted[local_v] {
+            continue;
+        }
+
+        let merge_event_idx = growth.edge_inactive_merge[edge_index];
+        if merge_event_idx == NONE {
+            mark_clusters_as_necessary(&growth.merged_into, &mut necessary, u);
+            mark_clusters_as_necessary(&growth.merged_into, &mut necessary, v);
+            kept_edges.push(edge_index);
+        } else {
+            let merge_event = &growth.inactive_merge_events[merge_event_idx];
+            if necessary[merge_event.inactive_cluster_index] {
+                kept_edges.push(edge_index);
+                mark_clusters_as_necessary(
+                    &growth.merged_into,
+                    &mut necessary,
+                    merge_event.inactive_cluster_node,
+                );
+                mark_clusters_as_necessary(
+                    &growth.merged_into,
+                    &mut necessary,
+                    merge_event.active_cluster_node,
+                );
+            } else {
+                mark_nodes_as_deleted(
+                    &offsets,
+                    &neighbors,
+                    &mut node_deleted,
+                    &mut queue,
+                    node_to_local.map(merge_event.inactive_cluster_node),
+                    node_to_local.map(merge_event.active_cluster_node),
+                );
+            }
+        }
+    }
+
+    kept_edges.reverse();
+    let kept_nodes = candidate
+        .node_indices()
+        .iter()
+        .zip(node_deleted)
+        .filter_map(|(&node, deleted)| (!deleted).then_some(node))
+        .collect();
+
+    Ok(Forest {
+        graph: Arc::clone(candidate.graph_arc()),
+        node_indices: kept_nodes,
+        edge_indices: kept_edges,
+    })
+}
+
+fn mark_clusters_as_necessary(merged_into: &[usize], necessary: &mut [bool], start: usize) {
+    let mut cur = start;
+    while !necessary[cur] {
+        necessary[cur] = true;
+        let next = merged_into[cur];
+        if next == NONE {
+            return;
+        }
+        cur = next;
+    }
+}
+
+fn mark_nodes_as_deleted(
+    offsets: &[usize],
+    neighbors: &[usize],
+    node_deleted: &mut [bool],
+    queue: &mut Vec<usize>,
+    start_node: usize,
+    parent_node: usize,
+) {
+    node_deleted[start_node] = true;
+    queue.clear();
+    queue.push(start_node);
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        let cur = queue[cursor];
+        cursor += 1;
+        for &next in &neighbors[offsets[cur]..offsets[cur + 1]] {
+            if next == parent_node || node_deleted[next] {
+                continue;
+            }
+            node_deleted[next] = true;
+            queue.push(next);
+        }
+    }
+}
+
+/// Adaptive zero-hash mapping from graph vertex IDs to local candidate indices `0..cand_nodes`.
+enum NodeToLocal<'a> {
+    Identity,
+    BinarySearch(&'a [usize]),
+    Dense(Vec<usize>),
+}
+
+impl<'a> NodeToLocal<'a> {
+    fn new(candidate: &'a Forest) -> Self {
+        let num_nodes = candidate.graph.num_nodes();
+        let cand_nodes = candidate.node_indices.len();
+        if cand_nodes == num_nodes {
+            Self::Identity
+        } else if cand_nodes <= 512 || cand_nodes.saturating_mul(16) < num_nodes {
+            Self::BinarySearch(&candidate.node_indices)
+        } else {
+            let mut to_local = vec![0usize; num_nodes];
+            for (local, &node) in candidate.node_indices.iter().enumerate() {
+                to_local[node] = local;
+            }
+            Self::Dense(to_local)
+        }
+    }
+
+    #[inline]
+    fn map(&self, node: usize) -> usize {
+        match self {
+            Self::Identity => node,
+            Self::BinarySearch(nodes) => nodes
+                .binary_search(&node)
+                .expect("validated forest endpoint"),
+            Self::Dense(to_local) => to_local[node],
+        }
+    }
+}
+
+/// Build flat CSR adjacency over local candidate indices for the candidate edges.
+fn candidate_node_adjacency(
+    candidate: &Forest,
+    node_to_local: &NodeToLocal<'_>,
+) -> (Vec<usize>, Vec<usize>) {
+    let cand_nodes = candidate.node_indices.len();
+    let endpoints = candidate.graph.endpoints();
+    let mut offsets = vec![0; cand_nodes + 1];
+    let mut local_edges = Vec::with_capacity(candidate.edge_indices.len());
+    for &edge in &candidate.edge_indices {
+        let [u, v] = endpoints[edge];
+        let (u, v) = (node_to_local.map(u), node_to_local.map(v));
+        offsets[u + 1] += 1;
+        offsets[v + 1] += 1;
+        local_edges.push((u, v));
+    }
+    for node in 1..offsets.len() {
+        offsets[node] += offsets[node - 1];
+    }
+    let mut neighbors = vec![0; 2 * local_edges.len()];
+    let mut next = offsets[..cand_nodes].to_vec();
+    for (u, v) in local_edges {
+        neighbors[next[u]] = v;
+        neighbors[next[v]] = u;
+        next[u] += 1;
+        next[v] += 1;
+    }
+    (offsets, neighbors)
+}
+
 /// Build flat adjacency over just the candidate vertices and edges.
 fn candidate_adjacency(candidate: &Forest) -> (Vec<usize>, Vec<(usize, usize)>) {
-    let local_by_node: HashMap<_, _> = candidate
-        .node_indices
-        .iter()
-        .enumerate()
-        .map(|(local, &node)| (node, local))
-        .collect();
+    let node_to_local = NodeToLocal::new(candidate);
     let mut offsets = vec![0; candidate.node_indices.len() + 1];
     let mut local_edges = Vec::with_capacity(candidate.edge_indices.len());
     for &edge in &candidate.edge_indices {
         let [u, v] = candidate.graph.endpoints()[edge];
-        let (u, v) = (local_by_node[&u], local_by_node[&v]);
+        let (u, v) = (node_to_local.map(u), node_to_local.map(v));
         offsets[u + 1] += 1;
         offsets[v + 1] += 1;
         local_edges.push((u, v));
@@ -143,9 +319,10 @@ fn candidate_adjacency(candidate: &Forest) -> (Vec<usize>, Vec<(usize, usize)>) 
 }
 
 /// Invalid input or a payoff outside the finite floating-point range.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum PruneError {
-    Prizes(ScoreError),
+    GraphMismatch,
+    ComponentCountMismatch { expected: usize, actual: usize },
     MissingRequiredNode(usize),
     PayoffOverflow(usize),
 }
@@ -153,7 +330,16 @@ pub enum PruneError {
 impl fmt::Display for PruneError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Prizes(error) => error.fmt(formatter),
+            Self::GraphMismatch => {
+                write!(
+                    formatter,
+                    "candidate forest does not belong to the problem's graph"
+                )
+            }
+            Self::ComponentCountMismatch { expected, actual } => write!(
+                formatter,
+                "candidate forest has {actual} components, expected {expected}"
+            ),
             Self::MissingRequiredNode(node) => {
                 write!(
                     formatter,
@@ -170,42 +356,57 @@ impl fmt::Display for PruneError {
     }
 }
 
-impl std::error::Error for PruneError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Prizes(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for PruneError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{PruneError, strong_prune};
-    use crate::{Forest, Graph, ScoreError, score};
+    use super::{NodeToLocal, PruneError, strong_prune};
+    use crate::{Forest, Graph, Problem, score};
     use std::sync::Arc;
 
     #[test]
     fn prunes_branches_and_preserves_a_required_vertex_and_singletons() {
         let graph =
             Arc::new(Graph::new(5, vec![[0, 1], [1, 2], [0, 2]], vec![2.0, 4.0, 0.0]).unwrap());
-        let candidate = Forest::new(graph, vec![0, 1, 2, 3], vec![0, 1]).unwrap();
-        let prizes = [6.0, 5.0, 1.0, 0.0, 0.0];
+        let candidate = Forest::new(Arc::clone(&graph), vec![0, 1, 2, 3], vec![0, 1]).unwrap();
+        let prizes = vec![6.0, 5.0, 1.0, 0.0, 0.0];
 
-        let pruned = strong_prune(&candidate, &prizes, None).unwrap();
+        let forest_problem = Problem::forest(Arc::clone(&graph), prizes.clone(), 2).unwrap();
+        let pruned = strong_prune(&candidate, &forest_problem).unwrap();
         assert_eq!(pruned.node_indices(), &[0, 1, 3]);
         assert_eq!(pruned.edge_indices(), &[0]);
         assert_eq!(pruned.num_components(), 2);
-        assert_eq!(score(&pruned, &prizes).unwrap(), 3.0);
+        assert_eq!(score(&pruned, &forest_problem).unwrap(), 3.0);
 
-        let rooted = strong_prune(&candidate, &prizes, Some(2)).unwrap();
-        assert_eq!(rooted.node_indices(), &[0, 1, 2, 3]);
+        let tree_problem = Problem::tree(Arc::clone(&graph), prizes.clone(), Some(2)).unwrap();
+        let single_comp = Forest::new(Arc::clone(&graph), vec![0, 1, 2], vec![0, 1]).unwrap();
+        let rooted = strong_prune(&single_comp, &tree_problem).unwrap();
+        assert_eq!(rooted.node_indices(), &[0, 1, 2]);
         assert_eq!(rooted.edge_indices(), &[0, 1]);
-        assert_eq!(score(&rooted, &prizes).unwrap(), 6.0);
-        assert!(matches!(
-            strong_prune(&candidate, &prizes, Some(4)),
-            Err(PruneError::MissingRequiredNode(4))
-        ));
+        assert_eq!(score(&rooted, &tree_problem).unwrap(), 6.0);
+
+        assert_eq!(
+            strong_prune(&candidate, &tree_problem).unwrap_err(),
+            PruneError::ComponentCountMismatch {
+                expected: 1,
+                actual: 2
+            }
+        );
+
+        let missing_req_problem =
+            Problem::tree(Arc::clone(&graph), prizes.clone(), Some(4)).unwrap();
+        assert_eq!(
+            strong_prune(&single_comp, &missing_req_problem).unwrap_err(),
+            PruneError::MissingRequiredNode(4)
+        );
+
+        let other_graph =
+            Arc::new(Graph::new(5, vec![[0, 1], [1, 2], [0, 2]], vec![2.0, 4.0, 0.0]).unwrap());
+        let other_problem = Problem::forest(other_graph, prizes, 2).unwrap();
+        assert_eq!(
+            strong_prune(&candidate, &other_problem).unwrap_err(),
+            PruneError::GraphMismatch
+        );
     }
 
     #[test]
@@ -222,11 +423,12 @@ mod tests {
             Forest::new(Arc::clone(&graph), (0..6).collect(), (0..5).collect()).unwrap();
 
         for prizes in [
-            [0.0; 6],
-            [1.0, 0.0, 1.0, 12.0, 6.0, 0.0],
-            [8.0, 2.0, 0.0, 1.0, 1.0, 5.0],
+            vec![0.0; 6],
+            vec![1.0, 0.0, 1.0, 12.0, 6.0, 0.0],
+            vec![8.0, 2.0, 0.0, 1.0, 1.0, 5.0],
         ] {
             for required in std::iter::once(None).chain((0..6).map(Some)) {
+                let problem = Problem::tree(Arc::clone(&graph), prizes.clone(), required).unwrap();
                 let mut expected = f64::INFINITY;
                 for set in 1u32..(1 << 6) {
                     let includes = |node| set & (1u32 << node) != 0;
@@ -243,39 +445,117 @@ mod tests {
                     // A nonempty induced subset of a tree is connected iff m + 1 == n.
                     if edges.len() + 1 == nodes.len() {
                         let tree = Forest::new(Arc::clone(&graph), nodes, edges).unwrap();
-                        expected = expected.min(score(&tree, &prizes).unwrap());
+                        expected = expected.min(score(&tree, &problem).unwrap());
                     }
                 }
 
-                let result = strong_prune(&candidate, &prizes, required).unwrap();
+                let result = strong_prune(&candidate, &problem).unwrap();
                 assert_eq!(result.num_components(), 1);
                 if let Some(node) = required {
                     assert!(result.node_indices().contains(&node));
                 }
-                assert_eq!(score(&result, &prizes).unwrap(), expected);
+                assert_eq!(score(&result, &problem).unwrap(), expected);
             }
         }
     }
 
     #[test]
-    fn rejects_invalid_prizes_and_overflowing_payoffs() {
+    fn rejects_overflowing_payoffs() {
         let graph = Arc::new(Graph::new(2, vec![[0, 1]], vec![0.0]).unwrap());
-        let candidate = Forest::new(graph, vec![0, 1], vec![0]).unwrap();
+        let candidate = Forest::new(Arc::clone(&graph), vec![0, 1], vec![0]).unwrap();
+        let problem = Problem::tree(graph, vec![f64::MAX; 2], None).unwrap();
 
+        assert_eq!(
+            strong_prune(&candidate, &problem).unwrap_err(),
+            PruneError::PayoffOverflow(0)
+        );
+    }
+
+    #[test]
+    fn strong_prune_exercises_all_adaptive_node_mapper_branches() {
+        // 1. Identity branch: candidate covers the full graph.
+        let full_graph = Arc::new(
+            Graph::new(
+                4,
+                vec![[0, 1], [1, 2], [2, 3]],
+                vec![2.0, 2.0, 5.0],
+            )
+            .unwrap(),
+        );
+        let full_cand =
+            Forest::new(Arc::clone(&full_graph), vec![0, 1, 2, 3], vec![0, 1, 2]).unwrap();
         assert!(matches!(
-            strong_prune(&candidate, &[1.0], None),
-            Err(PruneError::Prizes(ScoreError::LengthMismatch { .. }))
+            NodeToLocal::new(&full_cand),
+            NodeToLocal::Identity
         ));
+        let full_problem = Problem::tree(full_graph, vec![4.0, 4.0, 4.0, 1.0], None).unwrap();
+        let full_pruned = strong_prune(&full_cand, &full_problem).unwrap();
+        assert_eq!(full_pruned.node_indices(), &[0, 1, 2]);
+        assert_eq!(full_pruned.edge_indices(), &[0, 1]);
+        assert_eq!(score(&full_pruned, &full_problem).unwrap(), 5.0);
+
+        // 2. BinarySearch branch: tiny sparse candidate in a large graph.
+        let sparse_nodes = vec![10, 250, 1000, 5000, 9999];
+        let sparse_graph = Arc::new(
+            Graph::new(
+                10_000,
+                vec![[10, 250], [250, 1000], [1000, 5000], [5000, 9999]],
+                vec![5.0, 1.0, 1.0, 5.0],
+            )
+            .unwrap(),
+        );
+        let sparse_cand =
+            Forest::new(Arc::clone(&sparse_graph), sparse_nodes, vec![0, 1, 2, 3]).unwrap();
         assert!(matches!(
-            strong_prune(&candidate, &[0.0, f64::NAN], None),
-            Err(PruneError::Prizes(ScoreError::InvalidPrize {
-                node_index: 1,
-                ..
-            }))
+            NodeToLocal::new(&sparse_cand),
+            NodeToLocal::BinarySearch(_)
         ));
+        let mut sparse_prizes = vec![0.0; 10_000];
+        sparse_prizes[10] = 1.0;
+        sparse_prizes[250] = 4.0;
+        sparse_prizes[1000] = 4.0;
+        sparse_prizes[5000] = 4.0;
+        sparse_prizes[9999] = 1.0;
+        let sparse_problem = Problem::tree(sparse_graph, sparse_prizes, None).unwrap();
+        let sparse_pruned = strong_prune(&sparse_cand, &sparse_problem).unwrap();
+        assert_eq!(sparse_pruned.node_indices(), &[250, 1000, 5000]);
+        assert_eq!(sparse_pruned.edge_indices(), &[1, 2]);
+        assert_eq!(score(&sparse_pruned, &sparse_problem).unwrap(), 4.0);
+
+        // 3. Dense branch: medium-density candidate (> 512 nodes, >= num_nodes / 16, < num_nodes).
+        let num_nodes = 1000;
+        let cand_nodes: Vec<usize> = (200..800).collect(); // 600 nodes
+        let mut edges = Vec::with_capacity(cand_nodes.len() - 1);
+        let mut costs = Vec::with_capacity(cand_nodes.len() - 1);
+        for pair in cand_nodes.windows(2) {
+            edges.push([pair[0], pair[1]]);
+            // Make only the middle segment [400..=402] profitable; outer edges are expensive.
+            let cost = if pair[0] >= 400 && pair[1] <= 402 {
+                1.0
+            } else {
+                10.0
+            };
+            costs.push(cost);
+        }
+        let dense_graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+        let dense_cand = Forest::new(
+            Arc::clone(&dense_graph),
+            cand_nodes,
+            (0..599).collect(),
+        )
+        .unwrap();
         assert!(matches!(
-            strong_prune(&candidate, &[f64::MAX; 2], None),
-            Err(PruneError::PayoffOverflow(0))
+            NodeToLocal::new(&dense_cand),
+            NodeToLocal::Dense(_)
         ));
+        let mut dense_prizes = vec![0.0; num_nodes];
+        dense_prizes[400] = 5.0;
+        dense_prizes[401] = 5.0;
+        dense_prizes[402] = 5.0;
+        let dense_problem = Problem::tree(dense_graph, dense_prizes, None).unwrap();
+        let dense_pruned = strong_prune(&dense_cand, &dense_problem).unwrap();
+        assert_eq!(dense_pruned.node_indices(), &[400, 401, 402]);
+        assert_eq!(dense_pruned.edge_indices(), &[200, 201]);
+        assert_eq!(score(&dense_pruned, &dense_problem).unwrap(), 2.0);
     }
 }

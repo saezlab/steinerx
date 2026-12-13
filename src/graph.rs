@@ -16,7 +16,7 @@ impl Graph {
     pub fn new(
         num_nodes: usize,
         endpoints: Vec<[usize; 2]>,
-        edge_costs: Vec<f64>,
+        mut edge_costs: Vec<f64>,
     ) -> Result<Self, GraphError> {
         if endpoints.len() != edge_costs.len() {
             return Err(GraphError::LengthMismatch {
@@ -25,7 +25,7 @@ impl Graph {
             });
         }
 
-        for (edge_index, (&[u, v], &cost)) in endpoints.iter().zip(&edge_costs).enumerate() {
+        for (edge_index, (&[u, v], cost)) in endpoints.iter().zip(&mut edge_costs).enumerate() {
             for endpoint in [u, v] {
                 if endpoint >= num_nodes {
                     return Err(GraphError::EndpointOutOfRange {
@@ -35,8 +35,14 @@ impl Graph {
                     });
                 }
             }
-            if !cost.is_finite() || cost < 0.0 {
-                return Err(GraphError::InvalidCost { edge_index, cost });
+            if !cost.is_finite() || *cost < 0.0 {
+                return Err(GraphError::InvalidCost {
+                    edge_index,
+                    cost: *cost,
+                });
+            }
+            if *cost == 0.0 {
+                *cost = 0.0;
             }
         }
 
@@ -49,6 +55,10 @@ impl Graph {
 
     pub fn num_nodes(&self) -> usize {
         self.num_nodes
+    }
+
+    pub fn num_edges(&self) -> usize {
+        self.endpoints.len()
     }
 
     pub fn endpoints(&self) -> &[[usize; 2]] {
@@ -142,5 +152,12 @@ mod tests {
                 Err(GraphError::InvalidCost { edge_index: 0, .. })
             ));
         }
+    }
+
+    #[test]
+    fn canonicalizes_negative_zero_costs() {
+        let graph = Graph::new(2, vec![[0, 1], [1, 0]], vec![-0.0, 2.5]).unwrap();
+        assert_eq!(graph.edge_costs(), &[0.0, 2.5]);
+        assert!(graph.edge_costs()[0].is_sign_positive());
     }
 }
