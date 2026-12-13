@@ -20,3 +20,4 @@ develop = "maturin develop --release"
 build-wheel = "maturin build --release"
 test-py = { cmd = "pytest", depends-on = ["develop"] }
 bench-full = "python benchmarks/compare_full_solve.py --pruning both"
+verify-parity = "python benchmarks/verify_parity.py"

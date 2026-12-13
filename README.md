@@ -33,12 +33,13 @@ pixi install
 pixi run test-rust
 pixi run test-py
 pixi run build-wheel
+pixi run verify-parity
 pixi run bench-full
 ```
 
-## Benchmarks
+## Benchmarks and parity
 
-On Apple Silicon (`rustc 1.100.1` vs `pcst_fast` `25ab31a2` compiled with `Apple clang 21.0.0 -O3`), SteinerX achieves **1.09x–1.55x** full-solve speedups over C++ `pcst_fast` across all six grid/forest/sparse-prize workloads with matching or lower peak RSS (`14.0–15.6 MB` vs `16.8–22.4 MB` on 16k-node grids), and **3.6x–15.5x** speedups on standalone strong pruning. Both the NumPy and labeled Python warm-query paths also outperform the native C++ reference (`1.08x–3.57x`). See [benchmarks/README.md](benchmarks/README.md) for full tables and methodology.
+On Apple Silicon (`rustc 1.100.1` vs `pcst_fast` `25ab31a2` compiled with `Apple clang 21.0.0 -O3`), SteinerX achieves **1.09x–1.55x** full-solve speedups over C++ `pcst_fast` across all six grid/forest/sparse-prize workloads with matching or lower peak RSS (`14.0–15.6 MB` vs `16.8–22.4 MB` on 16k-node grids), and **3.6x–15.5x** speedups on standalone strong pruning. Both the NumPy and labeled Python warm-query paths also outperform the native C++ reference (`1.08x–3.57x`). Across the 440-case parity suite (`verify-parity`), SteinerX matches `pcst_fast` identically on **320/320** continuous-weight and structural edge cases (Erdős–Rényi, Barabási–Albert, grids, DIMACS-style geometric/clustered/sparse graphs, and edge cases across `strong` and `gw` pruning) and stays feasible and unbiased (`-0.53%` to `+0.05%` mean relative difference) on **120/120** tied integer-weight cases. See [benchmarks/README.md](benchmarks/README.md) for full tables and methodology.
 
 ## Attribution and license
 

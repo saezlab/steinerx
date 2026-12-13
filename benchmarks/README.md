@@ -61,7 +61,7 @@ Measured on `macOS-27.2.1-arm64-arm-64bit-Mach-O` with `rustc 1.100.1` (`--relea
 | `rooted_grid` | gw | 4096 / 8064 | 3.028 | 2.704 | **1.12x** | 6144 | 7632 | 2051.0 | 2069.0 |
 | `forest_grid` | gw | 4096 / 8064 | 2.062 | 1.554 | **1.33x** | 6032 | 5472 | 1990.0 | 2009.0 |
 
-Note: Small objective differences on integer-weighted grid workloads arise from legitimate tie-breaking among simultaneous equal-cost merges (for example, SteinerX finds lower-cost trees on `small_grid` and `repeated_queries` and exact-matches `sparse_prizes`), while exact dual invariants are verified against the exact-arithmetic oracle in `src/growth_tests.rs`.
+Note: Small objective differences on integer-weighted grid workloads arise from legitimate pairing-heap tie-breaking among simultaneous equal-cost merges (for example, SteinerX finds lower-cost trees on `small_grid` and `repeated_queries` and exact-matches `sparse_prizes`). Perturbing those same six grids to break exact ties yields 12/12 exact parity with `pcst_fast`; see [Validate parity and solution quality](#validate-parity-and-solution-quality) below, alongside the exact-arithmetic dual invariant checks in `src/growth_tests.rs`.
 
 ### Strong pruning stage (`compare_strong_prune.py`, 7 alternating runs)
 
@@ -80,6 +80,40 @@ Note: Small objective differences on integer-weighted grid workloads arise from 
 | `sparse_prizes` | 0.061 | 9.433 | 9.462 | 1.00x | 10.215 | **1.08x** |
 | `rooted_grid` | 0.017 | 2.776 | 2.794 | 1.01x | 3.024 | **1.09x** |
 | `forest_grid` | 0.018 | 1.682 | 1.653 | 0.98x | 2.120 | **1.26x** |
+
+## Validate parity and solution quality
+
+```bash
+python3 benchmarks/verify_parity.py
+# or via Pixi:
+pixi run verify-parity
+```
+
+Pass `--json` for machine-readable output or `--reference /path/to/pcst_fast` to point at a clean checkout of the pinned commit elsewhere.
+
+The suite runs 440 batched comparisons (220 graphs × both `strong` and `gw` pruning) against pinned `pcst_fast` across three groups:
+
+- **Continuous-weight parity (300 cases):** Perturbed versions of the six benchmark grids, Erdős–Rényi random graphs, Barabási–Albert scale-free hubs, continuous 2D grids (dense and sparse prizes), DIMACS-style 2D Euclidean k-NN geometric graphs, multi-community clustered-bridge graphs, and large sparse-terminal GraphRAG graphs (`n = 1000..2000`), spanning unrooted trees, rooted trees, and multi-tree forests. In this regime event times are distinct, so SteinerX is asserted to match `pcst_fast` identically on `node_count`, `edge_count`, and `objective` (`rel_tol = 1e-9`).
+- **Structural edge cases (20 cases):** Single-vertex rooted/unrooted graphs, all-zero prizes, singleton forests (`num_trees = n`), disconnected forests, isolated required roots, parallel edges with distinct costs, zero-cost mixed edges, and self-loops, all asserted for exact parity.
+- **Tied discrete-weight quality (120 cases):** Unperturbed integer benchmark grids, integer Barabási–Albert hubs, and rounded-integer geometric graphs where simultaneous equal-time merges trigger legitimate heap tie-breaking. Asserts feasibility (`component_count`, required vertex, `edge_count == node_count - component_count`), SteinerX `strong <= gw` dominance on every graph, and unbiased quality (`|mean_rel_diff| <= 1.0%` per family).
+
+### Verified parity results (SteinerX vs pinned `pcst_fast` `25ab31a2`)
+
+| Family | Regime | Exact Match | Obj Tie | SteinerX < Ref | Ref < SteinerX | Mean Rel Diff | Max \|Rel Diff\| |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `perturbed_benchmarks` | exact | **12/12** | 12/12 | 0 | 0 | 0.0000% | 0.0000% |
+| `erdos_renyi` | exact | **60/60** | 60/60 | 0 | 0 | 0.0000% | 0.0000% |
+| `barabasi_albert` | exact | **60/60** | 60/60 | 0 | 0 | 0.0000% | 0.0000% |
+| `grid_continuous` | exact | **48/48** | 48/48 | 0 | 0 | 0.0000% | 0.0000% |
+| `dimacs_geometric` | exact | **48/48** | 48/48 | 0 | 0 | 0.0000% | 0.0000% |
+| `dimacs_clustered_bridges` | exact | **48/48** | 48/48 | 0 | 0 | 0.0000% | 0.0000% |
+| `dimacs_sparse_graphrag` | exact | **24/24** | 24/24 | 0 | 0 | 0.0000% | 0.0000% |
+| `edge_cases` | exact | **20/20** | 20/20 | 0 | 0 | 0.0000% | 0.0000% |
+| `tied_benchmarks` | tied | 2/12 | 2/12 | 4 | 6 | -0.5299% | 4.9020% |
+| `tied_barabasi_albert` | tied | 23/60 | 31/60 | 12 | 17 | +0.0460% | 4.8387% |
+| `tied_dimacs_geometric` | tied | 3/48 | 34/48 | 12 | 2 | -0.3022% | 2.0000% |
+
+Result: **320/320** exact-regime cases match `pcst_fast` identically across both pruning modes, and all **120/120** tied discrete-weight cases are feasible with slightly lower mean objective on average.
 
 ## Compare strong pruning on identical inputs
 
