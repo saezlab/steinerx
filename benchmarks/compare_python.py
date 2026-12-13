@@ -38,29 +38,20 @@ def p95(values):
 
 
 def solve_steinerx(steinerx, exp, graph, prizes, required_node, num_trees, pruning):
-    if pruning == "strong":
-        if required_node is not None:
-            sol = steinerx.prize_collecting_tree(
-                graph, prizes=prizes, required_node=required_node
-            )
-        elif num_trees == 1:
-            sol = steinerx.prize_collecting_tree(graph, prizes=prizes, required_node=None)
-        else:
-            sol = steinerx.prize_collecting_forest(graph, prizes=prizes, num_trees=num_trees)
-        return sol.forest, float(sol.objective)
-
+    del exp  # top-level API natively supports both 'strong' and 'gw' pruning
     if required_node is not None:
-        problem = exp.PrizeCollectingProblem.tree(
-            graph, prizes=prizes, required_node=required_node
+        sol = steinerx.prize_collecting_tree(
+            graph, prizes=prizes, required_node=required_node, pruning=pruning
         )
     elif num_trees == 1:
-        problem = exp.PrizeCollectingProblem.tree(graph, prizes=prizes, required_node=None)
+        sol = steinerx.prize_collecting_tree(
+            graph, prizes=prizes, required_node=None, pruning=pruning
+        )
     else:
-        problem = exp.PrizeCollectingProblem.forest(graph, prizes=prizes, num_trees=num_trees)
-    growth = exp.grow_moats(problem)
-    forest = exp.gw_prune(growth)
-    objective = float(exp.score(forest, problem=problem))
-    return forest, objective
+        sol = steinerx.prize_collecting_forest(
+            graph, prizes=prizes, num_trees=num_trees, pruning=pruning
+        )
+    return sol.forest, float(sol.objective)
 
 
 def bench_numpy_path(steinerx, exp, np, spec, pruning):

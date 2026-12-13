@@ -158,6 +158,42 @@ class TestLabeledGraphAndPrizes:
         _assert_readonly_i64(sol.node_indices)
         _assert_readonly_i64(sol.edge_indices)
 
+    def test_from_edges_validation_and_cost_types(self) -> None:
+        from fractions import Fraction
+
+        # Generators, list triples, int/float/numpy/Fraction costs, tuple labels
+        gen_edges = (
+            item
+            for item in [
+                (("gene", 1), ("gene", 2), 2),
+                [("gene", 2), ("gene", 3), np.float64(1.5)],
+                (("gene", 3), ("gene", 4), Fraction(1, 2)),
+            ]
+        )
+        g = Graph.from_edges(gen_edges, source_edge_ids=("e0", "e1", "e2"))
+        assert g.num_nodes == 4
+        assert g.num_edges == 3
+        assert g.source_edge_ids == ("e0", "e1", "e2")
+
+        # Reject invalid edge shapes and invalid costs
+        for bad_edges in (
+            [("a", "b")],  # too short
+            [("a", "b", 1.0, 2.0)],  # too long
+            ["abc"],  # str is not tuple/list
+            [("a", "b", True)],  # bool cost
+            [("a", "b", -0.5)],  # negative
+            [("a", "b", math.nan)],  # NaN
+            [("a", "b", math.inf)],  # Inf
+            [("a", "b", "1.5")],  # str cost
+            [("a", "b", 1 + 2j)],  # complex cost
+        ):
+            with pytest.raises(ValueError):
+                Graph.from_edges(bad_edges)  # type: ignore[arg-type]
+
+        # Unhashable node label propagates TypeError
+        with pytest.raises(TypeError):
+            Graph.from_edges([(["unhashable"], "b", 1.0)])  # type: ignore[list-item]
+
     def test_prize_mapping_omitted_and_unknown_keys(self) -> None:
         graph = Graph.from_edges([("src", "mid", 2.0), ("mid", "dst", 1.0)])
         sol = prize_collecting_tree(graph, prizes={"src": 5.0, "dst": 8.0})
@@ -286,3 +322,45 @@ class TestComposableStages:
         assert hasattr(steinerx, "Solution")
         assert hasattr(steinerx, "prize_collecting_tree")
         assert hasattr(steinerx, "prize_collecting_forest")
+
+    def test_top_level_pruning_option_strong_and_gw(self) -> None:
+        # Canonical 2-node case where GW retains both (obj=3.0) and strong drops v1 (obj=2.0).
+        g = Graph.from_edges([("u", "v", 3.0)])
+        prizes = {"u": 10.0, "v": 2.0}
+
+        sol_default = prize_collecting_tree(g, prizes=prizes)
+        sol_strong = prize_collecting_tree(g, prizes=prizes, pruning="strong")
+        sol_gw = prize_collecting_tree(g, prizes=prizes, pruning="gw")
+
+        assert sol_default.nodes == ("u",)
+        assert sol_default.objective == pytest.approx(2.0)
+        assert sol_strong.nodes == ("u",)
+        assert sol_strong.objective == pytest.approx(2.0)
+        assert set(sol_gw.nodes) == {"u", "v"}
+        assert list(sol_gw.edge_indices) == [0]
+        assert sol_gw.objective == pytest.approx(3.0)
+
+        # Forest pruning="gw" matches explicit experimental pipeline
+        g_forest = Graph.from_edges([("a", "b", 3.0), ("c", "d", 3.0)])
+        f_prizes = {"a": 10.0, "b": 2.0, "c": 10.0, "d": 2.0}
+        f_strong = prize_collecting_forest(g_forest, prizes=f_prizes, num_trees=2, pruning="strong")
+        f_gw = prize_collecting_forest(g_forest, prizes=f_prizes, num_trees=2, pruning="gw")
+        prob = PrizeCollectingProblem.forest(g_forest, prizes=f_prizes, num_trees=2)
+        exp_gw = gw_prune(grow_moats(prob))
+
+        assert f_strong.objective == pytest.approx(4.0)
+        assert f_gw.objective == pytest.approx(6.0)
+        assert list(f_gw.node_indices) == list(exp_gw.node_indices)
+        assert list(f_gw.edge_indices) == list(exp_gw.edge_indices)
+
+        # Reject invalid pruning values cleanly
+        for bad_str in ("none", "simple", "GW", "STRONG", ""):
+            with pytest.raises(ValueError):
+                prize_collecting_tree(g, prizes=prizes, pruning=bad_str)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                prize_collecting_forest(g, prizes=prizes, num_trees=1, pruning=bad_str)  # type: ignore[arg-type]
+        for bad_type in (None, 1, True):
+            with pytest.raises(TypeError):
+                prize_collecting_tree(g, prizes=prizes, pruning=bad_type)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                prize_collecting_forest(g, prizes=prizes, num_trees=1, pruning=bad_type)  # type: ignore[arg-type]

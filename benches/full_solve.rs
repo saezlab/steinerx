@@ -6,31 +6,20 @@ use std::{
     time::Instant,
 };
 
-use steinerx::{
-    Forest, Graph, Problem, grow_moats, gw_prune, prize_collecting_forest, prize_collecting_tree,
-    score,
-};
+use steinerx::{Forest, Graph, Problem, Pruning, solve};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pruning {
-    Strong,
-    Gw,
+fn parse_pruning(s: &str) -> Option<Pruning> {
+    match s {
+        "strong" => Some(Pruning::Strong),
+        "gw" => Some(Pruning::Gw),
+        _ => None,
+    }
 }
 
-impl Pruning {
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "strong" => Some(Self::Strong),
-            "gw" => Some(Self::Gw),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Strong => "strong",
-            Self::Gw => "gw",
-        }
+fn pruning_as_str(pruning: Pruning) -> &'static str {
+    match pruning {
+        Pruning::Strong => "strong",
+        Pruning::Gw => "gw",
     }
 }
 
@@ -73,32 +62,16 @@ fn solve_once(
     pruning: Pruning,
 ) -> (Forest, f64) {
     let required_node = if root >= 0 { Some(root as usize) } else { None };
-    match pruning {
-        Pruning::Strong => {
-            let sol = if let Some(req) = required_node {
-                prize_collecting_tree(graph, prizes, Some(req)).unwrap()
-            } else if num_trees == 1 {
-                prize_collecting_tree(graph, prizes, None).unwrap()
-            } else {
-                prize_collecting_forest(graph, prizes, num_trees).unwrap()
-            };
-            let objective = sol.objective();
-            (sol.into_forest(), objective)
-        }
-        Pruning::Gw => {
-            let problem = if let Some(req) = required_node {
-                Problem::tree(graph, prizes, Some(req)).unwrap()
-            } else if num_trees == 1 {
-                Problem::tree(graph, prizes, None).unwrap()
-            } else {
-                Problem::forest(graph, prizes, num_trees).unwrap()
-            };
-            let growth = grow_moats(&problem).unwrap();
-            let forest = gw_prune(&growth).unwrap();
-            let objective = score(&forest, &problem).unwrap();
-            (forest, objective)
-        }
-    }
+    let problem = if let Some(req) = required_node {
+        Problem::tree(graph, prizes, Some(req)).unwrap()
+    } else if num_trees == 1 {
+        Problem::tree(graph, prizes, None).unwrap()
+    } else {
+        Problem::forest(graph, prizes, num_trees).unwrap()
+    };
+    let sol = solve(&problem, pruning).unwrap();
+    let objective = sol.objective();
+    (sol.into_forest(), objective)
 }
 
 struct WorkloadCase {
@@ -222,7 +195,7 @@ fn read_case_text<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> WorkloadCas
     let samples: usize = tokens.next().unwrap().parse().unwrap();
     let root: isize = tokens.next().unwrap().parse().unwrap();
     let num_trees: usize = tokens.next().unwrap().parse().unwrap();
-    let input_pruning = Pruning::parse(tokens.next().unwrap()).expect("invalid pruning mode");
+    let input_pruning = parse_pruning(tokens.next().unwrap()).expect("invalid pruning mode");
 
     let mut endpoints = Vec::with_capacity(num_edges);
     let mut costs = Vec::with_capacity(num_edges);
@@ -369,7 +342,7 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
         "{name},{},{num_nodes},{num_edges},{num_queries},{root},{num_trees},{warmups},{samples},\
          {graph_prep_ns},{cold_median_ns},{median_ns},{p95_ns},{throughput_qps:.10},\
          {peak_rss_kb},{node_count},{edge_count},{component_count},{has_required_node},{objective}",
-        pruning.as_str()
+        pruning_as_str(pruning)
     );
 }
 
@@ -387,7 +360,7 @@ fn main() {
         if args[i] == "--pruning" {
             i += 1;
             let val = args.get(i).expect("missing value for --pruning");
-            cli_pruning = Some(Pruning::parse(val).expect("unsupported pruning mode"));
+            cli_pruning = Some(parse_pruning(val).expect("unsupported pruning mode"));
         } else if args[i] == "--input-bin" {
             i += 1;
             let val = args.get(i).expect("missing value for --input-bin");

@@ -32,9 +32,9 @@ Each run writes `metadata.json` (git commits for SteinerX and `pcst_fast`, `rust
 
 1. `fig1_size_scaling`: Log-log runtime vs edges $m$ (with $O(m \log n)$ slope guide) and speedup ratio across **2D Grid**, **Barabási–Albert**, **Erdős–Rényi**, and **2D Geometric k-NN**.
 2. `fig2_memory_scaling`: Peak RSS (MB) scaling across all four topologies (native C++, native Rust, and Python NumPy).
-3. `fig3_density_and_sparsity`: Edge-density sensitivity ($\bar{d} \in \{3, 6, 12, 24, 48\}$) and terminal-sparsity sweep (sparse GraphRAG 5 terminals → dense) across `strong` and `gw` pruning.
+3. `fig3_density_and_sparsity`: Edge-density sensitivity ($\bar{d} \in \{3, 6, 12, 24, 48\}$) and terminal-sparsity sweeps for both Barabási–Albert and 2D Grid (sparse GraphRAG 5 terminals → dense), comparing Rust and Python NumPy across `strong` and `gw` pruning.
 4. `fig4_repeated_queries`: Cumulative wall time and speedup over $Q = 1 \dots 32/64$ queries on a shared graph, comparing native C++ `pcst_fast` against SteinerX Rust, Python NumPy, and Python Labeled (plus Python `pcst_fast` automatically when importable).
-5. `fig5_modes_summary`: Speedup across problem constraints (`unrooted`, `rooted`, `4-tree forest`, `16-tree forest`) and pruning modes (`strong`, `gw`).
+5. `fig5_modes_summary`: Speedup across problem constraints (`unrooted`, `rooted`, `4-tree forest`, `16-tree forest`) and pruning modes (`strong`, `gw`) for both Rust and Python NumPy.
 
 Both native drivers (`full_solve_cpp_driver.cc` and `benches/full_solve.rs`) accept compact `SXBENCH1` binary fixtures (`--input-bin`) so large graphs load without text-parse overhead or inflated peak RSS, and every continuous-weight measurement asserts 100% exact node/edge/objective parity against `pcst_fast`.
 

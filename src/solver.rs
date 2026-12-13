@@ -1,9 +1,19 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-    Forest, Graph, GrowthError, Problem, ProblemError, PruneError, ScoreError, grow_moats, score,
-    strong_prune,
+    Forest, Graph, GrowthError, Problem, ProblemError, PruneError, ScoreError, grow_moats,
+    gw_prune, score, strong_prune,
 };
+
+/// Pruning strategy applied after adaptive Goemans-Williamson moat growth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pruning {
+    /// Exact optimal subtree DP inside each surviving component (default).
+    #[default]
+    Strong,
+    /// Goemans-Williamson reverse-delete pruning.
+    Gw,
+}
 
 /// Result of a high-level prize-collecting Steiner solve.
 #[derive(Debug)]
@@ -38,6 +48,18 @@ impl Solution {
     }
 }
 
+/// Solves a prize-collecting Steiner problem using adaptive GW growth followed
+/// by the requested pruning strategy.
+pub fn solve(problem: &Problem, pruning: Pruning) -> Result<Solution, SolveError> {
+    let growth = grow_moats(problem)?;
+    let forest = match pruning {
+        Pruning::Strong => strong_prune(growth.candidate(), problem)?,
+        Pruning::Gw => gw_prune(&growth)?,
+    };
+    let objective = score(&forest, problem)?;
+    Ok(Solution { forest, objective })
+}
+
 /// Solves the prize-collecting Steiner tree problem with adaptive GW growth
 /// followed by strong pruning.
 pub fn prize_collecting_tree(
@@ -46,7 +68,7 @@ pub fn prize_collecting_tree(
     required_node: Option<usize>,
 ) -> Result<Solution, SolveError> {
     let problem = Problem::tree(graph, prizes, required_node)?;
-    solve(&problem)
+    solve(&problem, Pruning::Strong)
 }
 
 /// Solves the prize-collecting Steiner forest problem for exactly `num_trees`
@@ -57,14 +79,7 @@ pub fn prize_collecting_forest(
     num_trees: usize,
 ) -> Result<Solution, SolveError> {
     let problem = Problem::forest(graph, prizes, num_trees)?;
-    solve(&problem)
-}
-
-fn solve(problem: &Problem) -> Result<Solution, SolveError> {
-    let growth = grow_moats(problem)?;
-    let forest = strong_prune(growth.candidate(), problem)?;
-    let objective = score(&forest, problem)?;
-    Ok(Solution { forest, objective })
+    solve(&problem, Pruning::Strong)
 }
 
 /// Error returned by the high-level Steiner solvers.
@@ -119,5 +134,35 @@ impl std::error::Error for SolveError {
             Self::Prune(error) => Some(error),
             Self::Score(error) => Some(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{Pruning, prize_collecting_tree, solve};
+    use crate::{Graph, Problem};
+
+    #[test]
+    fn solve_supports_strong_and_gw_pruning() {
+        // Two active clusters merge at t = 1.5 (< p1 = 2.0):
+        // GW pruning retains both (obj = 3.0), while strong pruning drops node 1 (obj = 2.0).
+        let graph = Arc::new(Graph::new(2, vec![[0, 1]], vec![3.0]).unwrap());
+        let problem = Problem::tree(Arc::clone(&graph), vec![10.0, 2.0], None).unwrap();
+
+        let strong = solve(&problem, Pruning::Strong).unwrap();
+        let gw = solve(&problem, Pruning::Gw).unwrap();
+        let default_tree = prize_collecting_tree(graph, vec![10.0, 2.0], None).unwrap();
+
+        assert_eq!(strong.node_indices(), &[0]);
+        assert!(strong.edge_indices().is_empty());
+        assert_eq!(strong.objective(), 2.0);
+        assert_eq!(default_tree.node_indices(), strong.node_indices());
+        assert_eq!(default_tree.objective(), strong.objective());
+
+        assert_eq!(gw.node_indices(), &[0, 1]);
+        assert_eq!(gw.edge_indices(), &[0]);
+        assert_eq!(gw.objective(), 3.0);
     }
 }

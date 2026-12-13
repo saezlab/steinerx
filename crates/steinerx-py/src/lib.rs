@@ -9,11 +9,11 @@ use std::sync::Arc;
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::IntoPyDict;
+use pyo3::types::{IntoPyDict, PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use steinerx::{
     Forest, ForestError, Graph, GraphError, GrowthError, GrowthResult, Problem, ProblemError,
-    PruneError, ScoreError, Solution, SolveError, grow_moats, gw_prune, prize_collecting_forest,
-    prize_collecting_tree, score, strong_prune,
+    PruneError, Pruning, ScoreError, Solution, SolveError, grow_moats, gw_prune, score, solve,
+    strong_prune,
 };
 
 fn map_graph_err(err: GraphError) -> PyErr {
@@ -67,7 +67,10 @@ fn map_solve_err(err: SolveError) -> PyErr {
     }
 }
 
-fn readonly_i64_array<'py>(py: Python<'py>, values: &[usize]) -> PyResult<Bound<'py, PyArray1<i64>>> {
+fn readonly_i64_array<'py>(
+    py: Python<'py>,
+    values: &[usize],
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
     let mut out = Vec::with_capacity(values.len());
     for &v in values {
         let converted = i64::try_from(v).map_err(|_| {
@@ -174,6 +177,51 @@ struct CoreGraph {
     inner: Arc<Graph>,
 }
 
+fn extract_nonneg_finite_cost<'py>(
+    py: Python<'py>,
+    raw: &Bound<'py, PyAny>,
+    edge_idx: usize,
+    real_abc_cache: &mut Option<Bound<'py, PyAny>>,
+) -> PyResult<f64> {
+    let cost = if let Ok(f) = raw.downcast::<PyFloat>() {
+        f.value()
+    } else if raw.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "edge {edge_idx} cost must be a real number, got {raw:?}"
+        )));
+    } else if raw.is_instance_of::<PyInt>() {
+        raw.extract::<f64>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "edge {edge_idx} cost must be finite and nonnegative, got {raw:?}"
+            ))
+        })?
+    } else {
+        let real_abc = match real_abc_cache {
+            Some(abc) => abc,
+            None => {
+                let abc = py.import("numbers")?.getattr("Real")?;
+                real_abc_cache.insert(abc)
+            }
+        };
+        if !raw.is_instance(real_abc)? {
+            return Err(PyValueError::new_err(format!(
+                "edge {edge_idx} cost must be a real number, got {raw:?}"
+            )));
+        }
+        raw.extract::<f64>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "edge {edge_idx} cost must be a real number, got {raw:?}"
+            ))
+        })?
+    };
+    if !cost.is_finite() || cost < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "edge {edge_idx} cost must be finite and nonnegative, got {cost}"
+        )));
+    }
+    Ok(cost)
+}
+
 #[pymethods]
 impl CoreGraph {
     #[staticmethod]
@@ -190,6 +238,91 @@ impl CoreGraph {
         })
     }
 
+    #[staticmethod]
+    #[pyo3(signature = (edges, nodes=None))]
+    fn from_labeled_edges<'py>(
+        py: Python<'py>,
+        edges: &Bound<'py, PyAny>,
+        nodes: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Self, Py<PyTuple>, Py<PyDict>)> {
+        let label_to_index = PyDict::new(py);
+        let initial_nodes = nodes.and_then(|n| n.len().ok()).unwrap_or(0);
+        let mut labels: Vec<Py<PyAny>> = Vec::with_capacity(initial_nodes);
+
+        if let Some(nodes_iter) = nodes {
+            for item in nodes_iter.try_iter()? {
+                let label = item?;
+                if label_to_index.get_item(&label)?.is_none() {
+                    let idx = labels.len();
+                    label_to_index.set_item(&label, idx)?;
+                    labels.push(label.unbind());
+                }
+            }
+        }
+
+        let initial_edges = edges.len().unwrap_or(0);
+        let mut endpoints: Vec<[usize; 2]> = Vec::with_capacity(initial_edges);
+        let mut costs: Vec<f64> = Vec::with_capacity(initial_edges);
+        let mut real_abc_cache: Option<Bound<'py, PyAny>> = None;
+
+        for (edge_idx, item_res) in edges.try_iter()?.enumerate() {
+            let item = item_res?;
+            let (u_label, v_label, raw_cost) = if let Ok(tup) = item.downcast::<PyTuple>() {
+                if tup.len() != 3 {
+                    return Err(PyValueError::new_err(format!(
+                        "edge {edge_idx} must be a (u, v, cost) triple, got {item:?}"
+                    )));
+                }
+                (tup.get_item(0)?, tup.get_item(1)?, tup.get_item(2)?)
+            } else if let Ok(lst) = item.downcast::<PyList>() {
+                if lst.len() != 3 {
+                    return Err(PyValueError::new_err(format!(
+                        "edge {edge_idx} must be a (u, v, cost) triple, got {item:?}"
+                    )));
+                }
+                (lst.get_item(0)?, lst.get_item(1)?, lst.get_item(2)?)
+            } else {
+                return Err(PyValueError::new_err(format!(
+                    "edge {edge_idx} must be a (u, v, cost) triple, got {item:?}"
+                )));
+            };
+
+            let cost = extract_nonneg_finite_cost(py, &raw_cost, edge_idx, &mut real_abc_cache)?;
+
+            let u_idx = match label_to_index.get_item(&u_label)? {
+                Some(existing) => existing.extract::<usize>()?,
+                None => {
+                    let idx = labels.len();
+                    label_to_index.set_item(&u_label, idx)?;
+                    labels.push(u_label.unbind());
+                    idx
+                }
+            };
+            let v_idx = match label_to_index.get_item(&v_label)? {
+                Some(existing) => existing.extract::<usize>()?,
+                None => {
+                    let idx = labels.len();
+                    label_to_index.set_item(&v_label, idx)?;
+                    labels.push(v_label.unbind());
+                    idx
+                }
+            };
+
+            endpoints.push([u_idx, v_idx]);
+            costs.push(cost);
+        }
+
+        let graph = Graph::new(labels.len(), endpoints, costs).map_err(map_graph_err)?;
+        let node_labels = PyTuple::new(py, &labels)?.unbind();
+        Ok((
+            Self {
+                inner: Arc::new(graph),
+            },
+            node_labels,
+            label_to_index.unbind(),
+        ))
+    }
+
     #[getter]
     fn num_nodes(&self) -> usize {
         self.inner.num_nodes()
@@ -201,11 +334,9 @@ impl CoreGraph {
     }
 
     fn endpoint(&self, edge_index: usize) -> PyResult<(usize, usize)> {
-        let &[u, v] = self
-            .inner
-            .endpoints()
-            .get(edge_index)
-            .ok_or_else(|| PyIndexError::new_err(format!("edge index {edge_index} out of range")))?;
+        let &[u, v] = self.inner.endpoints().get(edge_index).ok_or_else(|| {
+            PyIndexError::new_err(format!("edge index {edge_index} out of range"))
+        })?;
         Ok((u, v))
     }
 
@@ -218,11 +349,9 @@ impl CoreGraph {
     }
 
     fn edge_triple(&self, edge_index: usize) -> PyResult<(usize, usize, f64)> {
-        let &[u, v] = self
-            .inner
-            .endpoints()
-            .get(edge_index)
-            .ok_or_else(|| PyIndexError::new_err(format!("edge index {edge_index} out of range")))?;
+        let &[u, v] = self.inner.endpoints().get(edge_index).ok_or_else(|| {
+            PyIndexError::new_err(format!("edge index {edge_index} out of range"))
+        })?;
         let cost = self.inner.edge_costs()[edge_index];
         Ok((u, v, cost))
     }
@@ -244,8 +373,7 @@ impl CoreForest {
     ) -> PyResult<Self> {
         let nodes = copy_usize_vec(node_indices, "node_indices")?;
         let edges = copy_usize_vec(edge_indices, "edge_indices")?;
-        let forest =
-            Forest::new(Arc::clone(&graph.inner), nodes, edges).map_err(map_forest_err)?;
+        let forest = Forest::new(Arc::clone(&graph.inner), nodes, edges).map_err(map_forest_err)?;
         Ok(Self {
             inner: ForestInner::Owned(Arc::new(forest)),
         })
@@ -319,9 +447,8 @@ impl CoreProblem {
         required_node: Option<usize>,
     ) -> PyResult<Self> {
         let prize_vec = copy_f64_vec(prizes);
-        let problem =
-            Problem::tree(Arc::clone(&graph.inner), prize_vec, required_node)
-                .map_err(map_problem_err)?;
+        let problem = Problem::tree(Arc::clone(&graph.inner), prize_vec, required_node)
+            .map_err(map_problem_err)?;
         Ok(Self {
             inner: Arc::new(problem),
         })
@@ -334,9 +461,8 @@ impl CoreProblem {
         num_trees: usize,
     ) -> PyResult<Self> {
         let prize_vec = copy_f64_vec(prizes);
-        let problem =
-            Problem::forest(Arc::clone(&graph.inner), prize_vec, num_trees)
-                .map_err(map_problem_err)?;
+        let problem = Problem::forest(Arc::clone(&graph.inner), prize_vec, num_trees)
+            .map_err(map_problem_err)?;
         Ok(Self {
             inner: Arc::new(problem),
         })
@@ -419,18 +545,36 @@ fn py_score(py: Python<'_>, selection: &CoreForest, problem: &CoreProblem) -> Py
         .map_err(map_score_err)
 }
 
+fn parse_pruning(pruning: &str) -> PyResult<Pruning> {
+    match pruning {
+        "strong" => Ok(Pruning::Strong),
+        "gw" => Ok(Pruning::Gw),
+        other => Err(PyValueError::new_err(format!(
+            "pruning must be 'strong' or 'gw', got {other:?}"
+        ))),
+    }
+}
+
 #[pyfunction]
-#[pyo3(name = "prize_collecting_tree", signature = (graph, prizes, required_node=None))]
+#[pyo3(
+    name = "prize_collecting_tree",
+    signature = (graph, prizes, required_node=None, pruning="strong")
+)]
 fn py_prize_collecting_tree(
     py: Python<'_>,
     graph: &CoreGraph,
     prizes: PyReadonlyArray1<'_, f64>,
     required_node: Option<usize>,
+    pruning: &str,
 ) -> PyResult<CoreSolution> {
+    let pruning = parse_pruning(pruning)?;
     let graph_arc = Arc::clone(&graph.inner);
     let prize_vec = copy_f64_vec(prizes);
     let solution = py
-        .allow_threads(move || prize_collecting_tree(graph_arc, prize_vec, required_node))
+        .allow_threads(move || {
+            let problem = Problem::tree(graph_arc, prize_vec, required_node)?;
+            solve(&problem, pruning)
+        })
         .map_err(map_solve_err)?;
     Ok(CoreSolution {
         inner: Arc::new(solution),
@@ -438,17 +582,25 @@ fn py_prize_collecting_tree(
 }
 
 #[pyfunction]
-#[pyo3(name = "prize_collecting_forest")]
+#[pyo3(
+    name = "prize_collecting_forest",
+    signature = (graph, prizes, num_trees, pruning="strong")
+)]
 fn py_prize_collecting_forest(
     py: Python<'_>,
     graph: &CoreGraph,
     prizes: PyReadonlyArray1<'_, f64>,
     num_trees: usize,
+    pruning: &str,
 ) -> PyResult<CoreSolution> {
+    let pruning = parse_pruning(pruning)?;
     let graph_arc = Arc::clone(&graph.inner);
     let prize_vec = copy_f64_vec(prizes);
     let solution = py
-        .allow_threads(move || prize_collecting_forest(graph_arc, prize_vec, num_trees))
+        .allow_threads(move || {
+            let problem = Problem::forest(graph_arc, prize_vec, num_trees)?;
+            solve(&problem, pruning)
+        })
         .map_err(map_solve_err)?;
     Ok(CoreSolution {
         inner: Arc::new(solution),

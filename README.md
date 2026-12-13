@@ -21,7 +21,8 @@ graph = Graph.from_edges([
 ])
 prizes = {"source": 5.0, "target": 8.0}
 
-tree = prize_collecting_tree(graph, prizes=prizes)
+tree = prize_collecting_tree(graph, prizes=prizes)  # default: pruning="strong"
+gw_tree = prize_collecting_tree(graph, prizes=prizes, pruning="gw")
 anchored = prize_collecting_tree(graph, prizes=prizes, required_node="source")
 forest = prize_collecting_forest(graph, prizes=prizes, num_trees=2)
 ```

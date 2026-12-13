@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -129,27 +130,21 @@ def _cpu_model() -> str:
 
 
 def _solve_steinerx_py(
-    steinerx: Any, exp: Any, graph: Any, prizes: Any, req_node: Any, num_trees: int, pruning: str
+    steinerx: Any, graph: Any, prizes: Any, req_node: Any, num_trees: int, pruning: str
 ):
-    if pruning == "strong":
-        if req_node is not None:
-            sol = steinerx.prize_collecting_tree(graph, prizes=prizes, required_node=req_node)
-        elif num_trees == 1:
-            sol = steinerx.prize_collecting_tree(graph, prizes=prizes, required_node=None)
-        else:
-            sol = steinerx.prize_collecting_forest(graph, prizes=prizes, num_trees=num_trees)
-        return sol.forest, float(sol.objective)
-
     if req_node is not None:
-        problem = exp.PrizeCollectingProblem.tree(graph, prizes=prizes, required_node=req_node)
+        sol = steinerx.prize_collecting_tree(
+            graph, prizes=prizes, required_node=req_node, pruning=pruning
+        )
     elif num_trees == 1:
-        problem = exp.PrizeCollectingProblem.tree(graph, prizes=prizes, required_node=None)
+        sol = steinerx.prize_collecting_tree(
+            graph, prizes=prizes, required_node=None, pruning=pruning
+        )
     else:
-        problem = exp.PrizeCollectingProblem.forest(graph, prizes=prizes, num_trees=num_trees)
-    growth = exp.grow_moats(problem)
-    forest = exp.gw_prune(growth)
-    objective = float(exp.score(forest, problem=problem))
-    return forest, objective
+        sol = steinerx.prize_collecting_forest(
+            graph, prizes=prizes, num_trees=num_trees, pruning=pruning
+        )
+    return sol.forest, float(sol.objective)
 
 
 def _count_components(verts: Any, sel_edges: Any, edge_arr: np.ndarray) -> int:
@@ -194,7 +189,6 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
 
     if backend == "steinerx_py_numpy":
         import steinerx
-        from steinerx import experimental as exp
 
         edge_arr = endpoints_u32.astype(np.int64, copy=False)
         del endpoints_u32
@@ -218,7 +212,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             for _ in range(prep_samples):
                 t0 = time.perf_counter_ns()
                 g = steinerx.Graph.from_arrays(edge_arr, edge_costs=costs, num_nodes=num_nodes)
-                f, _ = _solve_steinerx_py(steinerx, exp, g, prize_arrs[0], req_node, num_trees, pruning)
+                f, _ = _solve_steinerx_py(steinerx, g, prize_arrs[0], req_node, num_trees, pruning)
                 cold_times.append(time.perf_counter_ns() - t0)
                 del f, g
             cold_ns = float(statistics.median(cold_times))
@@ -231,7 +225,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             q = i % num_queries
             t0 = time.perf_counter_ns()
             forest, obj = _solve_steinerx_py(
-                steinerx, exp, graph, prize_arrs[q], req_node, num_trees, pruning
+                steinerx, graph, prize_arrs[q], req_node, num_trees, pruning
             )
             elapsed = time.perf_counter_ns() - t0
             if i >= warmups:
@@ -251,7 +245,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
 
         if q0_info is None:
             forest, obj = _solve_steinerx_py(
-                steinerx, exp, graph, prize_arrs[0], req_node, num_trees, pruning
+                steinerx, graph, prize_arrs[0], req_node, num_trees, pruning
             )
             node_idx = forest.node_indices
             q0_info = {
@@ -275,7 +269,6 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
 
     if backend == "steinerx_py_labeled":
         import steinerx
-        from steinerx import experimental as exp
 
         labels = [f"v{i}" for i in range(num_nodes)]
         u_list = endpoints_u32[:, 0].tolist()
@@ -308,7 +301,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
                 t0 = time.perf_counter_ns()
                 g = steinerx.Graph.from_edges(labeled_edges, nodes=labels)
                 f, _ = _solve_steinerx_py(
-                    steinerx, exp, g, prize_dicts[0], req_label, num_trees, pruning
+                    steinerx, g, prize_dicts[0], req_label, num_trees, pruning
                 )
                 cold_times.append(time.perf_counter_ns() - t0)
                 del f, g
@@ -322,7 +315,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             q = i % num_queries
             t0 = time.perf_counter_ns()
             forest, obj = _solve_steinerx_py(
-                steinerx, exp, graph, prize_dicts[q], req_label, num_trees, pruning
+                steinerx, graph, prize_dicts[q], req_label, num_trees, pruning
             )
             elapsed = time.perf_counter_ns() - t0
             if i >= warmups:
@@ -341,7 +334,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
 
         if q0_info is None:
             forest, obj = _solve_steinerx_py(
-                steinerx, exp, graph, prize_dicts[0], req_label, num_trees, pruning
+                steinerx, graph, prize_dicts[0], req_label, num_trees, pruning
             )
             nodes_set = set(forest.nodes)
             q0_info = {
@@ -521,7 +514,7 @@ def build_suite_cases(
                         "samples": samples,
                         "seed": p_seed,
                         "measure_prep": False,
-                        "py_backends": ("steinerx_py_numpy",) if pruning == "strong" else (),
+                        "py_backends": ("steinerx_py_numpy",),
                     })
 
     if "modes" in suites:
@@ -557,7 +550,7 @@ def build_suite_cases(
                         "samples": samples,
                         "seed": seed,
                         "measure_prep": False,
-                        "py_backends": ("steinerx_py_numpy",) if pruning == "strong" else (),
+                        "py_backends": ("steinerx_py_numpy",),
                     })
 
     if "repeated" in suites:
@@ -978,8 +971,6 @@ def main() -> None:
         pass
     mpl_ver = None
     try:
-        import importlib.metadata
-
         mpl_ver = importlib.metadata.version("matplotlib")
     except Exception:
         pass

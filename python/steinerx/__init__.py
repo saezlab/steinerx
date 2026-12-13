@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 import numbers
 from collections.abc import Iterable, Mapping
-from typing import Any, Optional, Sequence, Tuple, Union
+from typing import Any, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from steinerx import _core
+
+PruningMethod = Literal["strong", "gw"]
 
 __all__ = [
     "Forest",
@@ -148,49 +150,13 @@ class Graph:
         first-seen order: vertices from ``nodes`` first (preserving isolated
         vertices), then edge endpoints in input order.
         """
-        labels: list[Any] = []
-        label_to_index: dict[Any, int] = {}
-
-        def intern(label: Any) -> int:
-            idx = label_to_index.get(label)
-            if idx is None:
-                idx = len(labels)
-                label_to_index[label] = idx
-                labels.append(label)
-            return idx
-
-        if nodes is not None:
-            for node in nodes:
-                intern(node)
-
-        endpoints: list[Tuple[int, int]] = []
-        costs: list[float] = []
-        for edge_idx, triple in enumerate(edges):
-            if not isinstance(triple, (tuple, list)) or len(triple) != 3:
-                raise ValueError(
-                    f"edge {edge_idx} must be a (u, v, cost) triple, got {triple!r}"
-                )
-            u_label, v_label, raw_cost = triple
-            cost = _coerce_nonneg_finite_float(raw_cost, f"edge {edge_idx} cost")
-            u_idx = intern(u_label)
-            v_idx = intern(v_label)
-            endpoints.append((u_idx, v_idx))
-            costs.append(cost)
-
-        num_edges = len(endpoints)
-        src_ids = _validate_source_edge_ids(source_edge_ids, num_edges)
-
-        if num_edges == 0:
-            edges_arr = np.empty((0, 2), dtype=np.int64)
-            costs_arr = np.empty(0, dtype=np.float64)
-        else:
-            edges_arr = np.asarray(endpoints, dtype=np.int64)
-            costs_arr = np.asarray(costs, dtype=np.float64)
-
-        core_graph = _core.Graph.from_arrays(edges_arr, costs_arr, len(labels))
+        core_graph, node_labels, label_to_index = _core.Graph.from_labeled_edges(
+            edges, nodes
+        )
+        src_ids = _validate_source_edge_ids(source_edge_ids, core_graph.num_edges)
         return cls(
             core_graph,
-            node_labels=tuple(labels),
+            node_labels=node_labels,
             label_to_index=label_to_index,
             source_edge_ids=src_ids,
         )
@@ -223,6 +189,7 @@ class Graph:
             out = np.zeros(self.num_nodes, dtype=np.float64)
             label_to_index = self._label_to_index
             num_nodes = self.num_nodes
+            isfinite = math.isfinite
             for label, raw_value in prizes.items():
                 if label_to_index is None:
                     if isinstance(label, bool) or not isinstance(label, numbers.Integral):
@@ -232,7 +199,21 @@ class Graph:
                         raise KeyError(label)
                 else:
                     idx = label_to_index[label]
-                out[idx] = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
+                val_type = type(raw_value)
+                if val_type is float:
+                    if not isfinite(raw_value) or raw_value < 0.0:
+                        raise ValueError(
+                            f"prize[{label!r}] must be finite and nonnegative, got {raw_value}"
+                        )
+                    out[idx] = raw_value
+                elif val_type is int:
+                    if raw_value < 0:
+                        raise ValueError(
+                            f"prize[{label!r}] must be finite and nonnegative, got {float(raw_value)}"
+                        )
+                    out[idx] = float(raw_value)
+                else:
+                    out[idx] = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
             return out
         arr = _coerce_float_1d(prizes, "prizes")
         if arr.shape[0] != self.num_nodes:
@@ -383,18 +364,28 @@ class Solution:
         return self.forest.edges
 
 
+def _validate_pruning(pruning: Any) -> str:
+    if not isinstance(pruning, str):
+        raise TypeError(f"pruning must be 'strong' or 'gw', got {type(pruning).__name__}")
+    if pruning not in ("strong", "gw"):
+        raise ValueError(f"pruning must be 'strong' or 'gw', got {pruning!r}")
+    return pruning
+
+
 def prize_collecting_tree(
     graph: Graph,
     *,
     prizes: Union[Mapping[Any, Any], Any],
     required_node: Any = None,
+    pruning: PruningMethod = "strong",
 ) -> Solution:
-    """Solve the prize-collecting Steiner tree problem with strong pruning."""
+    """Solve the prize-collecting Steiner tree problem."""
     if not isinstance(graph, Graph):
         raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
+    pruning_mode = _validate_pruning(pruning)
     prize_arr = graph._resolve_prizes(prizes)
     req_idx = graph._resolve_required_node(required_node)
-    core_sol = _core.prize_collecting_tree(graph._core, prize_arr, req_idx)
+    core_sol = _core.prize_collecting_tree(graph._core, prize_arr, req_idx, pruning_mode)
     return Solution(graph, core_sol)
 
 
@@ -403,11 +394,13 @@ def prize_collecting_forest(
     *,
     prizes: Union[Mapping[Any, Any], Any],
     num_trees: int,
+    pruning: PruningMethod = "strong",
 ) -> Solution:
-    """Solve the prize-collecting Steiner forest problem with strong pruning."""
+    """Solve the prize-collecting Steiner forest problem."""
     if not isinstance(graph, Graph):
         raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
+    pruning_mode = _validate_pruning(pruning)
     k = _coerce_nonneg_int(num_trees, "num_trees")
     prize_arr = graph._resolve_prizes(prizes)
-    core_sol = _core.prize_collecting_forest(graph._core, prize_arr, k)
+    core_sol = _core.prize_collecting_forest(graph._core, prize_arr, k, pruning_mode)
     return Solution(graph, core_sol)
