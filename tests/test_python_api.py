@@ -12,6 +12,7 @@ from steinerx import (
     Forest,
     Graph,
     Solution,
+    Solver,
     prize_collecting_forest,
     prize_collecting_tree,
 )
@@ -504,3 +505,87 @@ class TestNetworkXInterop:
             sol.to_networkx(DG)
         with pytest.raises(TypeError):
             sol.to_networkx("not_a_graph")
+
+
+def test_reusable_solver_matches_stateless_for_sparse_dict_and_dense_arrays():
+    edges = [
+        ("EGFR", "GRB2", 1.2),
+        ("GRB2", "SOS1", 0.8),
+        ("SOS1", "KRAS", 1.1),
+        ("EGFR", "PIK3CA", 2.5),
+        ("PIK3CA", "AKT1", 0.9),
+        ("KRAS", "RAF1", 3.4),
+        ("RAF1", "MEK1", 1.0),
+        ("MEK1", "ERK1", 0.7),
+    ]
+    g = Graph.from_edges(edges, nodes=["ISOLATED"])
+    solver = Solver(g)
+    assert solver.graph is g
+
+    queries = [
+        ({"EGFR": 4.0, "KRAS": 5.0, "AKT1": 3.5}, None, "strong"),
+        ({"EGFR": 4.0, "KRAS": 5.0, "AKT1": 3.5}, None, "gw"),
+        ({"KRAS": 5.0, "ERK1": 6.0}, "EGFR", "strong"),
+        ({}, None, "strong"),
+        ({"ISOLATED": 2.0, "EGFR": 3.0}, "ISOLATED", "gw"),
+    ]
+    for prizes, req, pruning in queries:
+        expected = prize_collecting_tree(
+            g, prizes=prizes, required_node=req, pruning=pruning
+        )
+        got = solver.prize_collecting_tree(
+            prizes=prizes, required_node=req, pruning=pruning
+        )
+        assert got.nodes == expected.nodes
+        assert got.edges == expected.edges
+        assert got.objective == expected.objective
+
+    for num_trees in (1, 2, 3):
+        for pruning in ("strong", "gw"):
+            p = {"EGFR": 4.0, "ERK1": 5.0, "AKT1": 3.0}
+            expected = prize_collecting_forest(
+                g, prizes=p, num_trees=num_trees, pruning=pruning
+            )
+            got = solver.prize_collecting_forest(
+                prizes=p, num_trees=num_trees, pruning=pruning
+            )
+            assert got.nodes == expected.nodes
+            assert got.edges == expected.edges
+            assert got.num_components == expected.num_components
+            assert got.objective == expected.objective
+
+    # Dense array + sparse integer-dict queries on a larger array graph (>64 edges -> lazy path).
+    n = 128
+    arr_edges = np.array([[i, (i + 1) % n] for i in range(n)], dtype=np.int64)
+    arr_costs = np.linspace(0.5, 2.0, n, dtype=np.float64)
+    ga = Graph.from_arrays(arr_edges, edge_costs=arr_costs, num_nodes=n)
+    sa = Solver(ga)
+
+    for sparse_dict in [{3: 10.0, 12: 12.0}, {40: 8.0, 44: 9.0, 100: 11.0}, {}]:
+        dense = np.zeros(n, dtype=np.float64)
+        for k, v in sparse_dict.items():
+            dense[k] = v
+        exp = prize_collecting_tree(ga, prizes=dense, pruning="strong")
+        got_dict = sa.prize_collecting_tree(prizes=sparse_dict, pruning="strong")
+        got_arr = sa.prize_collecting_tree(prizes=dense, pruning="strong")
+        np.testing.assert_array_equal(got_dict.node_indices, exp.node_indices)
+        np.testing.assert_array_equal(got_dict.edge_indices, exp.edge_indices)
+        assert got_dict.objective == exp.objective
+        np.testing.assert_array_equal(got_arr.node_indices, exp.node_indices)
+        np.testing.assert_array_equal(got_arr.edge_indices, exp.edge_indices)
+        assert got_arr.objective == exp.objective
+
+    # Error handling and clean recovery on the same Solver.
+    with pytest.raises(KeyError):
+        solver.prize_collecting_tree(prizes={"UNKNOWN": 1.0})
+    with pytest.raises(ValueError):
+        solver.prize_collecting_tree(prizes={"EGFR": -1.0})
+    with pytest.raises(ValueError):
+        sa.prize_collecting_tree(prizes=np.zeros(n + 1, dtype=np.float64))
+    with pytest.raises(TypeError):
+        Solver("not a graph")  # type: ignore[arg-type]
+
+    recovered = solver.prize_collecting_tree(prizes={"EGFR": 4.0, "KRAS": 5.0})
+    ref = prize_collecting_tree(g, prizes={"EGFR": 4.0, "KRAS": 5.0})
+    assert recovered.nodes == ref.nodes
+    assert recovered.objective == ref.objective

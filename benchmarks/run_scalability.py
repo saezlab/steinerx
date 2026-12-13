@@ -758,22 +758,26 @@ def _run_cpp_case(cpp_bin: Path, fixture_path: Path, pruning: str) -> dict[str, 
 
 
 def _run_rust_case(
-    rust_bin: Path, fixture_path: Path, pruning: str, cold_samples: int
+    rust_bin: Path,
+    fixture_path: Path,
+    pruning: str,
+    cold_samples: int,
+    use_solver: bool = False,
 ) -> dict[str, Any]:
-    out = subprocess.check_output(
-        [
-            str(rust_bin),
-            "--bench",
-            "--pruning",
-            pruning,
-            "--input-bin",
-            str(fixture_path),
-            "--cold-samples",
-            str(cold_samples),
-            "--emit-ids",
-        ],
-        text=True,
-    )
+    cmd = [
+        str(rust_bin),
+        "--bench",
+        "--pruning",
+        pruning,
+        "--input-bin",
+        str(fixture_path),
+        "--cold-samples",
+        str(cold_samples),
+        "--emit-ids",
+    ]
+    if use_solver:
+        cmd.append("--solver")
+    out = subprocess.check_output(cmd, text=True)
     rows = list(csv.DictReader(out.splitlines()))
     if len(rows) != 1:
         raise RuntimeError(f"Expected 1 row from Rust driver, got {len(rows)}")
@@ -1059,6 +1063,8 @@ def main() -> None:
         for idx, case in enumerate(cases, start=1):
             write_binary_fixture(fixture_path, [case])
             case_backends = ["pcst_fast_cpp", "steinerx_rust"]
+            if case["suite"] in ("repeated", "large_sparse"):
+                case_backends.append("steinerx_rust_solver")
             if steinerx_py_avail:
                 case_backends.extend(case["py_backends"])
             if pcst_fast_py_avail:
@@ -1077,7 +1083,11 @@ def main() -> None:
                         run_results[backend] = _run_cpp_case(cpp_bin, fixture_path, case["pruning"])
                     elif backend == "steinerx_rust":
                         run_results[backend] = _run_rust_case(
-                            rust_bin, fixture_path, case["pruning"], cold_samples
+                            rust_bin, fixture_path, case["pruning"], cold_samples, use_solver=False
+                        )
+                    elif backend == "steinerx_rust_solver":
+                        run_results[backend] = _run_rust_case(
+                            rust_bin, fixture_path, case["pruning"], cold_samples, use_solver=True
                         )
                     else:
                         run_results[backend] = _run_python_subprocess(

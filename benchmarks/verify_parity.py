@@ -574,7 +574,12 @@ def main():
                 payload,
                 len(cases),
             )
-            results_by_mode[pruning] = (cpp_rows, rs_rows)
+            solver_rows = run_batch(
+                [str(rust_bin), "--bench", "--pruning", pruning, "--emit-ids", "--solver"],
+                payload,
+                len(cases),
+            )
+            results_by_mode[pruning] = (cpp_rows, rs_rows, solver_rows)
 
     failures = []
     family_stats = {}
@@ -606,11 +611,28 @@ def main():
         for pruning in ("strong", "gw"):
             cpp_row = results_by_mode[pruning][0][name]
             rs_row = results_by_mode[pruning][1][name]
+            solver_row = results_by_mode[pruning][2][name]
 
-            for backend, row in (("pcst_fast", cpp_row), ("steinerx", rs_row)):
+            for backend, row in (
+                ("pcst_fast", cpp_row),
+                ("steinerx", rs_row),
+                ("steinerx_solver", solver_row),
+            ):
                 err = check_feasibility(row, case, backend, pruning)
                 if err is not None:
                     failures.append(err)
+
+            # Assert reusable Solver matches stateless SteinerX identically on EVERY case (440/440).
+            if (
+                solver_row["node_ids"] != rs_row["node_ids"]
+                or solver_row["edge_ids"] != rs_row["edge_ids"]
+                or solver_row["objective"] != rs_row["objective"]
+            ):
+                failures.append(
+                    f"SOLVER MISMATCH {name} ({pruning}): "
+                    f"stateless={rs_row['objective']} ({rs_row['node_count']}n/{rs_row['edge_count']}e) "
+                    f"vs solver={solver_row['objective']} ({solver_row['node_count']}n/{solver_row['edge_count']}e)"
+                )
 
             c_obj = float(cpp_row["objective"])
             r_obj = float(rs_row["objective"])

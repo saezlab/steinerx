@@ -142,6 +142,8 @@ pub enum ProblemError {
     TooManyTrees { num_trees: usize, num_nodes: usize },
     RequiredNodeOutOfRange { node: usize, num_nodes: usize },
     PrizeLengthMismatch { num_nodes: usize, num_prizes: usize },
+    PrizeNodeOutOfRange { node_index: usize, num_nodes: usize },
+    DuplicatePrizeNode { node_index: usize },
     InvalidPrize { node_index: usize, prize: f64 },
 }
 
@@ -167,6 +169,17 @@ impl fmt::Display for ProblemError {
             } => write!(
                 formatter,
                 "received {num_prizes} prizes for {num_nodes} vertices"
+            ),
+            Self::PrizeNodeOutOfRange {
+                node_index,
+                num_nodes,
+            } => write!(
+                formatter,
+                "prize vertex {node_index} is outside the range 0..{num_nodes}"
+            ),
+            Self::DuplicatePrizeNode { node_index } => write!(
+                formatter,
+                "duplicate prize entry for vertex {node_index}"
             ),
             Self::InvalidPrize { node_index, prize } => write!(
                 formatter,

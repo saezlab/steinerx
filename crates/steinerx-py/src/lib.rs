@@ -4,7 +4,7 @@
 //! Python 3.9+ limited API and NumPy 1.24+ / 2.x. All native solver work runs
 //! inside `Python::allow_threads` so the GIL is released during computation.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
@@ -12,8 +12,8 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use steinerx::{
     Forest, ForestError, Graph, GraphError, GrowthError, GrowthResult, Problem, ProblemError,
-    PruneError, Pruning, ScoreError, Solution, SolveError, grow_moats, gw_prune, score, solve,
-    strong_prune,
+    PruneError, Pruning, ScoreError, Solution, SolveError, Solver, grow_moats, gw_prune, score,
+    solve, strong_prune,
 };
 
 fn map_graph_err(err: GraphError) -> PyErr {
@@ -607,11 +607,171 @@ fn py_prize_collecting_forest(
     })
 }
 
+enum ExtractedPrizes {
+    Dense(Vec<f64>),
+    Sparse(Vec<(usize, f64)>),
+}
+
+fn extract_dense_or_sparse_prizes(
+    array: PyReadonlyArray1<'_, f64>,
+    num_nodes: usize,
+) -> PyResult<ExtractedPrizes> {
+    if let Ok(slice) = array.as_slice() {
+        if slice.len() != num_nodes {
+            return Err(map_problem_err(ProblemError::PrizeLengthMismatch {
+                num_nodes,
+                num_prizes: slice.len(),
+            }));
+        }
+        let sparse_limit = num_nodes / 4;
+        let mut sparse = Vec::new();
+        for (node_index, &val) in slice.iter().enumerate() {
+            if !val.is_finite() || val < 0.0 {
+                return Err(map_problem_err(ProblemError::InvalidPrize {
+                    node_index,
+                    prize: val,
+                }));
+            }
+            if val > 0.0 {
+                if sparse.len() >= sparse_limit {
+                    return Ok(ExtractedPrizes::Dense(slice.to_vec()));
+                }
+                sparse.push((node_index, val));
+            }
+        }
+        return Ok(ExtractedPrizes::Sparse(sparse));
+    }
+    Ok(ExtractedPrizes::Dense(
+        array.as_array().iter().copied().collect(),
+    ))
+}
+
+/// Native reusable solver workspace bound to a shared [`CoreGraph`].
+#[pyclass(name = "Solver", module = "steinerx._core")]
+struct CoreSolver {
+    num_nodes: usize,
+    inner: Arc<Mutex<Solver>>,
+}
+
+#[pymethods]
+impl CoreSolver {
+    #[new]
+    fn new(graph: &CoreGraph) -> Self {
+        let num_nodes = graph.inner.num_nodes();
+        let solver = Solver::new(Arc::clone(&graph.inner));
+        Self {
+            num_nodes,
+            inner: Arc::new(Mutex::new(solver)),
+        }
+    }
+
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong"))]
+    fn prize_collecting_tree(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+    ) -> PyResult<CoreSolution> {
+        let pruning = parse_pruning(pruning)?;
+        let extracted = extract_dense_or_sparse_prizes(prizes, self.num_nodes)?;
+        let solver_arc = Arc::clone(&self.inner);
+        let solution = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("solver mutex poisoned");
+                match extracted {
+                    ExtractedPrizes::Sparse(entries) => {
+                        guard.prize_collecting_tree_sparse(&entries, required_node, pruning)
+                    }
+                    ExtractedPrizes::Dense(dense) => {
+                        guard.prize_collecting_tree(&dense, required_node, pruning)
+                    }
+                }
+            })
+            .map_err(map_solve_err)?;
+        Ok(CoreSolution {
+            inner: Arc::new(solution),
+        })
+    }
+
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong"))]
+    fn prize_collecting_tree_sparse(
+        &self,
+        py: Python<'_>,
+        prizes: Vec<(usize, f64)>,
+        required_node: Option<usize>,
+        pruning: &str,
+    ) -> PyResult<CoreSolution> {
+        let pruning = parse_pruning(pruning)?;
+        let solver_arc = Arc::clone(&self.inner);
+        let solution = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("solver mutex poisoned");
+                guard.prize_collecting_tree_sparse(&prizes, required_node, pruning)
+            })
+            .map_err(map_solve_err)?;
+        Ok(CoreSolution {
+            inner: Arc::new(solution),
+        })
+    }
+
+    #[pyo3(signature = (prizes, num_trees, pruning="strong"))]
+    fn prize_collecting_forest(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+    ) -> PyResult<CoreSolution> {
+        let pruning = parse_pruning(pruning)?;
+        let extracted = extract_dense_or_sparse_prizes(prizes, self.num_nodes)?;
+        let solver_arc = Arc::clone(&self.inner);
+        let solution = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("solver mutex poisoned");
+                match extracted {
+                    ExtractedPrizes::Sparse(entries) => {
+                        guard.prize_collecting_forest_sparse(&entries, num_trees, pruning)
+                    }
+                    ExtractedPrizes::Dense(dense) => {
+                        guard.prize_collecting_forest(&dense, num_trees, pruning)
+                    }
+                }
+            })
+            .map_err(map_solve_err)?;
+        Ok(CoreSolution {
+            inner: Arc::new(solution),
+        })
+    }
+
+    #[pyo3(signature = (prizes, num_trees, pruning="strong"))]
+    fn prize_collecting_forest_sparse(
+        &self,
+        py: Python<'_>,
+        prizes: Vec<(usize, f64)>,
+        num_trees: usize,
+        pruning: &str,
+    ) -> PyResult<CoreSolution> {
+        let pruning = parse_pruning(pruning)?;
+        let solver_arc = Arc::clone(&self.inner);
+        let solution = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("solver mutex poisoned");
+                guard.prize_collecting_forest_sparse(&prizes, num_trees, pruning)
+            })
+            .map_err(map_solve_err)?;
+        Ok(CoreSolution {
+            inner: Arc::new(solution),
+        })
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CoreGraph>()?;
     m.add_class::<CoreForest>()?;
     m.add_class::<CoreSolution>()?;
+    m.add_class::<CoreSolver>()?;
     m.add_class::<CoreProblem>()?;
     m.add_class::<CoreGrowthResult>()?;
     m.add_function(wrap_pyfunction!(py_grow_moats, m)?)?;

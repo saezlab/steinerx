@@ -50,6 +50,13 @@ impl PairingHeapArena {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.primary.clear();
+        self.overflow.clear();
+        self.free_head = NONE;
+        self.scratch.clear();
+    }
+
     #[cold]
     #[inline(never)]
     fn overflow_node(&self, handle: usize) -> &HeapNode {
@@ -172,6 +179,12 @@ pub(crate) struct PairingHeap {
 impl PairingHeap {
     pub(crate) const fn new() -> Self {
         Self { root: NONE }
+    }
+
+    /// All-zero sentinel used only inside uninitialized `calloc` workspace slots
+    /// guarded by a generation stamp (never read while unstamped).
+    pub(crate) const fn zeroed() -> Self {
+        Self { root: 0 }
     }
 
     #[allow(dead_code)]

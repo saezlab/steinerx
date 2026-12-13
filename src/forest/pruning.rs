@@ -33,12 +33,29 @@ pub fn strong_prune(candidate: &Forest, problem: &Problem) -> Result<Forest, Pru
     };
 
     let prizes = problem.prizes();
+    strong_prune_validated(
+        candidate,
+        required,
+        |node| prizes[node],
+    )
+}
+
+/// Shared exact optimal subtree DP for both stateless `strong_prune` and the
+/// reusable sparse `Solver` workspace.
+pub(crate) fn strong_prune_validated<F>(
+    candidate: &Forest,
+    required: Option<usize>,
+    mut prize_of: F,
+) -> Result<Forest, PruneError>
+where
+    F: FnMut(usize) -> f64,
+{
     let (offsets, adjacency) = candidate_adjacency(candidate);
     let num_nodes = candidate.node_indices.len();
     let mut payoffs: Vec<_> = candidate
         .node_indices
         .iter()
-        .map(|&node| prizes[node])
+        .map(|&node| prize_of(node))
         .collect();
     let mut visited = vec![false; num_nodes];
     let mut parent_edge = vec![None; num_nodes];
@@ -204,7 +221,7 @@ fn mark_clusters_as_necessary(merged_into: &[usize], necessary: &mut [bool], sta
     }
 }
 
-fn mark_nodes_as_deleted(
+pub(crate) fn mark_nodes_as_deleted(
     offsets: &[usize],
     neighbors: &[usize],
     node_deleted: &mut [bool],
@@ -229,15 +246,15 @@ fn mark_nodes_as_deleted(
     }
 }
 
-/// Adaptive zero-hash mapping from graph vertex IDs to local candidate indices `0..cand_nodes`.
-enum NodeToLocal<'a> {
+    /// Adaptive zero-hash mapping from graph vertex IDs to local candidate indices `0..cand_nodes`.
+pub(crate) enum NodeToLocal<'a> {
     Identity,
     BinarySearch(&'a [usize]),
     Dense(Vec<usize>),
 }
 
 impl<'a> NodeToLocal<'a> {
-    fn new(candidate: &'a Forest) -> Self {
+    pub(crate) fn new(candidate: &'a Forest) -> Self {
         let num_nodes = candidate.graph.num_nodes();
         let cand_nodes = candidate.node_indices.len();
         if cand_nodes == num_nodes {
@@ -254,7 +271,7 @@ impl<'a> NodeToLocal<'a> {
     }
 
     #[inline]
-    fn map(&self, node: usize) -> usize {
+    pub(crate) fn map(&self, node: usize) -> usize {
         match self {
             Self::Identity => node,
             Self::BinarySearch(nodes) => nodes
@@ -266,7 +283,7 @@ impl<'a> NodeToLocal<'a> {
 }
 
 /// Build flat CSR adjacency over local candidate indices for the candidate edges.
-fn candidate_node_adjacency(
+pub(crate) fn candidate_node_adjacency(
     candidate: &Forest,
     node_to_local: &NodeToLocal<'_>,
 ) -> (Vec<usize>, Vec<usize>) {

@@ -1,8 +1,8 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-    Forest, Graph, GrowthError, Problem, ProblemError, PruneError, ScoreError, grow_moats,
-    gw_prune, score, strong_prune,
+    Constraint, Forest, Graph, GrowthError, Problem, ProblemError, PruneError, ScoreError,
+    grow_moats, growth::GrowthWorkspace, gw_prune, score, strong_prune,
 };
 
 /// Pruning strategy applied after adaptive Goemans-Williamson moat growth.
@@ -23,6 +23,10 @@ pub struct Solution {
 }
 
 impl Solution {
+    pub(crate) fn from_parts(forest: Forest, objective: f64) -> Self {
+        Self { forest, objective }
+    }
+
     pub fn forest(&self) -> &Forest {
         &self.forest
     }
@@ -45,6 +49,101 @@ impl Solution {
 
     pub fn objective(&self) -> f64 {
         self.objective
+    }
+}
+
+/// Reusable solver workspace bound to a shared immutable [`Graph`].
+///
+/// Retains generation-stamped scratch storage across repeated queries so
+/// sparse-prize solves avoid per-query O(n + m) allocation and dense array
+/// initialization, scaling with the explored region of the graph.
+#[derive(Debug)]
+pub struct Solver {
+    graph: Arc<Graph>,
+    workspace: GrowthWorkspace,
+}
+
+impl Solver {
+    /// Creates a reusable solver workspace for `graph`.
+    pub fn new(graph: Arc<Graph>) -> Self {
+        let workspace = GrowthWorkspace::new(&graph);
+        Self { graph, workspace }
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn graph_arc(&self) -> &Arc<Graph> {
+        &self.graph
+    }
+
+    /// Solves a prize-collecting Steiner tree problem with a dense prize slice.
+    pub fn prize_collecting_tree(
+        &mut self,
+        prizes: &[f64],
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        self.workspace.solve_dense(
+            &self.graph,
+            prizes,
+            Constraint::Tree { required_node },
+            pruning,
+        )
+    }
+
+    /// Solves a prize-collecting Steiner tree problem with sparse `(node_index, prize)` entries.
+    ///
+    /// Unlisted vertices have prize `0.0`. Duplicate or out-of-range vertex IDs
+    /// return [`SolveError::Problem`].
+    pub fn prize_collecting_tree_sparse(
+        &mut self,
+        prizes: &[(usize, f64)],
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        self.workspace.solve_sparse(
+            &self.graph,
+            prizes,
+            Constraint::Tree { required_node },
+            pruning,
+        )
+    }
+
+    /// Solves a prize-collecting Steiner forest problem with a dense prize slice.
+    pub fn prize_collecting_forest(
+        &mut self,
+        prizes: &[f64],
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        self.workspace.solve_dense(
+            &self.graph,
+            prizes,
+            Constraint::Forest { num_trees },
+            pruning,
+        )
+    }
+
+    /// Solves a prize-collecting Steiner forest problem with sparse `(node_index, prize)` entries.
+    pub fn prize_collecting_forest_sparse(
+        &mut self,
+        prizes: &[(usize, f64)],
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        self.workspace.solve_sparse(
+            &self.graph,
+            prizes,
+            Constraint::Forest { num_trees },
+            pruning,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_generation_near_wrap(&mut self) {
+        self.workspace.force_generation_near_wrap();
     }
 }
 

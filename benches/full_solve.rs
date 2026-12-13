@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use steinerx::{Forest, Graph, Problem, Pruning, solve};
+use steinerx::{Forest, Graph, Problem, Pruning, Solver, solve};
 
 fn parse_pruning(s: &str) -> Option<Pruning> {
     match s {
@@ -257,7 +257,60 @@ fn format_multi_query_ids(all_ids: &[Vec<usize>]) -> String {
     out
 }
 
-fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usize, emit_ids: bool) {
+fn solve_with_workspace(
+    solver: &mut Solver,
+    dense_prizes: &[f64],
+    sparse_prizes: Option<&[(usize, f64)]>,
+    root: isize,
+    num_trees: usize,
+    pruning: Pruning,
+) -> (Forest, f64) {
+    let required_node = if root >= 0 { Some(root as usize) } else { None };
+    let sol = match (sparse_prizes, required_node, num_trees) {
+        (Some(sp), Some(req), _) => solver
+            .prize_collecting_tree_sparse(sp, Some(req), pruning)
+            .unwrap(),
+        (Some(sp), None, 1) => solver
+            .prize_collecting_tree_sparse(sp, None, pruning)
+            .unwrap(),
+        (Some(sp), None, k) => solver
+            .prize_collecting_forest_sparse(sp, k, pruning)
+            .unwrap(),
+        (None, Some(req), _) => solver
+            .prize_collecting_tree(dense_prizes, Some(req), pruning)
+            .unwrap(),
+        (None, None, 1) => solver
+            .prize_collecting_tree(dense_prizes, None, pruning)
+            .unwrap(),
+        (None, None, k) => solver
+            .prize_collecting_forest(dense_prizes, k, pruning)
+            .unwrap(),
+    };
+    let objective = sol.objective();
+    (sol.into_forest(), objective)
+}
+
+fn extract_sparse_if_sparse(prizes: &[f64]) -> Option<Vec<(usize, f64)>> {
+    let limit = prizes.len() / 4;
+    let mut out = Vec::new();
+    for (node, &p) in prizes.iter().enumerate() {
+        if p > 0.0 {
+            if out.len() >= limit {
+                return None;
+            }
+            out.push((node, p));
+        }
+    }
+    Some(out)
+}
+
+fn run_case(
+    case: WorkloadCase,
+    cli_pruning: Option<Pruning>,
+    cold_samples: usize,
+    emit_ids: bool,
+    use_solver: bool,
+) {
     let WorkloadCase {
         name,
         num_nodes,
@@ -273,9 +326,18 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
         prize_vectors,
     } = case;
     let pruning = cli_pruning.unwrap_or(input_pruning);
+    let sparse_vectors: Vec<Option<Vec<(usize, f64)>>> = if use_solver {
+        prize_vectors
+            .iter()
+            .map(|pz| extract_sparse_if_sparse(pz))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    // Measure Graph::new prep time, first solve (including lazy CSR construction),
-    // cold single-solve latency, and actual end-to-end fresh batch latency when requested.
+    // Measure Graph::new prep time, first solve (including lazy CSR construction
+    // and Solver workspace init when `--solver` is enabled), cold single-solve
+    // latency, and actual end-to-end fresh batch latency when requested.
     let (graph_prep_ns, first_solve_ns, cold_median_ns, batch_end_to_end_ns) = if cold_samples > 0
     {
         let mut prep_times = Vec::with_capacity(cold_samples);
@@ -284,13 +346,26 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
         for _ in 0..cold_samples {
             let ep = endpoints.clone();
             let cs = costs.clone();
-            let pz = prize_vectors[0].clone();
             let t_start = Instant::now();
             let g = Arc::new(black_box(Graph::new(num_nodes, ep, cs).unwrap()));
             let t_prep = t_start.elapsed().as_nanos() as u64;
             let t_solve_start = Instant::now();
-            let out = black_box(solve_once(Arc::clone(&g), pz, root, num_trees, pruning));
-            drop(out);
+            if use_solver {
+                let mut solver = Solver::new(Arc::clone(&g));
+                let out = black_box(solve_with_workspace(
+                    &mut solver,
+                    &prize_vectors[0],
+                    sparse_vectors[0].as_deref(),
+                    root,
+                    num_trees,
+                    pruning,
+                ));
+                drop(out);
+            } else {
+                let pz = prize_vectors[0].clone();
+                let out = black_box(solve_once(Arc::clone(&g), pz, root, num_trees, pruning));
+                drop(out);
+            }
             let t_first = t_solve_start.elapsed().as_nanos() as u64;
             drop(g);
             let t_cold = t_start.elapsed().as_nanos() as u64;
@@ -302,22 +377,43 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
         first_solve_times.sort_unstable();
         cold_times.sort_unstable();
 
-        // Actual end-to-end fresh batch: Graph::new + solving all `samples` queries
-        // from scratch (query 0 pays lazy CSR build; subsequent queries reuse it).
+        // Actual end-to-end fresh batch: Graph::new (+ Solver::new) + solving all
+        // `samples` queries from scratch (query 0 pays lazy CSR build).
         let ep = endpoints.clone();
         let cs = costs.clone();
-        let batch_prizes: Vec<Vec<f64>> = (0..samples)
-            .map(|i| prize_vectors[i % num_queries].clone())
-            .collect();
-        let t_batch = Instant::now();
-        {
-            let g = Arc::new(black_box(Graph::new(num_nodes, ep, cs).unwrap()));
-            for pz in batch_prizes {
-                let out = black_box(solve_once(Arc::clone(&g), pz, root, num_trees, pruning));
-                drop(out);
+        let batch_ns = if use_solver {
+            let t_batch = Instant::now();
+            {
+                let g = Arc::new(black_box(Graph::new(num_nodes, ep, cs).unwrap()));
+                let mut solver = Solver::new(g);
+                for i in 0..samples {
+                    let q = i % num_queries;
+                    let out = black_box(solve_with_workspace(
+                        &mut solver,
+                        &prize_vectors[q],
+                        sparse_vectors[q].as_deref(),
+                        root,
+                        num_trees,
+                        pruning,
+                    ));
+                    drop(out);
+                }
             }
-        }
-        let batch_ns = t_batch.elapsed().as_nanos() as u64;
+            t_batch.elapsed().as_nanos() as u64
+        } else {
+            let batch_prizes: Vec<Vec<f64>> = (0..samples)
+                .map(|i| prize_vectors[i % num_queries].clone())
+                .collect();
+            let t_batch = Instant::now();
+            {
+                let g = Arc::new(black_box(Graph::new(num_nodes, ep, cs).unwrap()));
+                for pz in batch_prizes {
+                    let out = black_box(solve_once(Arc::clone(&g), pz, root, num_trees, pruning));
+                    drop(out);
+                }
+            }
+            t_batch.elapsed().as_nanos() as u64
+        };
 
         (
             prep_times[cold_samples / 2],
@@ -329,8 +425,9 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
         (0u64, 0u64, 0u64, 0u64)
     };
 
-    // Build shared Arc<Graph> once and measure warm / repeated solves.
+    // Build shared Arc<Graph> (and reusable Solver if requested) once and measure warm solves.
     let graph = Arc::new(Graph::new(num_nodes, endpoints, costs).unwrap());
+    let mut reusable_solver = use_solver.then(|| Solver::new(Arc::clone(&graph)));
     let mut timings_ns = Vec::with_capacity(samples);
     let mut total_ns: u128 = 0;
     let mut q0_result: Option<(Forest, f64)> = None;
@@ -342,45 +439,82 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
 
     for iter in 0..(warmups + samples) {
         let q = iter % num_queries;
-        let prizes = prize_vectors[q].clone();
-        let g = Arc::clone(&graph);
         let save_q0 = iter >= warmups && q == 0 && q0_result.is_none();
         let save_ids = emit_ids && iter >= warmups && all_query_ids[q].is_none();
-        let start = Instant::now();
-        let result = black_box(solve_once(g, prizes, root, num_trees, pruning));
-        if !save_q0 && !save_ids {
-            drop(result);
-            let elapsed = start.elapsed().as_nanos();
-            if iter >= warmups {
-                timings_ns.push(elapsed as u64);
-                total_ns += elapsed;
+        let result = if let Some(solver) = reusable_solver.as_mut() {
+            let start = Instant::now();
+            let result = black_box(solve_with_workspace(
+                solver,
+                &prize_vectors[q],
+                sparse_vectors[q].as_deref(),
+                root,
+                num_trees,
+                pruning,
+            ));
+            if !save_q0 && !save_ids {
+                drop(result);
+                let elapsed = start.elapsed().as_nanos();
+                if iter >= warmups {
+                    timings_ns.push(elapsed as u64);
+                    total_ns += elapsed;
+                }
+                continue;
             }
-        } else {
             let elapsed = start.elapsed().as_nanos();
             timings_ns.push(elapsed as u64);
             total_ns += elapsed;
-            if save_ids {
-                all_query_ids[q] = Some((
-                    result.0.node_indices().to_vec(),
-                    result.0.edge_indices().to_vec(),
-                ));
+            result
+        } else {
+            let prizes = prize_vectors[q].clone();
+            let g = Arc::clone(&graph);
+            let start = Instant::now();
+            let result = black_box(solve_once(g, prizes, root, num_trees, pruning));
+            if !save_q0 && !save_ids {
+                drop(result);
+                let elapsed = start.elapsed().as_nanos();
+                if iter >= warmups {
+                    timings_ns.push(elapsed as u64);
+                    total_ns += elapsed;
+                }
+                continue;
             }
-            if save_q0 {
-                q0_result = Some(result);
-            }
+            let elapsed = start.elapsed().as_nanos();
+            timings_ns.push(elapsed as u64);
+            total_ns += elapsed;
+            result
+        };
+        if save_ids {
+            all_query_ids[q] = Some((
+                result.0.node_indices().to_vec(),
+                result.0.edge_indices().to_vec(),
+            ));
+        }
+        if save_q0 {
+            q0_result = Some(result);
         }
     }
 
     if emit_ids {
         for (q, slot) in all_query_ids.iter_mut().enumerate() {
             if slot.is_none() {
-                let (forest, obj) = solve_once(
-                    Arc::clone(&graph),
-                    prize_vectors[q].clone(),
-                    root,
-                    num_trees,
-                    pruning,
-                );
+                let (forest, obj) = if let Some(solver) = reusable_solver.as_mut() {
+                    solve_with_workspace(
+                        solver,
+                        &prize_vectors[q],
+                        sparse_vectors[q].as_deref(),
+                        root,
+                        num_trees,
+                        pruning,
+                    )
+                } else {
+                    solve_once(
+                        Arc::clone(&graph),
+                        prize_vectors[q].clone(),
+                        root,
+                        num_trees,
+                        pruning,
+                    )
+                };
                 *slot = Some((forest.node_indices().to_vec(), forest.edge_indices().to_vec()));
                 if q == 0 && q0_result.is_none() {
                     q0_result = Some((forest, obj));
@@ -390,13 +524,24 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
     }
 
     let (feas_forest, objective) = q0_result.unwrap_or_else(|| {
-        solve_once(
-            Arc::clone(&graph),
-            prize_vectors[0].clone(),
-            root,
-            num_trees,
-            pruning,
-        )
+        if let Some(solver) = reusable_solver.as_mut() {
+            solve_with_workspace(
+                solver,
+                &prize_vectors[0],
+                sparse_vectors[0].as_deref(),
+                root,
+                num_trees,
+                pruning,
+            )
+        } else {
+            solve_once(
+                Arc::clone(&graph),
+                prize_vectors[0].clone(),
+                root,
+                num_trees,
+                pruning,
+            )
+        }
     });
     let node_count = feas_forest.node_indices().len();
     let edge_count = feas_forest.edge_indices().len();
@@ -456,6 +601,7 @@ fn main() {
     let mut input_bin: Option<String> = None;
     let mut cold_samples: usize = 5;
     let mut emit_ids = false;
+    let mut use_solver = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--pruning" {
@@ -472,6 +618,8 @@ fn main() {
             cold_samples = val.parse().expect("invalid --cold-samples value");
         } else if args[i] == "--emit-ids" {
             emit_ids = true;
+        } else if args[i] == "--solver" {
+            use_solver = true;
         }
         i += 1;
     }
@@ -506,10 +654,10 @@ fn main() {
             let case = read_case_binary(&mut reader);
             if c + 1 == num_cases {
                 drop(reader);
-                run_case(case, cli_pruning, cold_samples, emit_ids);
+                run_case(case, cli_pruning, cold_samples, emit_ids, use_solver);
                 return;
             }
-            run_case(case, cli_pruning, cold_samples, emit_ids);
+            run_case(case, cli_pruning, cold_samples, emit_ids, use_solver);
         }
     } else {
         let mut input = String::new();
@@ -522,7 +670,7 @@ fn main() {
             .expect("invalid num_cases");
         for _ in 0..num_cases {
             let case = read_case_text(&mut tokens);
-            run_case(case, cli_pruning, cold_samples, emit_ids);
+            run_case(case, cli_pruning, cold_samples, emit_ids, use_solver);
         }
     }
 }

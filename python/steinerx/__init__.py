@@ -17,6 +17,7 @@ __all__ = [
     "Forest",
     "Graph",
     "Solution",
+    "Solver",
     "prize_collecting_forest",
     "prize_collecting_tree",
 ]
@@ -265,6 +266,39 @@ class Graph:
         if self._node_labels is None:
             return index
         return self._node_labels[index]
+
+    def _resolve_sparse_prizes(self, prizes: Mapping[Any, Any]) -> list[Tuple[int, float]]:
+        label_to_index = self._label_to_index
+        num_nodes = self.num_nodes
+        isfinite = math.isfinite
+        entries: list[Tuple[int, float]] = []
+        for label, raw_value in prizes.items():
+            if label_to_index is None:
+                if isinstance(label, bool) or not isinstance(label, numbers.Integral):
+                    raise KeyError(label)
+                idx = int(label)
+                if idx < 0 or idx >= num_nodes:
+                    raise KeyError(label)
+            else:
+                idx = label_to_index[label]
+            val_type = type(raw_value)
+            if val_type is float:
+                if not isfinite(raw_value) or raw_value < 0.0:
+                    raise ValueError(
+                        f"prize[{label!r}] must be finite and nonnegative, got {raw_value}"
+                    )
+                val = raw_value
+            elif val_type is int:
+                if raw_value < 0:
+                    raise ValueError(
+                        f"prize[{label!r}] must be finite and nonnegative, got {float(raw_value)}"
+                    )
+                val = float(raw_value)
+            else:
+                val = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
+            if val > 0.0:
+                entries.append((idx, val))
+        return entries
 
     def _resolve_prizes(self, prizes: Union[Mapping[Any, Any], Any]) -> np.ndarray:
         if isinstance(prizes, Mapping):
@@ -535,6 +569,71 @@ def _validate_pruning(pruning: Any) -> str:
     if pruning not in ("strong", "gw"):
         raise ValueError(f"pruning must be 'strong' or 'gw', got {pruning!r}")
     return pruning
+
+
+class Solver:
+    """Reusable solver workspace bound to an immutable :class:`Graph`.
+
+    Retains generation-stamped native scratch buffers across repeated queries so
+    sparse-prize solves (especially with ``dict`` prize mappings) avoid
+    per-query O(n + m) allocation and dense zeroing.
+    """
+
+    __slots__ = ("_graph", "_core")
+
+    def __init__(self, graph: Graph) -> None:
+        if not isinstance(graph, Graph):
+            raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
+        self._graph = graph
+        self._core = _core.Solver(graph._core)
+
+    @property
+    def graph(self) -> Graph:
+        return self._graph
+
+    def prize_collecting_tree(
+        self,
+        *,
+        prizes: Union[Mapping[Any, Any], Any],
+        required_node: Any = None,
+        pruning: PruningMethod = "strong",
+    ) -> Solution:
+        """Solve the prize-collecting Steiner tree problem using the reusable workspace."""
+        pruning_mode = _validate_pruning(pruning)
+        req_idx = self._graph._resolve_required_node(required_node)
+        if isinstance(prizes, Mapping):
+            sparse = self._graph._resolve_sparse_prizes(prizes)
+            core_sol = self._core.prize_collecting_tree_sparse(
+                sparse, req_idx, pruning_mode
+            )
+        else:
+            prize_arr = self._graph._resolve_prizes(prizes)
+            core_sol = self._core.prize_collecting_tree(
+                prize_arr, req_idx, pruning_mode
+            )
+        return Solution(self._graph, core_sol)
+
+    def prize_collecting_forest(
+        self,
+        *,
+        prizes: Union[Mapping[Any, Any], Any],
+        num_trees: int,
+        pruning: PruningMethod = "strong",
+    ) -> Solution:
+        """Solve the prize-collecting Steiner forest problem using the reusable workspace."""
+        pruning_mode = _validate_pruning(pruning)
+        k = _coerce_nonneg_int(num_trees, "num_trees")
+        if isinstance(prizes, Mapping):
+            sparse = self._graph._resolve_sparse_prizes(prizes)
+            core_sol = self._core.prize_collecting_forest_sparse(
+                sparse, k, pruning_mode
+            )
+        else:
+            prize_arr = self._graph._resolve_prizes(prizes)
+            core_sol = self._core.prize_collecting_forest(
+                prize_arr, k, pruning_mode
+            )
+        return Solution(self._graph, core_sol)
 
 
 def prize_collecting_tree(

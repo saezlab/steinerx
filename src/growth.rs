@@ -6,6 +6,9 @@
 
 mod indexed_heap;
 mod pairing_heap;
+mod workspace;
+
+pub(crate) use workspace::GrowthWorkspace;
 
 use std::{fmt, sync::Arc};
 
@@ -42,21 +45,61 @@ pub(crate) struct InactiveMergeEvent {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Cluster {
-    edge_parts: PairingHeap,
-    active: bool,
-    contains_root: bool,
-    heap_built: bool,
-    active_start_time: f64,
-    active_end_time: f64,
-    merged_into: usize,
-    remaining_budget: f64,
-    moat: f64,
-    skip_up: usize,
-    skip_up_sum: f64,
-    merged_along: usize,
-    child_cluster_1: usize,
-    child_cluster_2: usize,
+pub(super) struct Cluster {
+    pub(super) edge_parts: PairingHeap,
+    pub(super) active: bool,
+    pub(super) contains_root: bool,
+    pub(super) heap_built: bool,
+    pub(super) active_start_time: f64,
+    pub(super) active_end_time: f64,
+    pub(super) merged_into: usize,
+    pub(super) remaining_budget: f64,
+    pub(super) moat: f64,
+    pub(super) skip_up: usize,
+    pub(super) skip_up_sum: f64,
+    pub(super) merged_along: usize,
+    pub(super) child_cluster_1: usize,
+    pub(super) child_cluster_2: usize,
+}
+
+impl Cluster {
+    pub(super) const fn zeroed() -> Self {
+        Self {
+            edge_parts: PairingHeap::zeroed(),
+            active: false,
+            contains_root: false,
+            heap_built: false,
+            active_start_time: 0.0,
+            active_end_time: 0.0,
+            merged_into: 0,
+            remaining_budget: 0.0,
+            moat: 0.0,
+            skip_up: 0,
+            skip_up_sum: 0.0,
+            merged_along: 0,
+            child_cluster_1: 0,
+            child_cluster_2: 0,
+        }
+    }
+
+    pub(super) const fn inactive_zero_prize(heap_built: bool) -> Self {
+        Self {
+            edge_parts: PairingHeap::new(),
+            active: false,
+            contains_root: false,
+            heap_built,
+            active_start_time: 0.0,
+            active_end_time: 0.0,
+            merged_into: NONE,
+            remaining_budget: 0.0,
+            moat: 0.0,
+            skip_up: NONE,
+            skip_up_sum: 0.0,
+            merged_along: NONE,
+            child_cluster_1: NONE,
+            child_cluster_2: NONE,
+        }
+    }
 }
 
 /// Committed growth event recorded during adaptive GW growth (used by tests).

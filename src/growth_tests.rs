@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::growth::{GrowthEvent, InitStrategy, grow_moats_with_strategy};
 use crate::{
-    Constraint, Forest, Graph, GrowthError, Problem, grow_moats, gw_prune, prize_collecting_forest,
-    prize_collecting_tree, score, strong_prune,
+    Constraint, Forest, Graph, GrowthError, Problem, ProblemError, Pruning, ScoreError, SolveError,
+    Solver, grow_moats, gw_prune, prize_collecting_forest, prize_collecting_tree, score, solve,
+    strong_prune,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1563,5 +1564,276 @@ fn stateless_dispatch_is_identical_before_and_after_csr_initialization() {
             score(&s_cold, prob).unwrap().to_bits(),
             score(&s_warm, prob).unwrap().to_bits()
         );
+    }
+}
+
+#[test]
+fn solver_reusable_workspace_matches_stateless_across_mixed_sequential_queries() {
+    let mut rng = Rng(0x57A6_EB00_1234_ABCD);
+
+    // Test across small (eager-only), medium (lazy+eager mixed), and hub topologies.
+    for graph_idx in 0..6 {
+        let num_nodes = match graph_idx {
+            0 => 6,
+            1 => 25,
+            2 | 3 => 80,
+            _ => 120,
+        };
+        let num_edges = match graph_idx {
+            0 => 10,
+            1 => 60,
+            2 => 200,
+            3 => 240,
+            _ => 320,
+        };
+        let mut edges = Vec::with_capacity(num_edges);
+        let mut costs = Vec::with_capacity(num_edges);
+        for e in 0..num_edges {
+            let u = if graph_idx >= 4 && e % 3 == 0 {
+                0 // high-degree hub
+            } else {
+                rng.range(num_nodes)
+            };
+            let v = if rng.range(20) == 0 {
+                u
+            } else {
+                rng.range(num_nodes)
+            };
+            edges.push([u, v]);
+            // Mix continuous and occasional tied/zero costs.
+            let cost = if graph_idx == 3 && rng.range(4) == 0 {
+                (rng.range(4)) as f64
+            } else {
+                rng.uniform(0.1, 10.0)
+            };
+            costs.push(cost);
+        }
+
+        let graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+        let mut solver = Solver::new(Arc::clone(&graph));
+
+        for q in 0..45 {
+            // Mix sparse (0%, 3%, 12%), boundary (25%), and dense (50%, 85%) queries.
+            let density_pct = match q % 6 {
+                0 => 0,
+                1 => 3,
+                2 => 12,
+                3 => 25,
+                4 => 50,
+                _ => 85,
+            };
+            let mut dense_prizes = vec![0.0; num_nodes];
+            let mut sparse_prizes = Vec::new();
+            for (node, slot) in dense_prizes.iter_mut().enumerate() {
+                if rng.range(100) < density_pct {
+                    let p = rng.uniform(0.2, 30.0);
+                    *slot = p;
+                    sparse_prizes.push((node, p));
+                } else if q % 7 == 0 && node % 13 == 0 {
+                    // Explicit zero / negative-zero entry in sparse input.
+                    sparse_prizes.push((node, if node % 2 == 0 { 0.0 } else { -0.0 }));
+                }
+            }
+            // Shuffle sparse input order deterministically to test order-independence.
+            for i in (1..sparse_prizes.len()).rev() {
+                let j = rng.range(i + 1);
+                sparse_prizes.swap(i, j);
+            }
+
+            let pruning = if q % 2 == 0 {
+                Pruning::Strong
+            } else {
+                Pruning::Gw
+            };
+
+            let (expected, actual_sparse, actual_dense) = match q % 4 {
+                0 => {
+                    let prob =
+                        Problem::tree(Arc::clone(&graph), dense_prizes.clone(), None).unwrap();
+                    let exp = solve(&prob, pruning).unwrap();
+                    let sp = solver
+                        .prize_collecting_tree_sparse(&sparse_prizes, None, pruning)
+                        .unwrap();
+                    let dn = solver
+                        .prize_collecting_tree(&dense_prizes, None, pruning)
+                        .unwrap();
+                    (exp, sp, dn)
+                }
+                1 => {
+                    let req = Some(rng.range(num_nodes));
+                    let prob =
+                        Problem::tree(Arc::clone(&graph), dense_prizes.clone(), req).unwrap();
+                    let exp = solve(&prob, pruning).unwrap();
+                    let sp = solver
+                        .prize_collecting_tree_sparse(&sparse_prizes, req, pruning)
+                        .unwrap();
+                    let dn = solver
+                        .prize_collecting_tree(&dense_prizes, req, pruning)
+                        .unwrap();
+                    (exp, sp, dn)
+                }
+                2 => {
+                    let k = 1 + rng.range(num_nodes.min(6));
+                    let prob =
+                        Problem::forest(Arc::clone(&graph), dense_prizes.clone(), k).unwrap();
+                    let exp = solve(&prob, pruning).unwrap();
+                    let sp = solver
+                        .prize_collecting_forest_sparse(&sparse_prizes, k, pruning)
+                        .unwrap();
+                    let dn = solver
+                        .prize_collecting_forest(&dense_prizes, k, pruning)
+                        .unwrap();
+                    (exp, sp, dn)
+                }
+                _ => {
+                    // Force sparse forest where num_positive < num_trees frequently.
+                    let k = (3 + rng.range(5)).min(num_nodes);
+                    let prob =
+                        Problem::forest(Arc::clone(&graph), dense_prizes.clone(), k).unwrap();
+                    let exp = solve(&prob, pruning).unwrap();
+                    let sp = solver
+                        .prize_collecting_forest_sparse(&sparse_prizes, k, pruning)
+                        .unwrap();
+                    let dn = solver
+                        .prize_collecting_forest(&dense_prizes, k, pruning)
+                        .unwrap();
+                    (exp, sp, dn)
+                }
+            };
+
+            for (label, got) in [("sparse", &actual_sparse), ("dense", &actual_dense)] {
+                assert_eq!(
+                    got.node_indices(),
+                    expected.node_indices(),
+                    "graph {graph_idx} query {q} ({label}): nodes diverged"
+                );
+                assert_eq!(
+                    got.edge_indices(),
+                    expected.edge_indices(),
+                    "graph {graph_idx} query {q} ({label}): edges diverged"
+                );
+                assert_eq!(got.num_components(), expected.num_components());
+                assert_eq!(
+                    got.objective().to_bits(),
+                    expected.objective().to_bits(),
+                    "graph {graph_idx} query {q} ({label}): objective bits diverged"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn solver_recovers_after_errors_and_handles_generation_wraparound() {
+    let graph = Arc::new(
+        Graph::new(
+            6,
+            vec![[0, 1], [2, 3], [0, 2], [0, 4], [0, 4]],
+            vec![1.0e308, 0.2e308, 1.7e308, 1.72e308, 1.74e308],
+        )
+        .unwrap(),
+    );
+    let mut solver = Solver::new(Arc::clone(&graph));
+
+    // 1. Validation errors.
+    assert!(matches!(
+        solver.prize_collecting_tree_sparse(&[(6, 1.0)], None, Pruning::Strong),
+        Err(SolveError::Problem(ProblemError::PrizeNodeOutOfRange {
+            node_index: 6,
+            num_nodes: 6
+        }))
+    ));
+    assert!(matches!(
+        solver.prize_collecting_tree_sparse(&[(2, 1.0), (2, 0.0)], None, Pruning::Strong),
+        Err(SolveError::Problem(ProblemError::DuplicatePrizeNode {
+            node_index: 2
+        }))
+    ));
+    assert!(matches!(
+        solver.prize_collecting_tree_sparse(&[(1, -1.0)], None, Pruning::Strong),
+        Err(SolveError::Problem(ProblemError::InvalidPrize {
+            node_index: 1,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        solver.prize_collecting_forest_sparse(&[], 0, Pruning::Strong),
+        Err(SolveError::Problem(ProblemError::ZeroTrees))
+    ));
+    assert!(matches!(
+        solver.prize_collecting_forest_sparse(&[], 7, Pruning::Strong),
+        Err(SolveError::Problem(ProblemError::TooManyTrees {
+            num_trees: 7,
+            num_nodes: 6
+        }))
+    ));
+
+    // 2. Mid-growth overflow error (`bug4`).
+    let overflow_err = solver
+        .prize_collecting_tree_sparse(
+            &[(1, 1.70e308), (3, 1.06e308), (4, 0.05e308), (5, 1.75e308)],
+            None,
+            Pruning::Strong,
+        )
+        .expect_err("expected NonFiniteEventTime overflow");
+    assert!(matches!(
+        overflow_err,
+        SolveError::Growth(GrowthError::NonFiniteEventTime { .. })
+    ));
+
+    // 3. Objective overflow error on omitted prizes (isolated vertices omitted from root).
+    let edgeless = Arc::new(Graph::new(3, vec![], vec![]).unwrap());
+    let mut edgeless_solver = Solver::new(edgeless);
+    let score_err = edgeless_solver
+        .prize_collecting_tree_sparse(&[(1, f64::MAX), (2, f64::MAX)], Some(0), Pruning::Strong)
+        .expect_err("expected ObjectiveOverflow");
+    assert!(matches!(
+        score_err,
+        SolveError::Score(ScoreError::ObjectiveOverflow)
+    ));
+    let ok_after_err = edgeless_solver
+        .prize_collecting_tree_sparse(&[(1, 3.0)], Some(0), Pruning::Strong)
+        .unwrap();
+    assert_eq!(ok_after_err.node_indices(), &[0]);
+    assert_eq!(ok_after_err.objective(), 3.0);
+
+    // 4. Generation wraparound right across u32::MAX -> 1 on a 100-node sparse graph.
+    let n = 100;
+    let mut edges = Vec::with_capacity(2 * n);
+    let mut costs = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        edges.push([i, (i + 1) % n]);
+        costs.push(1.0 + (i as f64) * 0.01);
+        edges.push([i, (i + 5) % n]);
+        costs.push(2.5 + (i as f64) * 0.007);
+    }
+    let g2 = Arc::new(Graph::new(n, edges, costs).unwrap());
+    let mut s2 = Solver::new(Arc::clone(&g2));
+    s2.force_generation_near_wrap();
+
+    for step in 0..8 {
+        let mut dense = vec![0.0; n];
+        let sparse = vec![
+            ((step * 7) % n, 12.5),
+            ((step * 19 + 3) % n, 9.25),
+            ((step * 31 + 11) % n, 15.0),
+        ];
+        for &(u, p) in &sparse {
+            dense[u] = p;
+        }
+        let pruning = if step % 2 == 0 {
+            Pruning::Strong
+        } else {
+            Pruning::Gw
+        };
+        let req = (step % 3 == 0).then_some((step * 13) % n);
+        let prob = Problem::tree(Arc::clone(&g2), dense.clone(), req).unwrap();
+        let expected = solve(&prob, pruning).unwrap();
+        let got = s2
+            .prize_collecting_tree_sparse(&sparse, req, pruning)
+            .unwrap();
+        assert_eq!(got.node_indices(), expected.node_indices());
+        assert_eq!(got.edge_indices(), expected.edge_indices());
+        assert_eq!(got.objective().to_bits(), expected.objective().to_bits());
     }
 }

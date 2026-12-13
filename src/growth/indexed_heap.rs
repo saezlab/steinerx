@@ -1,6 +1,10 @@
 //! Indexed binary min-heap with deterministic `(value, id)` tie-breaking.
+//!
+//! Uses `0` as the absent sentinel in `positions` (`idx + 1` when present) so
+//! large sparse workspaces stay zero-initialized (`calloc`) without faulting
+//! untouched pages and reset in O(|heap|) via [`IndexedMinHeap::clear`].
 
-const ABSENT: usize = usize::MAX;
+const ABSENT: usize = 0;
 
 #[inline]
 fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
@@ -41,6 +45,19 @@ impl IndexedMinHeap {
     }
 
     #[inline]
+    pub(crate) fn clear(&mut self) {
+        for &(_, id) in &self.heap {
+            self.positions[id] = ABSENT;
+        }
+        self.heap.clear();
+    }
+
+    #[inline]
+    pub(crate) fn iter_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.heap.iter().map(|&(_, id)| id)
+    }
+
+    #[inline]
     pub(crate) fn contains(&self, id: usize) -> bool {
         id < self.positions.len() && self.positions[id] != ABSENT
     }
@@ -56,7 +73,7 @@ impl IndexedMinHeap {
         let last = self.heap.pop().unwrap();
         if !self.heap.is_empty() {
             self.heap[0] = last;
-            self.positions[last.1] = 0;
+            self.positions[last.1] = 1;
             self.sift_down(0);
         }
         Some(min)
@@ -70,15 +87,16 @@ impl IndexedMinHeap {
         debug_assert_eq!(self.positions[id], ABSENT, "id {id} already in heap");
         let idx = self.heap.len();
         self.heap.push((value, id));
-        self.positions[id] = idx;
+        self.positions[id] = idx + 1;
         self.sift_up(idx);
     }
 
     #[allow(dead_code)]
     pub(crate) fn decrease_key(&mut self, new_value: f64, id: usize) {
         debug_assert!(!new_value.is_nan());
-        let idx = self.positions[id];
-        debug_assert_ne!(idx, ABSENT, "id {id} not in heap");
+        let pos = self.positions[id];
+        debug_assert_ne!(pos, ABSENT, "id {id} not in heap");
+        let idx = pos - 1;
         debug_assert!(
             new_value <= self.heap[idx].0,
             "decrease_key increased key for id {id}"
@@ -94,14 +112,15 @@ impl IndexedMinHeap {
     }
 
     pub(crate) fn delete(&mut self, id: usize) {
-        let idx = self.positions[id];
-        debug_assert_ne!(idx, ABSENT, "id {id} not in heap");
+        let pos = self.positions[id];
+        debug_assert_ne!(pos, ABSENT, "id {id} not in heap");
+        let idx = pos - 1;
         self.positions[id] = ABSENT;
         let last_idx = self.heap.len() - 1;
         let last = self.heap.pop().unwrap();
         if idx < last_idx {
             self.heap[idx] = last;
-            self.positions[last.1] = idx;
+            self.positions[last.1] = idx + 1;
             if self.sift_up(idx) == idx {
                 self.sift_down(idx);
             }
@@ -115,14 +134,14 @@ impl IndexedMinHeap {
             let parent_entry = self.heap[parent];
             if entry_less(entry, parent_entry) {
                 self.heap[idx] = parent_entry;
-                self.positions[parent_entry.1] = idx;
+                self.positions[parent_entry.1] = idx + 1;
                 idx = parent;
             } else {
                 break;
             }
         }
         self.heap[idx] = entry;
-        self.positions[entry.1] = idx;
+        self.positions[entry.1] = idx + 1;
         idx
     }
 
@@ -143,14 +162,14 @@ impl IndexedMinHeap {
             let child_entry = self.heap[best_child];
             if entry_less(child_entry, entry) {
                 self.heap[idx] = child_entry;
-                self.positions[child_entry.1] = idx;
+                self.positions[child_entry.1] = idx + 1;
                 idx = best_child;
             } else {
                 break;
             }
         }
         self.heap[idx] = entry;
-        self.positions[entry.1] = idx;
+        self.positions[entry.1] = idx + 1;
     }
 }
 

@@ -16,5 +16,5 @@ pub use growth::{GrowthError, GrowthResult, grow_moats};
 pub use problem::{Constraint, Problem, ProblemError};
 pub use score::{ScoreError, score};
 pub use solver::{
-    Pruning, Solution, SolveError, prize_collecting_forest, prize_collecting_tree, solve,
+    Pruning, Solution, SolveError, Solver, prize_collecting_forest, prize_collecting_tree, solve,
 };
