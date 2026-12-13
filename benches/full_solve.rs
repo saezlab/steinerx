@@ -232,7 +232,32 @@ fn read_case_text<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> WorkloadCas
     }
 }
 
-fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usize) {
+fn format_sorted_ids(ids: &[usize]) -> String {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    let mut out = String::new();
+    for (i, id) in sorted.into_iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{id}");
+    }
+    out
+}
+
+fn format_multi_query_ids(all_ids: &[Vec<usize>]) -> String {
+    let mut out = String::new();
+    for (q, ids) in all_ids.iter().enumerate() {
+        if q > 0 {
+            out.push('|');
+        }
+        out.push_str(&format_sorted_ids(ids));
+    }
+    out
+}
+
+fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usize, emit_ids: bool) {
     let WorkloadCase {
         name,
         num_nodes,
@@ -249,37 +274,59 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
     } = case;
     let pruning = cli_pruning.unwrap_or(input_pruning);
 
-    // Measure Graph::new prep time and cold single-solve latency when requested.
-    let (graph_prep_ns, cold_median_ns) = if cold_samples > 0 {
+    // Measure Graph::new prep time, first solve (including lazy CSR construction),
+    // cold single-solve latency, and actual end-to-end fresh batch latency when requested.
+    let (graph_prep_ns, first_solve_ns, cold_median_ns, batch_end_to_end_ns) = if cold_samples > 0
+    {
         let mut prep_times = Vec::with_capacity(cold_samples);
-        for _ in 0..cold_samples {
-            let ep = endpoints.clone();
-            let cs = costs.clone();
-            let start = Instant::now();
-            let g = black_box(Graph::new(num_nodes, ep, cs).unwrap());
-            prep_times.push(start.elapsed().as_nanos() as u64);
-            drop(g);
-        }
-        prep_times.sort_unstable();
-        let prep_med = prep_times[cold_samples / 2];
-
+        let mut first_solve_times = Vec::with_capacity(cold_samples);
         let mut cold_times = Vec::with_capacity(cold_samples);
         for _ in 0..cold_samples {
             let ep = endpoints.clone();
             let cs = costs.clone();
             let pz = prize_vectors[0].clone();
-            let start = Instant::now();
-            {
-                let g = Arc::new(Graph::new(num_nodes, ep, cs).unwrap());
-                let out = black_box(solve_once(g, pz, root, num_trees, pruning));
+            let t_start = Instant::now();
+            let g = Arc::new(black_box(Graph::new(num_nodes, ep, cs).unwrap()));
+            let t_prep = t_start.elapsed().as_nanos() as u64;
+            let t_solve_start = Instant::now();
+            let out = black_box(solve_once(Arc::clone(&g), pz, root, num_trees, pruning));
+            drop(out);
+            let t_first = t_solve_start.elapsed().as_nanos() as u64;
+            drop(g);
+            let t_cold = t_start.elapsed().as_nanos() as u64;
+            prep_times.push(t_prep);
+            first_solve_times.push(t_first);
+            cold_times.push(t_cold);
+        }
+        prep_times.sort_unstable();
+        first_solve_times.sort_unstable();
+        cold_times.sort_unstable();
+
+        // Actual end-to-end fresh batch: Graph::new + solving all `samples` queries
+        // from scratch (query 0 pays lazy CSR build; subsequent queries reuse it).
+        let ep = endpoints.clone();
+        let cs = costs.clone();
+        let batch_prizes: Vec<Vec<f64>> = (0..samples)
+            .map(|i| prize_vectors[i % num_queries].clone())
+            .collect();
+        let t_batch = Instant::now();
+        {
+            let g = Arc::new(black_box(Graph::new(num_nodes, ep, cs).unwrap()));
+            for pz in batch_prizes {
+                let out = black_box(solve_once(Arc::clone(&g), pz, root, num_trees, pruning));
                 drop(out);
             }
-            cold_times.push(start.elapsed().as_nanos() as u64);
         }
-        cold_times.sort_unstable();
-        (prep_med, cold_times[cold_samples / 2])
+        let batch_ns = t_batch.elapsed().as_nanos() as u64;
+
+        (
+            prep_times[cold_samples / 2],
+            first_solve_times[cold_samples / 2],
+            cold_times[cold_samples / 2],
+            batch_ns,
+        )
     } else {
-        (0u64, 0u64)
+        (0u64, 0u64, 0u64, 0u64)
     };
 
     // Build shared Arc<Graph> once and measure warm / repeated solves.
@@ -287,15 +334,21 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
     let mut timings_ns = Vec::with_capacity(samples);
     let mut total_ns: u128 = 0;
     let mut q0_result: Option<(Forest, f64)> = None;
+    let mut all_query_ids: Vec<Option<(Vec<usize>, Vec<usize>)>> = if emit_ids {
+        vec![None; num_queries]
+    } else {
+        Vec::new()
+    };
 
     for iter in 0..(warmups + samples) {
         let q = iter % num_queries;
         let prizes = prize_vectors[q].clone();
         let g = Arc::clone(&graph);
         let save_q0 = iter >= warmups && q == 0 && q0_result.is_none();
+        let save_ids = emit_ids && iter >= warmups && all_query_ids[q].is_none();
         let start = Instant::now();
         let result = black_box(solve_once(g, prizes, root, num_trees, pruning));
-        if !save_q0 {
+        if !save_q0 && !save_ids {
             drop(result);
             let elapsed = start.elapsed().as_nanos();
             if iter >= warmups {
@@ -306,7 +359,33 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
             let elapsed = start.elapsed().as_nanos();
             timings_ns.push(elapsed as u64);
             total_ns += elapsed;
-            q0_result = Some(result);
+            if save_ids {
+                all_query_ids[q] = Some((
+                    result.0.node_indices().to_vec(),
+                    result.0.edge_indices().to_vec(),
+                ));
+            }
+            if save_q0 {
+                q0_result = Some(result);
+            }
+        }
+    }
+
+    if emit_ids {
+        for (q, slot) in all_query_ids.iter_mut().enumerate() {
+            if slot.is_none() {
+                let (forest, obj) = solve_once(
+                    Arc::clone(&graph),
+                    prize_vectors[q].clone(),
+                    root,
+                    num_trees,
+                    pruning,
+                );
+                *slot = Some((forest.node_indices().to_vec(), forest.edge_indices().to_vec()));
+                if q == 0 && q0_result.is_none() {
+                    q0_result = Some((forest, obj));
+                }
+            }
         }
     }
 
@@ -338,12 +417,33 @@ fn run_case(case: WorkloadCase, cli_pruning: Option<Pruning>, cold_samples: usiz
         0.0
     };
 
-    println!(
-        "{name},{},{num_nodes},{num_edges},{num_queries},{root},{num_trees},{warmups},{samples},\
-         {graph_prep_ns},{cold_median_ns},{median_ns},{p95_ns},{throughput_qps:.10},\
-         {peak_rss_kb},{node_count},{edge_count},{component_count},{has_required_node},{objective}",
-        pruning_as_str(pruning)
-    );
+    if emit_ids {
+        let mut all_nodes = Vec::with_capacity(num_queries);
+        let mut all_edges = Vec::with_capacity(num_queries);
+        for slot in all_query_ids {
+            let (n_ids, e_ids) = slot.expect("all queries must be captured when --emit-ids is set");
+            all_nodes.push(n_ids);
+            all_edges.push(e_ids);
+        }
+        let node_ids = format_multi_query_ids(&all_nodes);
+        let edge_ids = format_multi_query_ids(&all_edges);
+        println!(
+            "{name},{},{num_nodes},{num_edges},{num_queries},{root},{num_trees},{warmups},{samples},\
+             {graph_prep_ns},{first_solve_ns},{cold_median_ns},{batch_end_to_end_ns},\
+             {median_ns},{p95_ns},{throughput_qps:.10},\
+             {peak_rss_kb},{node_count},{edge_count},{component_count},{has_required_node},{objective},\
+             {node_ids},{edge_ids}",
+            pruning_as_str(pruning)
+        );
+    } else {
+        println!(
+            "{name},{},{num_nodes},{num_edges},{num_queries},{root},{num_trees},{warmups},{samples},\
+             {graph_prep_ns},{first_solve_ns},{cold_median_ns},{batch_end_to_end_ns},\
+             {median_ns},{p95_ns},{throughput_qps:.10},\
+             {peak_rss_kb},{node_count},{edge_count},{component_count},{has_required_node},{objective}",
+            pruning_as_str(pruning)
+        );
+    }
 }
 
 fn main() {
@@ -355,6 +455,7 @@ fn main() {
     let mut cli_pruning: Option<Pruning> = None;
     let mut input_bin: Option<String> = None;
     let mut cold_samples: usize = 5;
+    let mut emit_ids = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--pruning" {
@@ -369,15 +470,28 @@ fn main() {
             i += 1;
             let val = args.get(i).expect("missing value for --cold-samples");
             cold_samples = val.parse().expect("invalid --cold-samples value");
+        } else if args[i] == "--emit-ids" {
+            emit_ids = true;
         }
         i += 1;
     }
 
-    println!(
-        "workload,pruning,nodes,edges,prize_vectors,root,num_trees,warmups,samples,\
-         graph_prep_ns,cold_median_ns,median_ns,p95_ns,repeated_throughput_qps,\
-         peak_rss_kb,node_count,edge_count,component_count,has_required_node,objective"
-    );
+    if emit_ids {
+        println!(
+            "workload,pruning,nodes,edges,prize_vectors,root,num_trees,warmups,samples,\
+             graph_prep_ns,first_solve_ns,cold_median_ns,batch_end_to_end_ns,\
+             median_ns,p95_ns,repeated_throughput_qps,\
+             peak_rss_kb,node_count,edge_count,component_count,has_required_node,objective,\
+             node_ids,edge_ids"
+        );
+    } else {
+        println!(
+            "workload,pruning,nodes,edges,prize_vectors,root,num_trees,warmups,samples,\
+             graph_prep_ns,first_solve_ns,cold_median_ns,batch_end_to_end_ns,\
+             median_ns,p95_ns,repeated_throughput_qps,\
+             peak_rss_kb,node_count,edge_count,component_count,has_required_node,objective"
+        );
+    }
 
     if let Some(path) = input_bin {
         let file = File::open(&path).expect("failed to open binary fixture");
@@ -392,10 +506,10 @@ fn main() {
             let case = read_case_binary(&mut reader);
             if c + 1 == num_cases {
                 drop(reader);
-                run_case(case, cli_pruning, cold_samples);
+                run_case(case, cli_pruning, cold_samples, emit_ids);
                 return;
             }
-            run_case(case, cli_pruning, cold_samples);
+            run_case(case, cli_pruning, cold_samples, emit_ids);
         }
     } else {
         let mut input = String::new();
@@ -408,7 +522,7 @@ fn main() {
             .expect("invalid num_cases");
         for _ in 0..num_cases {
             let case = read_case_text(&mut tokens);
-            run_case(case, cli_pruning, cold_samples);
+            run_case(case, cli_pruning, cold_samples, emit_ids);
         }
     }
 }

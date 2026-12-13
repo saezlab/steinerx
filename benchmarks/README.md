@@ -22,7 +22,7 @@ pixi run -e bench plot-scalability --latest
 
 Optional CLI flags for `run_scalability.py`:
 
-- `--suites size,density,sparsity,modes,repeated` (or `all`) to select specific sweeps
+- `--suites size,density,sparsity,modes,repeated,large_sparse` (or `all`) to select specific sweeps (`large_sparse` benchmarks 262k-node 5-terminal standard and localized queries on BA, Grid, and ER with cold/warm timings, peak RSS, and selected-ID parity)
 - `--runs N` to override the alternating-run count
 - `--seed S` to change the base PCG64 seed
 - `--no-python` to measure native C++ vs Rust only
@@ -129,9 +129,9 @@ Pass `--json` for machine-readable output or `--reference /path/to/pcst_fast` to
 
 The suite runs 440 batched comparisons (220 graphs × both `strong` and `gw` pruning) against pinned `pcst_fast` across three groups:
 
-- **Continuous-weight parity (300 cases):** Perturbed versions of the six benchmark grids, Erdős–Rényi random graphs, Barabási–Albert scale-free hubs, continuous 2D grids (dense and sparse prizes), DIMACS-style 2D Euclidean k-NN geometric graphs, multi-community clustered-bridge graphs, and large sparse-terminal GraphRAG graphs (`n = 1000..2000`), spanning unrooted trees, rooted trees, and multi-tree forests. In this regime event times are distinct, so SteinerX is asserted to match `pcst_fast` identically on `node_count`, `edge_count`, and `objective` (`rel_tol = 1e-9`).
-- **Structural edge cases (20 cases):** Single-vertex rooted/unrooted graphs, all-zero prizes, singleton forests (`num_trees = n`), disconnected forests, isolated required roots, parallel edges with distinct costs, zero-cost mixed edges, and self-loops, all asserted for exact parity.
-- **Tied discrete-weight quality (120 cases):** Unperturbed integer benchmark grids, integer Barabási–Albert hubs, and rounded-integer geometric graphs where simultaneous equal-time merges trigger legitimate heap tie-breaking. Asserts feasibility (`component_count`, required vertex, `edge_count == node_count - component_count`), SteinerX `strong <= gw` dominance on every graph, and unbiased quality (`|mean_rel_diff| <= 1.0%` per family).
+- **Continuous-weight parity (300 cases):** Perturbed versions of the six benchmark grids, Erdős–Rényi random graphs, Barabási–Albert scale-free hubs, continuous 2D grids (dense and sparse prizes), DIMACS-style 2D Euclidean k-NN geometric graphs, multi-community clustered-bridge graphs, and large sparse-terminal GraphRAG graphs (`n = 1000..2000`), spanning unrooted trees, rooted trees, and multi-tree forests. In this regime event times are distinct, so SteinerX is asserted to match `pcst_fast` identically on selected `node_ids`, selected `edge_ids`, `node_count`, `edge_count`, and `objective` (`rel_tol = 1e-9`).
+- **Structural edge cases (20 cases):** Single-vertex rooted/unrooted graphs, all-zero prizes, singleton forests (`num_trees = n`), disconnected forests, isolated required roots, parallel edges with distinct costs, zero-cost mixed edges, and self-loops, all asserted for exact parity (including selected node and edge IDs).
+- **Tied discrete-weight quality (120 cases):** Unperturbed integer benchmark grids, integer Barabási–Albert hubs, and rounded-integer geometric graphs where simultaneous equal-time merges trigger legitimate heap tie-breaking (which may also differ from earlier SteinerX versions after zero-prize pre-deactivation and lazy heap materialization). Asserts feasibility (`component_count`, required vertex, `edge_count == node_count - component_count`), SteinerX `strong <= gw` dominance on every graph, and unbiased quality (`|mean_rel_diff| <= 1.0%` per family).
 
 ### Verified parity results (SteinerX vs pinned `pcst_fast` `25ab31a2`)
 

@@ -1,4 +1,119 @@
-use std::fmt;
+use std::{fmt, sync::OnceLock};
+
+/// Compressed sparse row index of incident edge-part IDs (`2 * edge_index + side`),
+/// skipping self-loops and preserving original input edge order per vertex.
+#[derive(Debug)]
+pub(crate) enum IncidentParts {
+    U32 {
+        offsets: Vec<u32>,
+        parts: Vec<u32>,
+    },
+    Usize {
+        offsets: Vec<usize>,
+        parts: Vec<usize>,
+    },
+}
+
+impl IncidentParts {
+    fn build(num_nodes: usize, endpoints: &[[usize; 2]]) -> Self {
+        if endpoints
+            .len()
+            .checked_mul(2)
+            .is_some_and(|n| n <= u32::MAX as usize)
+        {
+            Self::build_u32(num_nodes, endpoints)
+        } else {
+            Self::build_usize(num_nodes, endpoints)
+        }
+    }
+
+    fn build_u32(num_nodes: usize, endpoints: &[[usize; 2]]) -> Self {
+        let mut offsets = vec![0u32; num_nodes + 1];
+        for &[u, v] in endpoints {
+            if u != v {
+                offsets[u + 1] += 1;
+                offsets[v + 1] += 1;
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let total = offsets[num_nodes] as usize;
+        let mut parts = vec![0u32; total];
+        let mut next = offsets[..num_nodes].to_vec();
+        for (edge_index, &[u, v]) in endpoints.iter().enumerate() {
+            if u != v {
+                let u_part = (2 * edge_index) as u32;
+                let u_slot = next[u] as usize;
+                parts[u_slot] = u_part;
+                next[u] += 1;
+
+                let v_slot = next[v] as usize;
+                parts[v_slot] = u_part + 1;
+                next[v] += 1;
+            }
+        }
+        Self::U32 { offsets, parts }
+    }
+
+    fn build_usize(num_nodes: usize, endpoints: &[[usize; 2]]) -> Self {
+        let mut offsets = vec![0usize; num_nodes + 1];
+        for &[u, v] in endpoints {
+            if u != v {
+                offsets[u + 1] += 1;
+                offsets[v + 1] += 1;
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let total = offsets[num_nodes];
+        let mut parts = vec![0usize; total];
+        let mut next = offsets[..num_nodes].to_vec();
+        for (edge_index, &[u, v]) in endpoints.iter().enumerate() {
+            if u != v {
+                let u_part = 2 * edge_index;
+                let u_slot = next[u];
+                parts[u_slot] = u_part;
+                next[u] += 1;
+
+                let v_slot = next[v];
+                parts[v_slot] = u_part + 1;
+                next[v] += 1;
+            }
+        }
+        Self::Usize { offsets, parts }
+    }
+
+    #[inline]
+    pub(crate) fn for_each_part(&self, node: usize, mut f: impl FnMut(usize)) {
+        match self {
+            Self::U32 { offsets, parts } => {
+                let start = offsets[node] as usize;
+                let end = offsets[node + 1] as usize;
+                for &part in &parts[start..end] {
+                    f(part as usize);
+                }
+            }
+            Self::Usize { offsets, parts } => {
+                let start = offsets[node];
+                let end = offsets[node + 1];
+                for &part in &parts[start..end] {
+                    f(part);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn degree(&self, node: usize) -> usize {
+        match self {
+            Self::U32 { offsets, .. } => (offsets[node + 1] - offsets[node]) as usize,
+            Self::Usize { offsets, .. } => offsets[node + 1] - offsets[node],
+        }
+    }
+}
 
 /// A weighted undirected graph with dense vertex IDs.
 ///
@@ -9,6 +124,7 @@ pub struct Graph {
     num_nodes: usize,
     endpoints: Vec<[usize; 2]>,
     edge_costs: Vec<f64>,
+    incident_parts: OnceLock<IncidentParts>,
 }
 
 impl Graph {
@@ -50,6 +166,7 @@ impl Graph {
             num_nodes,
             endpoints,
             edge_costs,
+            incident_parts: OnceLock::new(),
         })
     }
 
@@ -67,6 +184,18 @@ impl Graph {
 
     pub fn edge_costs(&self) -> &[f64] {
         &self.edge_costs
+    }
+
+    /// Lazily constructs and returns the CSR incident edge-part index for this graph.
+    pub(crate) fn incident_parts(&self) -> &IncidentParts {
+        self.incident_parts
+            .get_or_init(|| IncidentParts::build(self.num_nodes, &self.endpoints))
+    }
+
+    /// Returns whether the CSR incident edge-part index has already been initialized.
+    #[cfg(test)]
+    pub(crate) fn has_incident_parts(&self) -> bool {
+        self.incident_parts.get().is_some()
     }
 }
 
@@ -159,5 +288,35 @@ mod tests {
         let graph = Graph::new(2, vec![[0, 1], [1, 0]], vec![-0.0, 2.5]).unwrap();
         assert_eq!(graph.edge_costs(), &[0.0, 2.5]);
         assert!(graph.edge_costs()[0].is_sign_positive());
+    }
+
+    #[test]
+    fn lazily_builds_csr_preserving_order_and_skipping_self_loops() {
+        let graph = Graph::new(
+            4,
+            vec![[1, 0], [2, 2], [1, 0], [0, 3]],
+            vec![3.0, 1.0, 2.0, 4.0],
+        )
+        .unwrap();
+        assert!(!graph.has_incident_parts());
+
+        let csr = graph.incident_parts();
+        assert!(graph.has_incident_parts());
+
+        let collect = |node| {
+            let mut out = Vec::new();
+            csr.for_each_part(node, |p| out.push(p));
+            assert_eq!(out.len(), csr.degree(node));
+            out
+        };
+
+        // Edge 0: [1, 0] -> parts 0 (at 1), 1 (at 0)
+        // Edge 1: [2, 2] -> self-loop skipped
+        // Edge 2: [1, 0] -> parts 4 (at 1), 5 (at 0)
+        // Edge 3: [0, 3] -> parts 6 (at 0), 7 (at 3)
+        assert_eq!(collect(0), vec![1, 5, 6]);
+        assert_eq!(collect(1), vec![0, 4]);
+        assert_eq!(collect(2), Vec::<usize>::new());
+        assert_eq!(collect(3), vec![7]);
     }
 }

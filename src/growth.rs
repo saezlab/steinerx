@@ -9,9 +9,24 @@ mod pairing_heap;
 
 use std::{fmt, sync::Arc};
 
-use crate::{Forest, ForestError, Problem};
+use crate::{Forest, ForestError, Problem, graph::IncidentParts};
 use indexed_heap::IndexedMinHeap;
 use pairing_heap::{NONE, PairingHeap, PairingHeapArena};
+
+/// Edge-part initialization strategy for adaptive GW growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitStrategy {
+    /// Automatically choose lazy CSR heap construction on sparse-prize problems
+    /// and eager edge scanning on dense problems.
+    Auto,
+    /// Build all non-root singleton edge-part heaps eagerly from the edge table.
+    #[cfg(test)]
+    Eager,
+    /// Build only initially active singleton heaps via the graph's CSR index and
+    /// materialize inactive zero-prize singletons lazily upon absorption.
+    #[cfg(test)]
+    Lazy,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct EdgePart {
@@ -30,12 +45,13 @@ pub(crate) struct InactiveMergeEvent {
 struct Cluster {
     edge_parts: PairingHeap,
     active: bool,
+    contains_root: bool,
+    heap_built: bool,
     active_start_time: f64,
     active_end_time: f64,
     merged_into: usize,
     remaining_budget: f64,
     moat: f64,
-    contains_root: bool,
     skip_up: usize,
     skip_up_sum: f64,
     merged_along: usize,
@@ -60,7 +76,7 @@ pub(crate) enum GrowthEvent {
 pub struct GrowthResult {
     candidate: Forest,
     pub(crate) merged_into: Vec<usize>,
-    pub(crate) edge_inactive_merge: Vec<usize>,
+    pub(crate) candidate_edge_inactive_merge: Vec<usize>,
     pub(crate) inactive_merge_events: Vec<InactiveMergeEvent>,
     #[cfg(test)]
     pub(crate) events: Vec<(f64, GrowthEvent)>,
@@ -141,6 +157,13 @@ impl std::error::Error for GrowthError {
 
 /// Runs event-driven adaptive Goemans-Williamson moat growth for `problem`.
 pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
+    grow_moats_with_strategy(problem, InitStrategy::Auto)
+}
+
+pub(crate) fn grow_moats_with_strategy(
+    problem: &Problem,
+    strategy: InitStrategy,
+) -> Result<GrowthResult, GrowthError> {
     let graph = problem.graph();
     let num_nodes = graph.num_nodes();
     let endpoints = graph.endpoints();
@@ -150,6 +173,128 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
     let required_node = problem.required_node();
     let target_active = problem.target_num_active_clusters();
 
+    let mut num_active_clusters = if required_node.is_some() {
+        num_nodes - 1
+    } else {
+        num_nodes
+    };
+    let max_pre_deactivate = num_active_clusters.saturating_sub(target_active);
+    let mut pre_deactivated = 0usize;
+
+    let mut clusters = Vec::with_capacity(2 * num_nodes);
+    let mut active_singletons = Vec::new();
+    #[cfg(test)]
+    let mut events = Vec::new();
+
+    for (node, &prize) in prizes.iter().enumerate() {
+        let is_root = required_node == Some(node);
+        if is_root {
+            clusters.push(Cluster {
+                edge_parts: PairingHeap::new(),
+                active: false,
+                contains_root: true,
+                heap_built: true,
+                active_start_time: 0.0,
+                active_end_time: 0.0,
+                merged_into: NONE,
+                remaining_budget: 0.0,
+                moat: 0.0,
+                skip_up: NONE,
+                skip_up_sum: 0.0,
+                merged_along: NONE,
+                child_cluster_1: NONE,
+                child_cluster_2: NONE,
+            });
+        } else if prize == 0.0 && pre_deactivated < max_pre_deactivate {
+            // At t = 0, deactivation wins ties with edge events and breaks ties
+            // by smaller vertex ID, so zero-prize non-root singletons deactivate
+            // immediately until either none remain or `target_active` is met.
+            pre_deactivated += 1;
+            num_active_clusters -= 1;
+            clusters.push(Cluster {
+                edge_parts: PairingHeap::new(),
+                active: false,
+                contains_root: false,
+                heap_built: false,
+                active_start_time: 0.0,
+                active_end_time: 0.0,
+                merged_into: NONE,
+                remaining_budget: 0.0,
+                moat: 0.0,
+                skip_up: NONE,
+                skip_up_sum: 0.0,
+                merged_along: NONE,
+                child_cluster_1: NONE,
+                child_cluster_2: NONE,
+            });
+            #[cfg(test)]
+            events.push((0.0, GrowthEvent::Deactivate(node)));
+        } else {
+            clusters.push(Cluster {
+                edge_parts: PairingHeap::new(),
+                active: true,
+                contains_root: false,
+                heap_built: true,
+                active_start_time: 0.0,
+                active_end_time: -1.0,
+                merged_into: NONE,
+                remaining_budget: prize,
+                moat: 0.0,
+                skip_up: NONE,
+                skip_up_sum: 0.0,
+                merged_along: NONE,
+                child_cluster_1: NONE,
+                child_cluster_2: NONE,
+            });
+            active_singletons.push(node);
+        }
+    }
+
+    // Fast exit: zero-prize pre-deactivation already reached the target cluster count.
+    if num_active_clusters <= target_active {
+        let candidate_nodes = match required_node {
+            Some(root) => vec![root],
+            None => active_singletons,
+        };
+        let candidate =
+            Forest::new_unchecked(Arc::clone(problem.graph_arc()), candidate_nodes, Vec::new());
+        let merged_into = vec![NONE; num_nodes];
+        #[cfg(test)]
+        let moats = vec![0.0; num_nodes];
+        #[cfg(test)]
+        let remaining_budgets: Vec<f64> = clusters.iter().map(|c| c.remaining_budget).collect();
+        return Ok(GrowthResult {
+            candidate,
+            merged_into,
+            candidate_edge_inactive_merge: Vec::new(),
+            inactive_merge_events: Vec::new(),
+            #[cfg(test)]
+            events,
+            #[cfg(test)]
+            moats,
+            #[cfg(test)]
+            remaining_budgets,
+        });
+    }
+
+    let use_lazy = match strategy {
+        #[cfg(test)]
+        InitStrategy::Eager => false,
+        #[cfg(test)]
+        InitStrategy::Lazy => true,
+        // Stateless dispatch based purely on problem dimensions and sparsity so
+        // repeated queries on an immutable Graph never change behavior after CSR
+        // construction.
+        InitStrategy::Auto => num_edges >= 64 && num_active_clusters * 4 <= num_nodes,
+    };
+
+    let id_cap = if use_lazy { num_nodes } else { 2 * num_nodes };
+    let mut clusters_deactivation = IndexedMinHeap::with_capacities(num_active_clusters, id_cap);
+    let mut clusters_next_edge_event = IndexedMinHeap::with_capacities(num_active_clusters, id_cap);
+    for &node in &active_singletons {
+        clusters_deactivation.insert(clusters[node].remaining_budget, node);
+    }
+
     let mut heap_arena = PairingHeapArena::with_capacity(2 * num_edges);
     let mut edge_parts = vec![
         EdgePart {
@@ -158,103 +303,102 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
         };
         2 * num_edges
     ];
-    let mut edge_inactive_merge = vec![NONE; num_edges];
     let mut inactive_merge_events = Vec::new();
-    let mut clusters = Vec::with_capacity(2 * num_nodes);
-    let mut clusters_deactivation = IndexedMinHeap::with_capacity(2 * num_nodes);
-    let mut clusters_next_edge_event = IndexedMinHeap::with_capacity(2 * num_nodes);
-
-    for (node, &prize) in prizes.iter().enumerate() {
-        let is_root = required_node == Some(node);
-        let active = !is_root;
-        clusters.push(Cluster {
-            edge_parts: PairingHeap::new(),
-            active,
-            active_start_time: 0.0,
-            active_end_time: if is_root { 0.0 } else { -1.0 },
-            merged_into: NONE,
-            remaining_budget: if active { prize } else { 0.0 },
-            moat: 0.0,
-            contains_root: is_root,
-            skip_up: NONE,
-            skip_up_sum: 0.0,
-            merged_along: NONE,
-            child_cluster_1: NONE,
-            child_cluster_2: NONE,
-        });
-        if active {
-            clusters_deactivation.insert(prize, node);
-        }
-    }
-
-    for (edge_index, (&[u, v], &cost)) in endpoints.iter().zip(costs).enumerate() {
-        // Skip self-loops while preserving original edge IDs 0..num_edges.
-        if u == v {
-            continue;
-        }
-        let u_active = clusters[u].active;
-        let v_active = clusters[v].active;
-        let (u_val, v_val) = if u_active && v_active {
-            let half = cost / 2.0;
-            (half, half)
-        } else if u_active {
-            (cost, 0.0)
-        } else if v_active {
-            (0.0, cost)
-        } else {
-            (0.0, 0.0)
-        };
-
-        let u_part = 2 * edge_index;
-        let v_part = u_part + 1;
-        let u_handle = if clusters[u].contains_root {
-            NONE
-        } else {
-            clusters[u]
-                .edge_parts
-                .insert(&mut heap_arena, u_val, u_part)
-        };
-        let v_handle = if clusters[v].contains_root {
-            NONE
-        } else {
-            clusters[v]
-                .edge_parts
-                .insert(&mut heap_arena, v_val, v_part)
-        };
-        edge_parts[u_part] = EdgePart {
-            deleted: false,
-            heap_node: u_handle,
-        };
-        edge_parts[v_part] = EdgePart {
-            deleted: false,
-            heap_node: v_handle,
-        };
-    }
-
-    for (node, cluster) in clusters.iter().enumerate() {
-        if !cluster.active {
-            continue;
-        }
-        if let Some((val, part)) = cluster.edge_parts.get_min(&heap_arena) {
-            if !val.is_finite() {
-                return Err(GrowthError::NonFiniteEventTime {
-                    edge_index: part / 2,
-                });
+    let incident_parts = if use_lazy {
+        let csr = graph.incident_parts();
+        for &node in &active_singletons {
+            csr.for_each_part(node, |part| {
+                let edge_index = part / 2;
+                let other_node = endpoints[edge_index][(part ^ 1) & 1];
+                let cost = costs[edge_index];
+                let val = if clusters[other_node].active {
+                    cost / 2.0
+                } else {
+                    cost
+                };
+                let handle = clusters[node].edge_parts.insert(&mut heap_arena, val, part);
+                edge_parts[part] = EdgePart {
+                    deleted: false,
+                    heap_node: handle,
+                };
+            });
+            if let Some((val, part)) = clusters[node].edge_parts.get_min(&heap_arena) {
+                if !val.is_finite() {
+                    return Err(GrowthError::NonFiniteEventTime {
+                        edge_index: part / 2,
+                    });
+                }
+                clusters_next_edge_event.insert(val, node);
             }
-            clusters_next_edge_event.insert(val, node);
         }
-    }
+        Some(csr)
+    } else {
+        for cluster in &mut clusters {
+            cluster.heap_built = true;
+        }
+        for (edge_index, (&[u, v], &cost)) in endpoints.iter().zip(costs).enumerate() {
+            // Skip self-loops while preserving original edge IDs 0..num_edges.
+            if u == v {
+                continue;
+            }
+            let u_active = clusters[u].active;
+            let v_active = clusters[v].active;
+            let (u_val, v_val) = if u_active && v_active {
+                let half = cost / 2.0;
+                (half, half)
+            } else if u_active {
+                (cost, 0.0)
+            } else if v_active {
+                (0.0, cost)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let u_part = 2 * edge_index;
+            let v_part = u_part + 1;
+            let u_handle = if clusters[u].contains_root {
+                NONE
+            } else {
+                clusters[u]
+                    .edge_parts
+                    .insert(&mut heap_arena, u_val, u_part)
+            };
+            let v_handle = if clusters[v].contains_root {
+                NONE
+            } else {
+                clusters[v]
+                    .edge_parts
+                    .insert(&mut heap_arena, v_val, v_part)
+            };
+            edge_parts[u_part] = EdgePart {
+                deleted: false,
+                heap_node: u_handle,
+            };
+            edge_parts[v_part] = EdgePart {
+                deleted: false,
+                heap_node: v_handle,
+            };
+        }
+        for &node in &active_singletons {
+            if let Some((val, part)) = clusters[node].edge_parts.get_min(&heap_arena) {
+                if !val.is_finite() {
+                    return Err(GrowthError::NonFiniteEventTime {
+                        edge_index: part / 2,
+                    });
+                }
+                clusters_next_edge_event.insert(val, node);
+            }
+        }
+        None
+    };
 
     let mut current_time = 0.0_f64;
-    let mut num_active_clusters = if required_node.is_some() {
-        num_nodes - 1
+    let mut phase1_edges: Vec<(usize, usize)> = if use_lazy {
+        Vec::new()
     } else {
-        num_nodes
+        Vec::with_capacity(num_nodes.saturating_sub(1))
     };
-    let mut phase1_edges = Vec::with_capacity(num_nodes.saturating_sub(1));
     let mut path_visited = Vec::new();
-    #[cfg(test)]
-    let mut events = Vec::new();
 
     while num_active_clusters > target_active {
         let next_edge = clusters_next_edge_event.peek_min();
@@ -343,8 +487,8 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
 
             if !makes_progress {
                 // Tight edge (or sub-ULP step cannot strictly advance moats/remainder): merge at current_time.
-                phase1_edges.push(edge_index);
                 edge_parts[other_edge_part_index].deleted = true;
+                let mut merge_event_idx = NONE;
 
                 let new_cluster_index = clusters.len();
                 let contains_root = clusters[current_cluster_index].contains_root
@@ -390,23 +534,36 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
                 } else {
                     clusters[other_cluster_index].remaining_budget = 0.0;
                     if !clusters[other_cluster_index].contains_root {
-                        clusters[other_cluster_index]
-                            .edge_parts
-                            .clean_min(&mut heap_arena, |p| !edge_parts[p].deleted);
-                        let edge_event_update_time =
-                            current_time - clusters[other_cluster_index].active_end_time;
-                        if !edge_event_update_time.is_finite() {
-                            return Err(GrowthError::NonFiniteEventTime { edge_index });
-                        }
-                        clusters[other_cluster_index]
-                            .edge_parts
-                            .add_to_heap(&mut heap_arena, edge_event_update_time);
-                        if clusters[other_cluster_index]
-                            .edge_parts
-                            .clean_min(&mut heap_arena, |p| !edge_parts[p].deleted)
-                            .is_some_and(|(val, _)| !val.is_finite())
-                        {
-                            return Err(GrowthError::NonFiniteEventTime { edge_index });
+                        if !clusters[other_cluster_index].heap_built {
+                            let csr = incident_parts
+                                .expect("unmaterialized singleton requires CSR incident_parts");
+                            materialize_inactive_singleton_heap(
+                                other_cluster_index,
+                                current_time,
+                                csr,
+                                &mut clusters[other_cluster_index],
+                                &mut heap_arena,
+                                &mut edge_parts,
+                            );
+                        } else {
+                            clusters[other_cluster_index]
+                                .edge_parts
+                                .clean_min(&mut heap_arena, |p| !edge_parts[p].deleted);
+                            let edge_event_update_time =
+                                current_time - clusters[other_cluster_index].active_end_time;
+                            if !edge_event_update_time.is_finite() {
+                                return Err(GrowthError::NonFiniteEventTime { edge_index });
+                            }
+                            clusters[other_cluster_index]
+                                .edge_parts
+                                .add_to_heap(&mut heap_arena, edge_event_update_time);
+                            if clusters[other_cluster_index]
+                                .edge_parts
+                                .clean_min(&mut heap_arena, |p| !edge_parts[p].deleted)
+                                .is_some_and(|(val, _)| !val.is_finite())
+                            {
+                                return Err(GrowthError::NonFiniteEventTime { edge_index });
+                            }
                         }
                         let (active_cluster_node, inactive_cluster_node) =
                             if next_edge_part_index & 1 == 0 {
@@ -420,10 +577,11 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
                             active_cluster_node,
                             inactive_cluster_node,
                         });
-                        edge_inactive_merge[edge_index] = event_index;
+                        merge_event_idx = event_index;
                     }
                     0.0
                 };
+                phase1_edges.push((edge_index, merge_event_idx));
                 clusters[other_cluster_index].merged_into = new_cluster_index;
 
                 let new_rem = cur_rem + other_rem;
@@ -451,12 +609,13 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
                 clusters.push(Cluster {
                     edge_parts: merged_heap,
                     active: new_active,
+                    contains_root,
+                    heap_built: true,
                     active_start_time: current_time,
                     active_end_time: if new_active { -1.0 } else { current_time },
                     merged_into: NONE,
                     remaining_budget: if new_active { new_rem } else { 0.0 },
                     moat: 0.0,
-                    contains_root,
                     skip_up: NONE,
                     skip_up_sum: 0.0,
                     merged_along: edge_index,
@@ -539,7 +698,9 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
                     clusters_next_edge_event.insert(min_val, current_cluster_index);
                 }
 
-                if !clusters[other_cluster_index].contains_root {
+                if !clusters[other_cluster_index].contains_root
+                    && clusters[other_cluster_index].heap_built
+                {
                     let other_end = clusters[other_cluster_index].active_end_time;
                     let other_handle = edge_parts[other_edge_part_index].heap_node;
                     heap_arena.mark_stale(other_handle);
@@ -587,13 +748,15 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
     }
 
     let candidate_nodes: Vec<usize> = (0..num_nodes).filter(|&node| node_good[node]).collect();
-    let candidate_edges: Vec<usize> = phase1_edges
-        .into_iter()
-        .filter(|&edge_index| {
-            let [u, v] = endpoints[edge_index];
-            node_good[u] && node_good[v]
-        })
-        .collect();
+    let mut candidate_edges = Vec::new();
+    let mut candidate_edge_inactive_merge = Vec::new();
+    for (edge_index, merge_event_idx) in phase1_edges {
+        let [u, v] = endpoints[edge_index];
+        if node_good[u] && node_good[v] {
+            candidate_edges.push(edge_index);
+            candidate_edge_inactive_merge.push(merge_event_idx);
+        }
+    }
     let candidate = Forest::new_unchecked(
         Arc::clone(problem.graph_arc()),
         candidate_nodes,
@@ -618,7 +781,7 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
     Ok(GrowthResult {
         candidate,
         merged_into,
-        edge_inactive_merge,
+        candidate_edge_inactive_merge,
         inactive_merge_events,
         #[cfg(test)]
         events,
@@ -627,6 +790,34 @@ pub fn grow_moats(problem: &Problem) -> Result<GrowthResult, GrowthError> {
         #[cfg(test)]
         remaining_budgets,
     })
+}
+
+/// Materializes an untouched zero-prize inactive singleton's pairing heap on
+/// first absorption at `current_time`, directly inserting live incident edge
+/// parts at `current_time` (equivalent to initial key `0.0` shifted by
+/// `current_time - active_end_time` with `active_end_time == 0.0`).
+fn materialize_inactive_singleton_heap(
+    node: usize,
+    current_time: f64,
+    incident_parts: &IncidentParts,
+    cluster: &mut Cluster,
+    heap_arena: &mut PairingHeapArena,
+    edge_parts: &mut [EdgePart],
+) {
+    debug_assert!(!cluster.heap_built);
+    debug_assert!(!cluster.active);
+    debug_assert!(!cluster.contains_root);
+    debug_assert_eq!(cluster.active_end_time, 0.0);
+    debug_assert_eq!(cluster.merged_into, NONE);
+    debug_assert!(current_time.is_finite());
+
+    incident_parts.for_each_part(node, |part| {
+        if !edge_parts[part].deleted {
+            let handle = cluster.edge_parts.insert(heap_arena, current_time, part);
+            edge_parts[part].heap_node = handle;
+        }
+    });
+    cluster.heap_built = true;
 }
 
 fn remove_next_edge_event(

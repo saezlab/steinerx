@@ -23,8 +23,11 @@ import platform
 import random
 import statistics
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+csv.field_size_limit(min(sys.maxsize, 10_000_000))
 
 from compare_full_solve import (
     PROJECT_DIR,
@@ -562,12 +565,12 @@ def main():
         for pruning in ("strong", "gw"):
             payload = format_batch(cases, pruning)
             cpp_rows = run_batch(
-                [str(cpp_bin), "--pruning", pruning, "--format", "csv"],
+                [str(cpp_bin), "--pruning", pruning, "--format", "csv", "--emit-ids"],
                 payload,
                 len(cases),
             )
             rs_rows = run_batch(
-                [str(rust_bin), "--bench", "--pruning", pruning],
+                [str(rust_bin), "--bench", "--pruning", pruning, "--emit-ids"],
                 payload,
                 len(cases),
             )
@@ -617,6 +620,10 @@ def main():
                 cpp_row["node_count"] == rs_row["node_count"]
                 and cpp_row["edge_count"] == rs_row["edge_count"]
             )
+            same_ids = (
+                cpp_row["node_ids"] == rs_row["node_ids"]
+                and cpp_row["edge_ids"] == rs_row["edge_ids"]
+            )
             rel_diff = (r_obj - c_obj) / max(abs(c_obj), 1.0)
 
             stats["cases"] += 1
@@ -628,14 +635,15 @@ def main():
             else:
                 stats["pcst_fast_better"] += 1
 
-            if same_obj and same_counts:
+            if same_obj and same_counts and same_ids:
                 stats["exact_matches"] += 1
             elif case["exact"]:
+                id_note = "" if same_ids else " [selected node/edge IDs differ]"
                 failures.append(
                     f"EXACT MISMATCH {name} ({pruning}): "
                     f"pcst_fast={c_obj:.12g} ({cpp_row['node_count']}n/{cpp_row['edge_count']}e) "
                     f"vs steinerx={r_obj:.12g} ({rs_row['node_count']}n/{rs_row['edge_count']}e), "
-                    f"diff={r_obj - c_obj:+.3e}"
+                    f"diff={r_obj - c_obj:+.3e}{id_note}"
                 )
 
     summary_rows = []

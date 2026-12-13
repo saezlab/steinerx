@@ -133,7 +133,12 @@ pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
     let mut kept_edges = Vec::with_capacity(candidate.edge_indices().len());
     let mut queue = Vec::new();
 
-    for &edge_index in candidate.edge_indices().iter().rev() {
+    for (&edge_index, &merge_event_idx) in candidate
+        .edge_indices()
+        .iter()
+        .zip(&growth.candidate_edge_inactive_merge)
+        .rev()
+    {
         let [u, v] = endpoints[edge_index];
         let local_u = node_to_local.map(u);
         let local_v = node_to_local.map(v);
@@ -141,7 +146,6 @@ pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
             continue;
         }
 
-        let merge_event_idx = growth.edge_inactive_merge[edge_index];
         if merge_event_idx == NONE {
             mark_clusters_as_necessary(&growth.merged_into, &mut necessary, u);
             mark_clusters_as_necessary(&growth.merged_into, &mut necessary, v);

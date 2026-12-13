@@ -22,10 +22,15 @@ pub(crate) struct IndexedMinHeap {
 }
 
 impl IndexedMinHeap {
+    #[cfg(test)]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::with_capacities(capacity, capacity)
+    }
+
+    pub(crate) fn with_capacities(heap_capacity: usize, id_capacity: usize) -> Self {
         Self {
-            heap: Vec::with_capacity(capacity),
-            positions: vec![ABSENT; capacity],
+            heap: Vec::with_capacity(heap_capacity),
+            positions: vec![ABSENT; id_capacity],
         }
     }
 

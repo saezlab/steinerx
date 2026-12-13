@@ -139,7 +139,26 @@ PCSTFast::PruningMethod parse_pruning(const std::string& mode) {
 
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
-              << " [--pruning strong|gw] [--format csv|json] [--input-bin PATH]\n";
+              << " [--pruning strong|gw] [--format csv|json] [--input-bin PATH] [--emit-ids]\n";
+}
+
+void write_sorted_ids(std::ostream& out, std::vector<int> ids) {
+    std::sort(ids.begin(), ids.end());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) {
+            out << ';';
+        }
+        out << ids[i];
+    }
+}
+
+void write_multi_query_ids(std::ostream& out, const std::vector<std::vector<int>>& all_ids) {
+    for (size_t q = 0; q < all_ids.size(); ++q) {
+        if (q > 0) {
+            out << '|';
+        }
+        write_sorted_ids(out, all_ids[q]);
+    }
 }
 
 struct WorkloadCase {
@@ -279,6 +298,7 @@ int main(int argc, char** argv) {
     std::string cli_pruning;
     std::string format = "csv";
     std::string input_bin;
+    bool emit_ids = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--pruning" && i + 1 < argc) {
@@ -287,6 +307,8 @@ int main(int argc, char** argv) {
             format = argv[++i];
         } else if (arg == "--input-bin" && i + 1 < argc) {
             input_bin = argv[++i];
+        } else if (arg == "--emit-ids") {
+            emit_ids = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -330,7 +352,11 @@ int main(int argc, char** argv) {
         std::cout << "workload,pruning,nodes,edges,prize_vectors,root,num_trees,"
                      "warmups,samples,median_ns,p95_ns,repeated_throughput_qps,"
                      "peak_rss_kb,node_count,edge_count,component_count,"
-                     "has_required_node,objective\n";
+                     "has_required_node,objective";
+        if (emit_ids) {
+            std::cout << ",node_ids,edge_ids";
+        }
+        std::cout << '\n';
     }
 
     for (int c = 0; c < num_cases; ++c) {
@@ -370,10 +396,14 @@ int main(int argc, char** argv) {
         timings_ns.reserve(samples);
         int64_t total_ns = 0;
 
-        // Keep the last query's solution (or query 0 for deterministic comparison across backends).
+        // Keep query 0 for scalar feasibility reporting, and all queries 0..num_queries
+        // when --emit-ids is enabled so multi-query parity covers every prize vector.
         std::vector<int> last_nodes;
         std::vector<int> last_edges;
         int last_query_idx = 0;
+        std::vector<bool> have_query(emit_ids ? num_queries : 0, false);
+        std::vector<std::vector<int>> all_nodes(emit_ids ? num_queries : 0);
+        std::vector<std::vector<int>> all_edges(emit_ids ? num_queries : 0);
 
         for (int iter = -warmups; iter < samples; ++iter) {
             const int q = (iter + warmups) % num_queries;
@@ -396,6 +426,11 @@ int main(int argc, char** argv) {
             if (iter >= 0) {
                 timings_ns.push_back(elapsed);
                 total_ns += elapsed;
+                if (emit_ids && !have_query[q]) {
+                    all_nodes[q] = selected_nodes;
+                    all_edges[q] = selected_edges;
+                    have_query[q] = true;
+                }
                 if (q == 0) {
                     last_nodes = std::move(selected_nodes);
                     last_edges = std::move(selected_edges);
@@ -404,8 +439,26 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Fallback if samples < num_queries and q==0 didn't run during timed iterations.
-        if (last_nodes.empty() && last_edges.empty()) {
+        // Fill any query not captured during timed iterations (e.g. samples < num_queries).
+        if (emit_ids) {
+            for (int q = 0; q < num_queries; ++q) {
+                if (!have_query[q]) {
+                    PCSTFast solver(edges, prize_vectors[q], costs, root, target_clusters, pruning,
+                                    0, print_diagnostic);
+                    if (!solver.run(&all_nodes[q], &all_edges[q])) {
+                        std::cerr << "pcst_fast feasibility solve failed on workload " << name
+                                  << '\n';
+                        return 1;
+                    }
+                    have_query[q] = true;
+                }
+            }
+            if (last_nodes.empty() && last_edges.empty()) {
+                last_nodes = all_nodes[0];
+                last_edges = all_edges[0];
+                last_query_idx = 0;
+            }
+        } else if (last_nodes.empty() && last_edges.empty()) {
             PCSTFast solver(edges, prize_vectors[0], costs, root, target_clusters, pruning, 0,
                             print_diagnostic);
             if (!solver.run(&last_nodes, &last_edges)) {
@@ -433,7 +486,14 @@ int main(int argc, char** argv) {
                       << std::setprecision(10) << throughput_qps << ',' << peak_rss_kb << ','
                       << feas.node_count << ',' << feas.edge_count << ','
                       << feas.component_count << ',' << (feas.has_required_node ? "true" : "false")
-                      << ',' << std::setprecision(17) << feas.objective << '\n';
+                      << ',' << std::setprecision(17) << feas.objective;
+            if (emit_ids) {
+                std::cout << ',';
+                write_multi_query_ids(std::cout, all_nodes);
+                std::cout << ',';
+                write_multi_query_ids(std::cout, all_edges);
+            }
+            std::cout << '\n';
         } else {
             std::cout << '{'
                       << "\"workload\":\"" << name << "\","

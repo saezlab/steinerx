@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use crate::growth::{GrowthEvent, InitStrategy, grow_moats_with_strategy};
 use crate::{
-    Constraint, Forest, Graph, GrowthError, Problem, grow_moats, gw_prune,
-    prize_collecting_forest, prize_collecting_tree, score, strong_prune,
+    Constraint, Forest, Graph, GrowthError, Problem, grow_moats, gw_prune, prize_collecting_forest,
+    prize_collecting_tree, score, strong_prune,
 };
-use crate::growth::GrowthEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -1103,4 +1103,465 @@ fn stale_burst_hub_graph_preserves_dual_invariants_across_chunks() {
     let gw_score = score(&gw, &problem).unwrap();
     let strong_score = score(&strong, &problem).unwrap();
     assert!(strong_score <= gw_score + 1e-12 * gw_score.max(1.0));
+}
+
+#[test]
+fn lazy_and_eager_match_exactly_on_randomized_continuous_graphs() {
+    let mut rng = Rng(0xD1FF_1A2E_9876_5432);
+
+    for trial in 0..1_500 {
+        let num_nodes = 2 + rng.range(18); // 2..=19
+        let num_edges = rng.range(num_nodes * 3 + 1);
+        let mut edges = Vec::with_capacity(num_edges);
+        let mut costs = Vec::with_capacity(num_edges);
+        for _ in 0..num_edges {
+            let u = rng.range(num_nodes);
+            let v = if rng.range(16) == 0 {
+                u
+            } else {
+                rng.range(num_nodes)
+            };
+            edges.push([u, v]);
+            // Continuous distinct costs with occasional tiny/large scales.
+            let cost = match trial % 10 {
+                9 => rng.uniform(1e-8, 1e-4),
+                8 => rng.uniform(1e4, 1e8),
+                _ => rng.uniform(0.05, 10.0),
+            };
+            costs.push(cost);
+        }
+
+        // Sweep sparsity: very sparse (1-3 terminals), moderate (~25%), dense (~80%), and all-zero.
+        let positive_pct = match trial % 5 {
+            0 => 0,
+            1 => 10,
+            2 => 25,
+            3 => 50,
+            _ => 85,
+        };
+        let prizes: Vec<f64> = (0..num_nodes)
+            .map(|_| {
+                if rng.range(100) < positive_pct {
+                    match trial % 10 {
+                        9 => rng.uniform(1e-8, 5e-4),
+                        8 => rng.uniform(1e4, 5e8),
+                        _ => rng.uniform(0.05, 25.0),
+                    }
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+        let problem = match trial % 4 {
+            0 => Problem::tree(graph, prizes, None).unwrap(),
+            1 => Problem::tree(graph, prizes, Some(rng.range(num_nodes))).unwrap(),
+            2 => Problem::forest(graph, prizes, 1 + rng.range(num_nodes)).unwrap(),
+            _ => Problem::forest(graph, prizes, (2 + rng.range(4)).min(num_nodes)).unwrap(),
+        };
+
+        let eager = grow_moats_with_strategy(&problem, InitStrategy::Eager).unwrap();
+        let lazy = grow_moats_with_strategy(&problem, InitStrategy::Lazy).unwrap();
+
+        assert_growth_invariants(&problem, &eager);
+        assert_growth_invariants(&problem, &lazy);
+
+        assert_eq!(
+            lazy.events().len(),
+            eager.events().len(),
+            "trial {trial}: event count diverged between lazy and eager"
+        );
+        for (&(lt, le), &(et, ee)) in lazy.events().iter().zip(eager.events()) {
+            assert_eq!(
+                le, ee,
+                "trial {trial}: event kind diverged between lazy and eager"
+            );
+            assert!(
+                (lt - et).abs() <= 1e-14 * et.max(1.0),
+                "trial {trial}: event time diverged lazy={lt} eager={et}"
+            );
+        }
+        assert_eq!(
+            lazy.candidate().node_indices(),
+            eager.candidate().node_indices(),
+            "trial {trial}: candidate nodes diverged"
+        );
+        assert_eq!(
+            lazy.candidate().edge_indices(),
+            eager.candidate().edge_indices(),
+            "trial {trial}: candidate edges diverged"
+        );
+
+        let eager_gw = gw_prune(&eager).unwrap();
+        let lazy_gw = gw_prune(&lazy).unwrap();
+        assert_eq!(lazy_gw.node_indices(), eager_gw.node_indices());
+        assert_eq!(lazy_gw.edge_indices(), eager_gw.edge_indices());
+        assert_eq!(
+            score(&lazy_gw, &problem).unwrap().to_bits(),
+            score(&eager_gw, &problem).unwrap().to_bits(),
+            "trial {trial}: GW objective bits diverged"
+        );
+
+        let eager_strong = strong_prune(eager.candidate(), &problem).unwrap();
+        let lazy_strong = strong_prune(lazy.candidate(), &problem).unwrap();
+        assert_eq!(lazy_strong.node_indices(), eager_strong.node_indices());
+        assert_eq!(lazy_strong.edge_indices(), eager_strong.edge_indices());
+        assert_eq!(
+            score(&lazy_strong, &problem).unwrap().to_bits(),
+            score(&eager_strong, &problem).unwrap().to_bits(),
+            "trial {trial}: strong objective bits diverged"
+        );
+    }
+}
+
+#[test]
+fn lazy_and_eager_preserve_invariants_on_tied_zero_cost_and_parallel_edges() {
+    let mut rng = Rng(0x71ED_C057_ABCD_EF01);
+
+    for trial in 0..500 {
+        let num_nodes = 2 + rng.range(12);
+        let num_edges = rng.range(num_nodes * 3 + 1);
+        let mut edges = Vec::with_capacity(num_edges);
+        let mut costs = Vec::with_capacity(num_edges);
+        for _ in 0..num_edges {
+            let u = rng.range(num_nodes);
+            let v = if rng.range(10) == 0 {
+                u
+            } else {
+                rng.range(num_nodes)
+            };
+            edges.push([u, v]);
+            // Heavy ties, zero costs, and small integer weights.
+            let cost = if rng.range(4) == 0 {
+                0.0
+            } else {
+                (1 + rng.range(4)) as f64
+            };
+            costs.push(cost);
+        }
+        let prizes: Vec<f64> = (0..num_nodes)
+            .map(|_| {
+                if rng.range(3) == 0 {
+                    (1 + rng.range(6)) as f64
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        let graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+        let problem = match trial % 3 {
+            0 => Problem::tree(graph, prizes, None).unwrap(),
+            1 => Problem::tree(graph, prizes, Some(rng.range(num_nodes))).unwrap(),
+            _ => Problem::forest(graph, prizes, 1 + rng.range(num_nodes)).unwrap(),
+        };
+
+        let eager = grow_moats_with_strategy(&problem, InitStrategy::Eager).unwrap();
+        let lazy = grow_moats_with_strategy(&problem, InitStrategy::Lazy).unwrap();
+
+        assert_growth_invariants(&problem, &eager);
+        assert_growth_invariants(&problem, &lazy);
+
+        // On heavily tied graphs (0-cost edges, identical integer weights),
+        // legitimate pairing-heap tie-breaking among simultaneous events can
+        // take different valid merge orders (and even stop with a different
+        // event count if an active-active merge reaches target_active before
+        // a simultaneous active-inactive merge). Both executions must satisfy
+        // all dual growth invariants and produce valid pruned forests.
+        assert_eq!(
+            lazy.candidate().num_components(),
+            problem.num_trees(),
+            "trial {trial}: lazy candidate component count mismatch"
+        );
+        assert_eq!(
+            eager.candidate().num_components(),
+            problem.num_trees(),
+            "trial {trial}: eager candidate component count mismatch"
+        );
+
+        for growth in [&eager, &lazy] {
+            let gw = gw_prune(growth).unwrap();
+            let strong = strong_prune(growth.candidate(), &problem).unwrap();
+            assert_eq!(gw.num_components(), problem.num_trees());
+            assert_eq!(strong.num_components(), problem.num_trees());
+            if let Some(req) = problem.required_node() {
+                assert!(gw.node_indices().contains(&req));
+                assert!(strong.node_indices().contains(&req));
+            }
+            let gw_score = score(&gw, &problem).unwrap();
+            let strong_score = score(&strong, &problem).unwrap();
+            assert!(strong_score <= gw_score + 1e-12 * gw_score.max(1.0));
+        }
+    }
+}
+
+#[test]
+fn lazy_zero_prize_forest_and_all_zero_tie_breaking_match_oracle() {
+    // Fewer positive prizes than target_active: highest-ID zero-prize singletons stay active.
+    let case_all_zero = OracleCase {
+        num_nodes: 6,
+        edges: &[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+        costs: &[1, 1, 1, 1, 1],
+        prizes: &[0, 0, 0, 0, 0, 0],
+        constraint: Constraint::Tree {
+            required_node: None,
+        },
+    };
+    let (oracle, problem) = case_all_zero.assert_matches_oracle_exact(0);
+    assert_eq!(oracle.nodes, [5]);
+    assert!(oracle.edges.is_empty());
+    let lazy = grow_moats_with_strategy(&problem, InitStrategy::Lazy).unwrap();
+    assert_eq!(lazy.candidate().node_indices(), &[5]);
+    assert!(lazy.candidate().edge_indices().is_empty());
+
+    // 1 positive prize, forest needing 3 trees -> nodes 0 (prize 4), 4 (prize 0), 5 (prize 0) survive.
+    let case_sparse_forest = OracleCase {
+        num_nodes: 6,
+        edges: &[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+        costs: &[1, 1, 1, 1, 1],
+        prizes: &[4, 0, 0, 0, 0, 0],
+        constraint: Constraint::Forest { num_trees: 3 },
+    };
+    let (oracle_f, problem_f) = case_sparse_forest.assert_matches_oracle_exact(0);
+    assert_eq!(oracle_f.nodes, [0, 4, 5]);
+    let lazy_f = grow_moats_with_strategy(&problem_f, InitStrategy::Lazy).unwrap();
+    assert_eq!(lazy_f.candidate().node_indices(), &[0, 4, 5]);
+    assert!(lazy_f.candidate().edge_indices().is_empty());
+}
+
+#[test]
+fn lazy_mode_skips_csr_on_dense_and_trivial_queries_and_builds_once_on_sparse() {
+    let num_nodes = 128;
+    let mut edges = Vec::with_capacity(num_nodes);
+    let mut costs = Vec::with_capacity(num_nodes);
+    for i in 0..num_nodes {
+        edges.push([i, (i + 1) % num_nodes]);
+        costs.push(1.0 + (i as f64) * 1e-3);
+    }
+
+    // 1. Dense query (100% positive prizes) must stay eager and never build CSR.
+    let dense_graph = Arc::new(Graph::new(num_nodes, edges.clone(), costs.clone()).unwrap());
+    let dense_problem =
+        Problem::tree(Arc::clone(&dense_graph), vec![2.0; num_nodes], None).unwrap();
+    let _ = grow_moats(&dense_problem).unwrap();
+    assert!(!dense_graph.has_incident_parts());
+
+    // 2. All-zero fast-exit query must also avoid building CSR.
+    let zero_graph = Arc::new(Graph::new(num_nodes, edges.clone(), costs.clone()).unwrap());
+    let zero_problem = Problem::tree(Arc::clone(&zero_graph), vec![0.0; num_nodes], None).unwrap();
+    let zero_res = grow_moats(&zero_problem).unwrap();
+    assert_eq!(zero_res.candidate().node_indices(), &[num_nodes - 1]);
+    assert!(!zero_graph.has_incident_parts());
+
+    // 3. Sparse query (4 terminals) builds CSR lazily once and matches eager exactly.
+    let sparse_graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+    let mut sparse_prizes = vec![0.0; num_nodes];
+    for idx in [5, 37, 73, 110] {
+        sparse_prizes[idx] = 15.0;
+    }
+    let sparse_problem = Problem::tree(Arc::clone(&sparse_graph), sparse_prizes, None).unwrap();
+    let auto_res = grow_moats(&sparse_problem).unwrap();
+    assert!(sparse_graph.has_incident_parts());
+    let eager_res = grow_moats_with_strategy(&sparse_problem, InitStrategy::Eager).unwrap();
+    assert_eq!(
+        auto_res.candidate().node_indices(),
+        eager_res.candidate().node_indices()
+    );
+    assert_eq!(
+        auto_res.candidate().edge_indices(),
+        eager_res.candidate().edge_indices()
+    );
+}
+
+#[test]
+fn lazy_handles_reschedule_against_unabsorbed_and_absorbed_high_degree_hub() {
+    // High-degree zero-prize hub (node 0) connected to 200 spokes; a second chain
+    // absorbs a neighbor of the hub and triggers reschedules against node 0 before
+    // (case A) never absorbing node 0 and (case B) later absorbing node 0.
+    let num_nodes = 205;
+    let mut edges = Vec::new();
+    let mut costs = Vec::new();
+    for s in 1..=200 {
+        edges.push([0, s]);
+        costs.push(10.0 + (s as f64) * 0.013);
+    }
+    // Bridge nodes 201 -> 202 -> 1 (neighbor of hub 0) -> 203 -> 204
+    edges.push([201, 202]);
+    costs.push(1.1);
+    edges.push([202, 1]);
+    costs.push(1.3);
+    edges.push([1, 203]);
+    costs.push(1.7);
+    edges.push([203, 204]);
+    costs.push(1.9);
+
+    let graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+
+    // Case A: node 1 is absorbed and reschedules edge (0, 1) against unmaterialized hub 0,
+    // but hub 0 is never absorbed.
+    let mut prizes_a = vec![0.0; num_nodes];
+    prizes_a[201] = 4.0;
+    prizes_a[204] = 4.0;
+    let prob_a = Problem::tree(Arc::clone(&graph), prizes_a, None).unwrap();
+    let eager_a = grow_moats_with_strategy(&prob_a, InitStrategy::Eager).unwrap();
+    let lazy_a = grow_moats_with_strategy(&prob_a, InitStrategy::Lazy).unwrap();
+    assert_eq!(lazy_a.events(), eager_a.events());
+    assert_eq!(
+        lazy_a.candidate().node_indices(),
+        eager_a.candidate().node_indices()
+    );
+    assert_eq!(
+        lazy_a.candidate().edge_indices(),
+        eager_a.candidate().edge_indices()
+    );
+
+    // Case B: higher prizes cause hub 0 to be hit by reschedules first AND later absorbed.
+    let mut prizes_b = vec![0.0; num_nodes];
+    prizes_b[201] = 30.0;
+    prizes_b[150] = 30.0;
+    let prob_b = Problem::tree(Arc::clone(&graph), prizes_b, None).unwrap();
+    let eager_b = grow_moats_with_strategy(&prob_b, InitStrategy::Eager).unwrap();
+    let lazy_b = grow_moats_with_strategy(&prob_b, InitStrategy::Lazy).unwrap();
+    assert_eq!(lazy_b.events(), eager_b.events());
+    assert_eq!(
+        lazy_b.candidate().node_indices(),
+        eager_b.candidate().node_indices()
+    );
+    assert_eq!(
+        lazy_b.candidate().edge_indices(),
+        eager_b.candidate().edge_indices()
+    );
+    let gw_e = gw_prune(&eager_b).unwrap();
+    let gw_l = gw_prune(&lazy_b).unwrap();
+    assert_eq!(gw_l.node_indices(), gw_e.node_indices());
+    assert_eq!(gw_l.edge_indices(), gw_e.edge_indices());
+}
+
+#[test]
+fn lazy_bug4_overflow_returns_non_finite_event_time_error() {
+    let graph = Arc::new(
+        Graph::new(
+            6,
+            vec![[0, 1], [2, 3], [0, 2], [0, 4], [0, 4]],
+            vec![1.0e308, 0.2e308, 1.7e308, 1.72e308, 1.74e308],
+        )
+        .unwrap(),
+    );
+    let problem = Problem::tree(
+        graph,
+        vec![0.0, 1.70e308, 0.0, 1.06e308, 0.05e308, 1.75e308],
+        None,
+    )
+    .unwrap();
+    let err = grow_moats_with_strategy(&problem, InitStrategy::Lazy)
+        .expect_err("expected overflow to return NonFiniteEventTime");
+    assert!(
+        matches!(err, GrowthError::NonFiniteEventTime { .. }),
+        "expected GrowthError::NonFiniteEventTime, got {err:?}"
+    );
+}
+
+#[test]
+fn five_vertex_simultaneous_tie_preserves_dual_invariants_and_determinism() {
+    // At t = 1.0, edges (2,4,cost=1), (1,2,cost=1), (3,2,cost=1), and (1,4,cost=2)
+    // all become tight simultaneously. Both candidate trees (merging node 4 via
+    // edge 0 with objective 7, or via edge 1 with objective 8 after strong pruning)
+    // are exact dual-feasible GW solutions.
+    let graph = Arc::new(
+        Graph::new(
+            5,
+            vec![[2, 4], [1, 4], [1, 2], [3, 2]],
+            vec![1.0, 2.0, 1.0, 1.0],
+        )
+        .unwrap(),
+    );
+    let problem = Problem::tree(graph, vec![4.0, 2.0, 0.0, 8.0, 2.0], None).unwrap();
+
+    let auto = grow_moats(&problem).unwrap();
+    let eager = grow_moats_with_strategy(&problem, InitStrategy::Eager).unwrap();
+    let lazy = grow_moats_with_strategy(&problem, InitStrategy::Lazy).unwrap();
+
+    for growth in [&auto, &eager, &lazy] {
+        assert_growth_invariants(&problem, growth);
+        let strong = strong_prune(growth.candidate(), &problem).unwrap();
+        let gw = gw_prune(growth).unwrap();
+        assert_eq!(strong.num_components(), 1);
+        assert_eq!(gw.num_components(), 1);
+        let s_obj = score(&strong, &problem).unwrap();
+        let g_obj = score(&gw, &problem).unwrap();
+        assert!(s_obj <= g_obj);
+        assert!(s_obj == 7.0 || s_obj == 8.0, "unexpected tied objective {s_obj}");
+    }
+    assert_eq!(auto.events(), eager.events());
+    assert_eq!(
+        auto.candidate().node_indices(),
+        eager.candidate().node_indices()
+    );
+    assert_eq!(
+        auto.candidate().edge_indices(),
+        eager.candidate().edge_indices()
+    );
+}
+
+#[test]
+fn stateless_dispatch_is_identical_before_and_after_csr_initialization() {
+    // Build a tied-weight 128-node graph with 256 edges.
+    let num_nodes = 128;
+    let mut edges = Vec::with_capacity(2 * num_nodes);
+    let mut costs = Vec::with_capacity(2 * num_nodes);
+    for i in 0..num_nodes {
+        edges.push([i, (i + 1) % num_nodes]);
+        costs.push(1.0);
+        edges.push([i, (i + 7) % num_nodes]);
+        costs.push(2.0);
+    }
+    let graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
+
+    // 35% positive prizes (above the 25% lazy threshold): must stay eager even
+    // after a subsequent sparse query initializes the graph's lazy CSR.
+    let mid_prizes: Vec<f64> = (0..num_nodes)
+        .map(|i| if i % 20 < 7 { 2.0 + (i % 3) as f64 } else { 0.0 })
+        .collect();
+    let mid_problem = Problem::tree(Arc::clone(&graph), mid_prizes, None).unwrap();
+
+    assert!(!graph.has_incident_parts());
+    let cold_mid = grow_moats(&mid_problem).unwrap();
+    assert!(!graph.has_incident_parts());
+
+    // Run a sparse query to initialize the CSR on the same immutable Graph.
+    let mut sparse_prizes = vec![0.0; num_nodes];
+    for idx in [3, 41, 89, 120] {
+        sparse_prizes[idx] = 6.0;
+    }
+    let sparse_problem = Problem::tree(Arc::clone(&graph), sparse_prizes, None).unwrap();
+    let cold_sparse = grow_moats(&sparse_problem).unwrap();
+    assert!(graph.has_incident_parts());
+    let warm_sparse = grow_moats(&sparse_problem).unwrap();
+
+    // Re-running the 35% query after CSR exists must produce bit-identical results.
+    let warm_mid = grow_moats(&mid_problem).unwrap();
+
+    for (cold, warm, prob) in [
+        (&cold_mid, &warm_mid, &mid_problem),
+        (&cold_sparse, &warm_sparse, &sparse_problem),
+    ] {
+        assert_eq!(cold.events(), warm.events());
+        assert_eq!(
+            cold.candidate().node_indices(),
+            warm.candidate().node_indices()
+        );
+        assert_eq!(
+            cold.candidate().edge_indices(),
+            warm.candidate().edge_indices()
+        );
+        let s_cold = strong_prune(cold.candidate(), prob).unwrap();
+        let s_warm = strong_prune(warm.candidate(), prob).unwrap();
+        assert_eq!(s_cold.node_indices(), s_warm.node_indices());
+        assert_eq!(s_cold.edge_indices(), s_warm.edge_indices());
+        assert_eq!(
+            score(&s_cold, prob).unwrap().to_bits(),
+            score(&s_warm, prob).unwrap().to_bits()
+        );
+    }
 }

@@ -8,7 +8,8 @@ installed) across five orthogonal sweeps:
 2. ``density``  - Edge-density (average degree) scaling on Erdos-Renyi graphs
 3. ``sparsity`` - Terminal sparsity sweep (GraphRAG sparse -> dense), strong vs gw
 4. ``modes``    - Problem constraints (unrooted, rooted, k-forest) x pruning modes
-5. ``repeated`` - Repeated-query amortization (Arc<Graph> reuse vs per-call rebuild)
+5. ``repeated``     - Repeated-query amortization (Arc<Graph> reuse vs per-call rebuild)
+6. ``large_sparse`` - 262k-node sparse-terminal & localized queries (BA, Grid, ER)
 
 Outputs a self-contained run directory containing:
 - ``metadata.json`` (commits, compilers, hardware, preset, seeds, versions)
@@ -52,7 +53,16 @@ from generators import (
 from run_reference import COMPILER_FLAGS, REFERENCE_COMMIT, checked_reference
 
 EXACT_REL_TOL = 1e-9
-ALL_SUITES = ("size", "density", "sparsity", "modes", "repeated")
+ALL_SUITES = ("size", "density", "sparsity", "modes", "repeated", "large_sparse")
+csv.field_size_limit(min(sys.maxsize, 10_000_000))
+
+
+def _format_sorted_ids(ids: Any) -> str:
+    return ";".join(str(int(x)) for x in sorted(int(v) for v in ids))
+
+
+def _format_multi_query_ids(all_ids: list[Any]) -> str:
+    return "|".join(_format_sorted_ids(ids) for ids in all_ids)
 
 
 def _peak_rss_kb() -> int:
@@ -197,30 +207,46 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
 
         req_node = root if root >= 0 else None
         prep_ns = 0.0
+        first_solve_ns = 0.0
         cold_ns = 0.0
+        batch_end_to_end_ns = 0.0
         if measure_prep:
             prep_samples = 3
             prep_times = []
-            for _ in range(prep_samples):
-                t0 = time.perf_counter_ns()
-                g = steinerx.Graph.from_arrays(edge_arr, edge_costs=costs, num_nodes=num_nodes)
-                prep_times.append(time.perf_counter_ns() - t0)
-                del g
-            prep_ns = float(statistics.median(prep_times))
-
+            first_times = []
             cold_times = []
             for _ in range(prep_samples):
                 t0 = time.perf_counter_ns()
                 g = steinerx.Graph.from_arrays(edge_arr, edge_costs=costs, num_nodes=num_nodes)
+                t_prep = time.perf_counter_ns() - t0
+                t1 = time.perf_counter_ns()
                 f, _ = _solve_steinerx_py(steinerx, g, prize_arrs[0], req_node, num_trees, pruning)
-                cold_times.append(time.perf_counter_ns() - t0)
+                t_first = time.perf_counter_ns() - t1
                 del f, g
+                t_cold = time.perf_counter_ns() - t0
+                prep_times.append(t_prep)
+                first_times.append(t_first)
+                cold_times.append(t_cold)
+            prep_ns = float(statistics.median(prep_times))
+            first_solve_ns = float(statistics.median(first_times))
             cold_ns = float(statistics.median(cold_times))
+
+            t_batch = time.perf_counter_ns()
+            g_batch = steinerx.Graph.from_arrays(edge_arr, edge_costs=costs, num_nodes=num_nodes)
+            for i in range(samples):
+                f_b, _ = _solve_steinerx_py(
+                    steinerx, g_batch, prize_arrs[i % num_queries], req_node, num_trees, pruning
+                )
+                del f_b
+            del g_batch
+            batch_end_to_end_ns = float(time.perf_counter_ns() - t_batch)
 
         graph = steinerx.Graph.from_arrays(edge_arr, edge_costs=costs, num_nodes=num_nodes)
         timings: list[int] = []
         total_ns = 0
         q0_info = None
+        all_nodes: list[Any] = [None] * num_queries
+        all_edges: list[Any] = [None] * num_queries
         for i in range(warmups + samples):
             q = i % num_queries
             t0 = time.perf_counter_ns()
@@ -231,6 +257,9 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             if i >= warmups:
                 timings.append(elapsed)
                 total_ns += elapsed
+                if all_nodes[q] is None:
+                    all_nodes[q] = forest.node_indices.copy()
+                    all_edges[q] = forest.edge_indices.copy()
                 if q == 0 and q0_info is None:
                     node_idx = forest.node_indices
                     has_req = True if root < 0 else bool(np.any(node_idx == root))
@@ -243,22 +272,33 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
                     }
             del forest
 
-        if q0_info is None:
-            forest, obj = _solve_steinerx_py(
-                steinerx, graph, prize_arrs[0], req_node, num_trees, pruning
-            )
-            node_idx = forest.node_indices
-            q0_info = {
-                "node_count": int(len(node_idx)),
-                "edge_count": int(len(forest.edge_indices)),
-                "component_count": int(forest.num_components),
-                "has_required_node": True if root < 0 else bool(np.any(node_idx == root)),
-                "objective": float(obj),
-            }
+        for q in range(num_queries):
+            if all_nodes[q] is None:
+                forest, obj = _solve_steinerx_py(
+                    steinerx, graph, prize_arrs[q], req_node, num_trees, pruning
+                )
+                all_nodes[q] = forest.node_indices.copy()
+                all_edges[q] = forest.edge_indices.copy()
+                if q == 0 and q0_info is None:
+                    node_idx = forest.node_indices
+                    q0_info = {
+                        "node_count": int(len(node_idx)),
+                        "edge_count": int(len(forest.edge_indices)),
+                        "component_count": int(forest.num_components),
+                        "has_required_node": True if root < 0 else bool(np.any(node_idx == root)),
+                        "objective": float(obj),
+                    }
+                del forest
+
+        assert q0_info is not None
+        q0_info["node_ids"] = _format_multi_query_ids(all_nodes)
+        q0_info["edge_ids"] = _format_multi_query_ids(all_edges)
 
         return {
             "graph_prep_ns": prep_ns,
+            "first_solve_ns": first_solve_ns,
             "cold_median_ns": cold_ns,
+            "batch_end_to_end_ns": batch_end_to_end_ns,
             "median_ns": float(statistics.median(timings)),
             "p95_ns": _percentile(timings, 95.0),
             "total_solve_ns": float(total_ns),
@@ -285,32 +325,48 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
         del prizes
 
         prep_ns = 0.0
+        first_solve_ns = 0.0
         cold_ns = 0.0
+        batch_end_to_end_ns = 0.0
         if measure_prep:
             prep_samples = 3
             prep_times = []
-            for _ in range(prep_samples):
-                t0 = time.perf_counter_ns()
-                g = steinerx.Graph.from_edges(labeled_edges, nodes=labels)
-                prep_times.append(time.perf_counter_ns() - t0)
-                del g
-            prep_ns = float(statistics.median(prep_times))
-
+            first_times = []
             cold_times = []
             for _ in range(prep_samples):
                 t0 = time.perf_counter_ns()
                 g = steinerx.Graph.from_edges(labeled_edges, nodes=labels)
+                t_prep = time.perf_counter_ns() - t0
+                t1 = time.perf_counter_ns()
                 f, _ = _solve_steinerx_py(
                     steinerx, g, prize_dicts[0], req_label, num_trees, pruning
                 )
-                cold_times.append(time.perf_counter_ns() - t0)
+                t_first = time.perf_counter_ns() - t1
                 del f, g
+                t_cold = time.perf_counter_ns() - t0
+                prep_times.append(t_prep)
+                first_times.append(t_first)
+                cold_times.append(t_cold)
+            prep_ns = float(statistics.median(prep_times))
+            first_solve_ns = float(statistics.median(first_times))
             cold_ns = float(statistics.median(cold_times))
+
+            t_batch = time.perf_counter_ns()
+            g_batch = steinerx.Graph.from_edges(labeled_edges, nodes=labels)
+            for i in range(samples):
+                f_b, _ = _solve_steinerx_py(
+                    steinerx, g_batch, prize_dicts[i % num_queries], req_label, num_trees, pruning
+                )
+                del f_b
+            del g_batch
+            batch_end_to_end_ns = float(time.perf_counter_ns() - t_batch)
 
         graph = steinerx.Graph.from_edges(labeled_edges, nodes=labels)
         timings = []
         total_ns = 0
         q0_info = None
+        all_nodes = [None] * num_queries
+        all_edges = [None] * num_queries
         for i in range(warmups + samples):
             q = i % num_queries
             t0 = time.perf_counter_ns()
@@ -321,6 +377,9 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             if i >= warmups:
                 timings.append(elapsed)
                 total_ns += elapsed
+                if all_nodes[q] is None:
+                    all_nodes[q] = forest.node_indices.copy()
+                    all_edges[q] = forest.edge_indices.copy()
                 if q == 0 and q0_info is None:
                     nodes_set = set(forest.nodes)
                     q0_info = {
@@ -332,22 +391,33 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
                     }
             del forest
 
-        if q0_info is None:
-            forest, obj = _solve_steinerx_py(
-                steinerx, graph, prize_dicts[0], req_label, num_trees, pruning
-            )
-            nodes_set = set(forest.nodes)
-            q0_info = {
-                "node_count": len(nodes_set),
-                "edge_count": int(len(forest.edge_indices)),
-                "component_count": int(forest.num_components),
-                "has_required_node": True if req_label is None else (req_label in nodes_set),
-                "objective": float(obj),
-            }
+        for q in range(num_queries):
+            if all_nodes[q] is None:
+                forest, obj = _solve_steinerx_py(
+                    steinerx, graph, prize_dicts[q], req_label, num_trees, pruning
+                )
+                all_nodes[q] = forest.node_indices.copy()
+                all_edges[q] = forest.edge_indices.copy()
+                if q == 0 and q0_info is None:
+                    nodes_set = set(forest.nodes)
+                    q0_info = {
+                        "node_count": len(nodes_set),
+                        "edge_count": int(len(forest.edge_indices)),
+                        "component_count": int(forest.num_components),
+                        "has_required_node": True if req_label is None else (req_label in nodes_set),
+                        "objective": float(obj),
+                    }
+                del forest
+
+        assert q0_info is not None
+        q0_info["node_ids"] = _format_multi_query_ids(all_nodes)
+        q0_info["edge_ids"] = _format_multi_query_ids(all_edges)
 
         return {
             "graph_prep_ns": prep_ns,
+            "first_solve_ns": first_solve_ns,
             "cold_median_ns": cold_ns,
+            "batch_end_to_end_ns": batch_end_to_end_ns,
             "median_ns": float(statistics.median(timings)),
             "p95_ns": _percentile(timings, 95.0),
             "total_solve_ns": float(total_ns),
@@ -368,6 +438,8 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
         timings = []
         total_ns = 0
         q0_info = None
+        all_nodes = [None] * num_queries
+        all_edges = [None] * num_queries
         for i in range(warmups + samples):
             q = i % num_queries
             t0 = time.perf_counter_ns()
@@ -378,6 +450,29 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             if i >= warmups:
                 timings.append(elapsed)
                 total_ns += elapsed
+                if all_nodes[q] is None:
+                    all_nodes[q] = verts.copy()
+                    all_edges[q] = sel_edges.copy()
+                if q == 0 and q0_info is None:
+                    in_mask = np.zeros(num_nodes, dtype=bool)
+                    in_mask[verts] = True
+                    edge_cost = float(costs[sel_edges].sum()) if len(sel_edges) else 0.0
+                    missed = float(prize_arrs[0][~in_mask].sum())
+                    q0_info = {
+                        "node_count": int(len(verts)),
+                        "edge_count": int(len(sel_edges)),
+                        "component_count": _count_components(verts, sel_edges, edge_arr),
+                        "has_required_node": True if root < 0 else bool(in_mask[root]),
+                        "objective": edge_cost + missed,
+                    }
+
+        for q in range(num_queries):
+            if all_nodes[q] is None:
+                verts, sel_edges = pcst_fast_py.pcst_fast(
+                    edge_arr, prize_arrs[q], costs, root, pcst_clusters, pruning, 0
+                )
+                all_nodes[q] = verts.copy()
+                all_edges[q] = sel_edges.copy()
                 if q == 0 and q0_info is None:
                     in_mask = np.zeros(num_nodes, dtype=bool)
                     in_mask[verts] = True
@@ -392,10 +487,15 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
                     }
 
         assert q0_info is not None
+        q0_info["node_ids"] = _format_multi_query_ids(all_nodes)
+        q0_info["edge_ids"] = _format_multi_query_ids(all_edges)
+        med = float(statistics.median(timings))
         return {
             "graph_prep_ns": 0.0,
-            "cold_median_ns": float(statistics.median(timings)),
-            "median_ns": float(statistics.median(timings)),
+            "first_solve_ns": med,
+            "cold_median_ns": med,
+            "batch_end_to_end_ns": float(total_ns),
+            "median_ns": med,
             "p95_ns": _percentile(timings, 95.0),
             "total_solve_ns": float(total_ns),
             "repeated_throughput_qps": (samples * 1e9 / total_ns) if total_ns > 0 else 0.0,
@@ -583,12 +683,51 @@ def build_suite_cases(
                     "py_backends": ("steinerx_py_numpy", "steinerx_py_labeled"),
                 })
 
+    if "large_sparse" in suites:
+        target_n = 262144
+        num_queries = 8
+        warmups, samples = (1, 8) if preset == "quick" else (2, 8)
+        for t_idx, topo in enumerate(("ba", "grid", "er")):
+            seed = base_seed + 6000 + t_idx * 100
+            rng = make_rng(seed)
+            n, endpoints, costs = gen_graph(topo, target_n, rng, avg_degree=6.0, attach=2)
+            base_prizes = gen_prizes(n, num_queries, rng, mode="sparse", terminal_count=5)
+            for regime, scale in (("standard", 1.0), ("localized", 0.01)):
+                cases.append({
+                    "suite": "large_sparse",
+                    "name": f"large_sparse_{topo}_{regime}",
+                    "topology": topo,
+                    "param_name": "regime",
+                    "param_value": regime,
+                    "num_nodes": n,
+                    "endpoints": endpoints,
+                    "costs": costs,
+                    "prizes": base_prizes * scale,
+                    "root": -1,
+                    "num_trees": 1,
+                    "pruning": "strong",
+                    "warmups": warmups,
+                    "samples": samples,
+                    "seed": seed,
+                    "measure_prep": True,
+                    "py_backends": ("steinerx_py_numpy",),
+                })
+
     return cases
 
 
 def _run_cpp_case(cpp_bin: Path, fixture_path: Path, pruning: str) -> dict[str, Any]:
     out = subprocess.check_output(
-        [str(cpp_bin), "--pruning", pruning, "--format", "csv", "--input-bin", str(fixture_path)],
+        [
+            str(cpp_bin),
+            "--pruning",
+            pruning,
+            "--format",
+            "csv",
+            "--input-bin",
+            str(fixture_path),
+            "--emit-ids",
+        ],
         text=True,
     )
     rows = list(csv.DictReader(out.splitlines()))
@@ -600,7 +739,9 @@ def _run_cpp_case(cpp_bin: Path, fixture_path: Path, pruning: str) -> dict[str, 
     total_solve_ns = (samples * 1e9 / qps) if qps > 0.0 else 0.0
     return {
         "graph_prep_ns": 0.0,
+        "first_solve_ns": float(r["median_ns"]),
         "cold_median_ns": float(r["median_ns"]),
+        "batch_end_to_end_ns": total_solve_ns,
         "median_ns": float(r["median_ns"]),
         "p95_ns": float(r["p95_ns"]),
         "total_solve_ns": total_solve_ns,
@@ -611,6 +752,8 @@ def _run_cpp_case(cpp_bin: Path, fixture_path: Path, pruning: str) -> dict[str, 
         "component_count": int(r["component_count"]),
         "has_required_node": r["has_required_node"] == "true",
         "objective": float(r["objective"]),
+        "node_ids": r["node_ids"],
+        "edge_ids": r["edge_ids"],
     }
 
 
@@ -627,6 +770,7 @@ def _run_rust_case(
             str(fixture_path),
             "--cold-samples",
             str(cold_samples),
+            "--emit-ids",
         ],
         text=True,
     )
@@ -639,7 +783,9 @@ def _run_rust_case(
     total_solve_ns = (samples * 1e9 / qps) if qps > 0.0 else 0.0
     return {
         "graph_prep_ns": float(r["graph_prep_ns"]),
+        "first_solve_ns": float(r["first_solve_ns"]),
         "cold_median_ns": float(r["cold_median_ns"]),
+        "batch_end_to_end_ns": float(r["batch_end_to_end_ns"]),
         "median_ns": float(r["median_ns"]),
         "p95_ns": float(r["p95_ns"]),
         "total_solve_ns": total_solve_ns,
@@ -650,6 +796,8 @@ def _run_rust_case(
         "component_count": int(r["component_count"]),
         "has_required_node": r["has_required_node"] == "true",
         "objective": float(r["objective"]),
+        "node_ids": r["node_ids"],
+        "edge_ids": r["edge_ids"],
     }
 
 
@@ -716,6 +864,25 @@ def _check_parity(
             f"ref={ref['node_count']}n/{ref['edge_count']}e "
             f"vs {cand['node_count']}n/{cand['edge_count']}e",
         )
+    if "node_ids" in ref and "node_ids" in cand:
+        ref_nq = ref["node_ids"].split("|")
+        cand_nq = cand["node_ids"].split("|")
+        ref_eq = ref["edge_ids"].split("|")
+        cand_eq = cand["edge_ids"].split("|")
+        if len(ref_nq) != len(cand_nq) or len(ref_eq) != len(cand_eq):
+            return (
+                False,
+                rel_diff,
+                f"{case_name} [{backend}]: query ID count mismatch "
+                f"ref={len(ref_nq)} vs cand={len(cand_nq)}",
+            )
+        for q_idx, (rn, cn, re, ce) in enumerate(zip(ref_nq, cand_nq, ref_eq, cand_eq)):
+            if cn != rn or ce != re:
+                return (
+                    False,
+                    rel_diff,
+                    f"{case_name} [{backend}]: query {q_idx} selected node/edge IDs differ from pcst_fast",
+                )
     return True, rel_diff, None
 
 
@@ -738,6 +905,9 @@ def _aggregate_summary(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         med_list = [x["median_ns"] for x in items]
         cum_list = [x["cumulative_ns"] for x in items]
         prep_list = [x["graph_prep_ns"] for x in items]
+        first_list = [x["first_solve_ns"] for x in items]
+        cold_list = [x["cold_median_ns"] for x in items]
+        batch_list = [x["batch_end_to_end_ns"] for x in items]
         rss_list = [x["peak_rss_kb"] for x in items]
 
         med_ns = float(statistics.median(med_list))
@@ -762,6 +932,9 @@ def _aggregate_summary(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "q25_ns": _percentile(med_list, 25.0),
             "q75_ns": _percentile(med_list, 75.0),
             "graph_prep_median_ns": float(statistics.median(prep_list)),
+            "first_solve_median_ns": float(statistics.median(first_list)),
+            "cold_median_ns": float(statistics.median(cold_list)),
+            "batch_end_to_end_median_ns": float(statistics.median(batch_list)),
             "cumulative_median_ns": cum_ns,
             "cumulative_q25_ns": _percentile(cum_list, 25.0),
             "cumulative_q75_ns": _percentile(cum_list, 75.0),
@@ -872,6 +1045,7 @@ def main() -> None:
 
     records: list[dict[str, Any]] = []
     parity_failures: list[str] = []
+    seen_parity_failures: set[str] = set()
 
     with tempfile.TemporaryDirectory(prefix="steinerx-scalability-") as temp_dir:
         tmp = Path(temp_dir)
@@ -919,11 +1093,20 @@ def main() -> None:
                         parity_ok, rel_diff, err_msg = _check_parity(
                             case["name"], case, ref, res, backend
                         )
-                        if err_msg is not None and run_idx == 0:
+                        if err_msg is not None and err_msg not in seen_parity_failures:
+                            seen_parity_failures.add(err_msg)
                             parity_failures.append(err_msg)
 
-                    # Cumulative time for Q queries: prep (0 for pcst_fast) + total timed solve ns
-                    cumulative_ns = res["graph_prep_ns"] + res["total_solve_ns"]
+                    # Actual end-to-end batch latency (includes Graph::new + lazy CSR
+                    # on query 0 + all remaining queries) when measured, else total solve ns.
+                    cumulative_ns = (
+                        res["batch_end_to_end_ns"]
+                        if res["batch_end_to_end_ns"] > 0.0
+                        else res["graph_prep_ns"] + res["total_solve_ns"]
+                    )
+                    res_compact = {
+                        k: v for k, v in res.items() if k not in ("node_ids", "edge_ids")
+                    }
                     records.append({
                         "suite": case["suite"],
                         "name": case["name"],
@@ -944,7 +1127,7 @@ def main() -> None:
                         "parity_ok": parity_ok,
                         "rel_obj_diff": rel_diff,
                         "cumulative_ns": cumulative_ns,
-                        **res,
+                        **res_compact,
                     })
 
             rs_med = statistics.median(
