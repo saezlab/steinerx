@@ -364,3 +364,143 @@ class TestComposableStages:
                 prize_collecting_tree(g, prizes=prizes, pruning=bad_type)  # type: ignore[arg-type]
             with pytest.raises(TypeError):
                 prize_collecting_forest(g, prizes=prizes, num_trees=1, pruning=bad_type)  # type: ignore[arg-type]
+
+
+class TestNetworkXInterop:
+    def test_graph_roundtrip_preserves_attributes_and_isolated_nodes(self) -> None:
+        nx = pytest.importorskip("networkx")
+
+        G = nx.Graph(name="signaling")
+        G.add_node("EGFR", kind="receptor")
+        G.add_node("GRB2", kind="adaptor")
+        G.add_node("KRAS", kind="gtpase")
+        G.add_node("ISOLATED", kind="orphan")
+        G.add_edge("EGFR", "GRB2", weight=1.0, evidence="curated")
+        G.add_edge("GRB2", "KRAS", weight=1.5, evidence="curated")
+        G.add_edge("EGFR", "KRAS", weight=5.0, evidence="predicted")
+
+        sx_g = Graph.from_networkx(G, weight="weight")
+        assert sx_g.num_nodes == 4
+        assert sx_g.num_edges == 3
+        assert tuple(sx_g.node_labels) == ("EGFR", "GRB2", "KRAS", "ISOLATED")
+        assert sx_g.source_edge_ids == tuple(G.edges())
+
+        sol = prize_collecting_tree(sx_g, prizes={"EGFR": 4.0, "KRAS": 5.0})
+        assert sol.objective == pytest.approx(2.5)
+
+        # Standalone export
+        fresh = sol.to_networkx()
+        assert isinstance(fresh, nx.Graph)
+        assert not fresh.is_multigraph()
+        assert set(fresh.nodes) == {"EGFR", "GRB2", "KRAS"}
+        assert fresh["EGFR"]["GRB2"]["weight"] == pytest.approx(1.0)
+        assert fresh["GRB2"]["KRAS"]["weight"] == pytest.approx(1.5)
+        assert not fresh.has_edge("EGFR", "KRAS")
+
+        # Subgraph export preserving node, edge, and graph attributes
+        sub = sol.to_networkx(G)
+        assert isinstance(sub, nx.Graph)
+        assert sub.graph["name"] == "signaling"
+        assert set(sub.nodes) == {"EGFR", "GRB2", "KRAS"}
+        assert sub.nodes["EGFR"]["kind"] == "receptor"
+        assert sub["EGFR"]["GRB2"]["evidence"] == "curated"
+        assert not sub.has_edge("EGFR", "KRAS")
+
+    def test_multigraph_preserves_selected_parallel_edge_key(self) -> None:
+        nx = pytest.importorskip("networkx")
+
+        MG = nx.MultiGraph(source="multi")
+        MG.add_edge("u", "v", key="expensive", cost=5.0, label="slow")
+        MG.add_edge("u", "v", key="cheap", cost=1.0, label="fast")
+
+        sx_g = Graph.from_networkx(MG, weight="cost")
+        assert sx_g.source_edge_ids == (("u", "v", "expensive"), ("u", "v", "cheap"))
+
+        sol = prize_collecting_tree(sx_g, prizes={"u": 10.0, "v": 10.0})
+        sub = sol.to_networkx(MG)
+        assert isinstance(sub, nx.MultiGraph)
+        assert sub.graph["source"] == "multi"
+        assert list(sub.edges(keys=True, data=True)) == [
+            ("u", "v", "cheap", {"cost": 1.0, "label": "fast"})
+        ]
+
+    def test_preserves_singleton_and_forest_components(self) -> None:
+        nx = pytest.importorskip("networkx")
+
+        G = nx.Graph()
+        G.add_node("solo", tag="high")
+        G.add_edge("a", "b", weight=1.0)
+        G.add_node("c", tag="isolated")
+
+        sx_g = Graph.from_networkx(G)
+        # Single-node tree solution
+        sol_single = prize_collecting_tree(sx_g, prizes={"solo": 10.0})
+        sub_single = sol_single.to_networkx(G)
+        assert list(sub_single.nodes) == ["solo"]
+        assert sub_single.nodes["solo"]["tag"] == "high"
+        assert sub_single.number_of_edges() == 0
+
+        # Multi-tree forest with a singleton component
+        sol_forest = prize_collecting_forest(
+            sx_g, prizes={"solo": 10.0, "a": 5.0, "b": 5.0}, num_trees=2
+        )
+        sub_forest = sol_forest.forest.to_networkx(G)
+        assert set(sub_forest.nodes) == {"solo", "a", "b"}
+        assert sub_forest.number_of_edges() == 1
+        assert nx.number_connected_components(sub_forest) == 2
+
+    def test_weight_and_default_cost_handling(self) -> None:
+        nx = pytest.importorskip("networkx")
+
+        G = nx.Graph()
+        G.add_edge("a", "b", weight=2.0)
+        G.add_edge("b", "c")  # missing weight
+
+        # Uses default_cost for missing weights
+        g_default = Graph.from_networkx(G, weight="weight", default_cost=0.5)
+        sol = prize_collecting_tree(g_default, prizes={"a": 5.0, "c": 5.0})
+        assert sol.objective == pytest.approx(2.5)
+
+        # Requires weight when default_cost=None
+        with pytest.raises(KeyError):
+            Graph.from_networkx(G, weight="weight", default_cost=None)
+
+        # Uniform cost when weight=None
+        g_uniform = Graph.from_networkx(G, weight=None, default_cost=1.25)
+        sol_u = prize_collecting_tree(g_uniform, prizes={"a": 5.0, "c": 5.0})
+        assert sol_u.objective == pytest.approx(2.5)
+
+        # Standalone export without weight attribute
+        fresh_unweighted = sol_u.to_networkx(weight=None)
+        assert fresh_unweighted["a"]["b"] == {}
+
+    def test_rejects_directed_and_invalid_inputs(self) -> None:
+        nx = pytest.importorskip("networkx")
+
+        DG = nx.DiGraph()
+        DG.add_edge("a", "b", weight=1.0)
+        MDG = nx.MultiDiGraph()
+        MDG.add_edge("a", "b", weight=1.0)
+
+        with pytest.raises(TypeError):
+            Graph.from_networkx(DG)
+        with pytest.raises(TypeError):
+            Graph.from_networkx(MDG)
+        with pytest.raises(TypeError):
+            Graph.from_networkx([("a", "b", 1.0)])
+        with pytest.raises(ValueError):
+            Graph.from_networkx(nx.Graph(), weight=None, default_cost=None)
+        with pytest.raises(ValueError):
+            Graph.from_networkx(nx.Graph(), default_cost=-1.0)
+
+        G_neg = nx.Graph()
+        G_neg.add_edge("a", "b", weight=-2.0)
+        with pytest.raises(ValueError):
+            Graph.from_networkx(G_neg)
+
+        sx_g = Graph.from_edges([("a", "b", 1.0)])
+        sol = prize_collecting_tree(sx_g, prizes={"a": 5.0, "b": 5.0})
+        with pytest.raises(TypeError):
+            sol.to_networkx(DG)
+        with pytest.raises(TypeError):
+            sol.to_networkx("not_a_graph")

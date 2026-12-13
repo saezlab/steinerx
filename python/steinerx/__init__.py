@@ -22,6 +22,17 @@ __all__ = [
 ]
 
 _INT64_MAX = np.iinfo(np.int64).max
+_MISSING = object()
+
+
+def _import_networkx() -> Any:
+    try:
+        import networkx as nx
+    except ImportError as exc:
+        raise ImportError(
+            "networkx is required for NetworkX conversion; install it with `pip install networkx`"
+        ) from exc
+    return nx
 
 
 def _coerce_nonneg_int(value: Any, name: str) -> int:
@@ -159,6 +170,77 @@ class Graph:
             node_labels=node_labels,
             label_to_index=label_to_index,
             source_edge_ids=src_ids,
+        )
+
+    @classmethod
+    def from_networkx(
+        cls,
+        graph: Any,
+        *,
+        weight: Optional[str] = "weight",
+        default_cost: Optional[float] = 1.0,
+    ) -> Graph:
+        """Build a graph from an undirected NetworkX ``Graph`` or ``MultiGraph``.
+
+        Node labels and isolated nodes are preserved in ``graph.nodes`` order.
+        ``source_edge_ids`` stores ``(u, v)`` for ``Graph`` and ``(u, v, key)``
+        for ``MultiGraph``.
+        """
+        nx = _import_networkx()
+        if not isinstance(graph, nx.Graph):
+            raise TypeError(
+                f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
+            )
+        if graph.is_directed():
+            raise TypeError(
+                "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
+            )
+        if weight is None and default_cost is None:
+            raise ValueError("default_cost cannot be None when weight is None")
+        fallback_cost = (
+            None
+            if default_cost is None
+            else _coerce_nonneg_finite_float(default_cost, "default_cost")
+        )
+
+        edge_triples: list[Tuple[Any, Any, Any]] = []
+        source_ids: list[Tuple[Any, ...]] = []
+
+        if graph.is_multigraph():
+            for u, v, key, data in graph.edges(keys=True, data=True):
+                edge_id = (u, v, key)
+                if weight is None:
+                    cost = fallback_cost
+                else:
+                    cost = data.get(weight, _MISSING)
+                    if cost is _MISSING:
+                        if fallback_cost is None:
+                            raise KeyError(
+                                f"edge {edge_id!r} is missing weight attribute {weight!r}"
+                            )
+                        cost = fallback_cost
+                edge_triples.append((u, v, cost))
+                source_ids.append(edge_id)
+        else:
+            for u, v, data in graph.edges(data=True):
+                edge_id = (u, v)
+                if weight is None:
+                    cost = fallback_cost
+                else:
+                    cost = data.get(weight, _MISSING)
+                    if cost is _MISSING:
+                        if fallback_cost is None:
+                            raise KeyError(
+                                f"edge {edge_id!r} is missing weight attribute {weight!r}"
+                            )
+                        cost = fallback_cost
+                edge_triples.append((u, v, cost))
+                source_ids.append(edge_id)
+
+        return cls.from_edges(
+            edge_triples,
+            nodes=graph.nodes,
+            source_edge_ids=source_ids,
         )
 
     @property
@@ -318,6 +400,80 @@ class Forest:
             self._edges_cache = tuple(items)
         return self._edges_cache
 
+    def to_networkx(
+        self,
+        graph: Any = None,
+        *,
+        weight: Optional[str] = "weight",
+    ) -> Any:
+        """Convert this forest to a NetworkX graph.
+
+        When ``graph`` is provided, returns a new graph of the same undirected
+        NetworkX type containing the selected nodes and edges with their
+        original node, edge, and graph attributes (preserving isolated selected
+        nodes). When ``graph`` is omitted, builds a fresh ``nx.Graph`` from
+        :attr:`nodes` and :attr:`edges`.
+        """
+        nx = _import_networkx()
+        if graph is None:
+            out = nx.Graph()
+            out.add_nodes_from(self.nodes)
+            if weight is None:
+                out.add_edges_from((u, v) for u, v, _ in self.edges)
+            else:
+                for u, v, cost in self.edges:
+                    out.add_edge(u, v, **{weight: cost})
+            return out
+
+        if not isinstance(graph, nx.Graph):
+            raise TypeError(
+                f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
+            )
+        if graph.is_directed():
+            raise TypeError(
+                "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
+            )
+
+        out = graph.__class__()
+        out.graph.update(graph.graph)
+        for node in self.nodes:
+            out.add_node(node, **graph.nodes[node])
+
+        if graph.is_multigraph():
+            src_ids = self._graph.source_edge_ids
+            if src_ids is not None:
+                for raw_idx in self.edge_indices:
+                    src_id = src_ids[int(raw_idx)]
+                    if isinstance(src_id, tuple) and len(src_id) == 3:
+                        u, v, key = src_id
+                        out.add_edge(u, v, key=key, **graph.edges[u, v, key])
+                    else:
+                        u, v, cost = self._graph._core.edge_triple(int(raw_idx))
+                        lu, lv = self._graph._node_label(u), self._graph._node_label(v)
+                        if weight is None:
+                            out.add_edge(lu, lv)
+                        else:
+                            out.add_edge(lu, lv, **{weight: cost})
+            else:
+                for u, v, cost in self.edges:
+                    edge_dict = graph.get_edge_data(u, v)
+                    if edge_dict is None:
+                        raise KeyError((u, v))
+                    matched_key = None
+                    if weight is not None:
+                        for key, data in edge_dict.items():
+                            if data.get(weight) == cost:
+                                matched_key = key
+                                break
+                    if matched_key is None:
+                        matched_key = next(iter(edge_dict))
+                    out.add_edge(u, v, key=matched_key, **edge_dict[matched_key])
+        else:
+            for u, v, _ in self.edges:
+                out.add_edge(u, v, **graph.edges[u, v])
+
+        return out
+
 
 class Solution:
     """Result returned by high-level prize-collecting Steiner solvers."""
@@ -362,6 +518,15 @@ class Solution:
     def edges(self) -> Tuple[Tuple[Any, Any, float], ...]:
         """Lazily materialized tuple of selected ``(u, v, cost)`` triples."""
         return self.forest.edges
+
+    def to_networkx(
+        self,
+        graph: Any = None,
+        *,
+        weight: Optional[str] = "weight",
+    ) -> Any:
+        """Convert this solution to a NetworkX graph (or subgraph of ``graph``)."""
+        return self.forest.to_networkx(graph, weight=weight)
 
 
 def _validate_pruning(pruning: Any) -> str:
