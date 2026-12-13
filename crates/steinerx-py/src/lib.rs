@@ -11,9 +11,9 @@ use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use steinerx::{
-    Forest, ForestError, Graph, GraphError, GrowthError, GrowthResult, Problem, ProblemError,
-    PruneError, Pruning, ScoreError, Solution, SolveError, Solver, grow_moats, gw_prune, score,
-    solve, strong_prune,
+    BatchError, BatchSolver, BatchSummary, Forest, ForestError, Graph, GraphError, GrowthError,
+    GrowthResult, Problem, ProblemError, PruneError, Pruning, ScoreError, Solution, SolveError,
+    Solver, SparsePrizeBatch, grow_moats, gw_prune, score, solve, strong_prune,
 };
 
 fn map_graph_err(err: GraphError) -> PyErr {
@@ -65,6 +65,31 @@ fn map_solve_err(err: SolveError) -> PyErr {
         SolveError::Prune(e) => map_prune_err(e),
         SolveError::Score(e) => map_score_err(e),
     }
+}
+
+fn map_batch_err(err: BatchError) -> PyErr {
+    match &err {
+        BatchError::QueryFailed {
+            source:
+                SolveError::Growth(
+                    GrowthError::NonFinitePrizeSum { .. }
+                    | GrowthError::NonFiniteMoat { .. }
+                    | GrowthError::NonFiniteDeactivationTime { .. }
+                    | GrowthError::NonFiniteEventTime { .. },
+                )
+                | SolveError::Prune(PruneError::PayoffOverflow(_))
+                | SolveError::Score(ScoreError::ObjectiveOverflow),
+            ..
+        } => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+fn readonly_f64_array<'py>(py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let array = PyArray1::from_slice(py, values);
+    let kwargs = [("write", false)].into_py_dict(py)?;
+    array.call_method("setflags", (), Some(&kwargs))?;
+    Ok(array)
 }
 
 fn readonly_i64_array<'py>(
@@ -766,12 +791,302 @@ impl CoreSolver {
     }
 }
 
+fn copy_f64_2d_flat(array: PyReadonlyArray2<'_, f64>) -> (usize, usize, Vec<f64>) {
+    let shape = array.shape();
+    let rows = shape[0];
+    let cols = shape[1];
+    let flat = array
+        .as_slice()
+        .map(|s| s.to_vec())
+        .unwrap_or_else(|_| array.as_array().iter().copied().collect());
+    (rows, cols, flat)
+}
+
+/// Native aggregated statistics returned by [`CoreBatchSolver`] when `return_solution=False`.
+#[pyclass(frozen, name = "BatchSummary", module = "steinerx._core")]
+struct CoreBatchSummary {
+    inner: BatchSummary,
+}
+
+#[pymethods]
+impl CoreBatchSummary {
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[getter]
+    fn objectives<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        readonly_f64_array(py, self.inner.objectives())
+    }
+
+    #[getter]
+    fn node_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        readonly_i64_array(py, self.inner.node_counts())
+    }
+
+    #[getter]
+    fn edge_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        readonly_i64_array(py, self.inner.edge_counts())
+    }
+
+    #[getter]
+    fn component_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        readonly_i64_array(py, self.inner.component_counts())
+    }
+}
+
+/// Native reusable multi-worker batch solver bound to a shared [`CoreGraph`].
+#[pyclass(name = "BatchSolver", module = "steinerx._core")]
+struct CoreBatchSolver {
+    num_nodes: usize,
+    workers: usize,
+    inner: Arc<Mutex<BatchSolver>>,
+}
+
+#[pymethods]
+impl CoreBatchSolver {
+    #[new]
+    #[pyo3(signature = (graph, workers=1))]
+    fn new(graph: &CoreGraph, workers: usize) -> PyResult<Self> {
+        let num_nodes = graph.inner.num_nodes();
+        let solver = BatchSolver::new(Arc::clone(&graph.inner), workers).map_err(map_batch_err)?;
+        Ok(Self {
+            num_nodes,
+            workers,
+            inner: Arc::new(Mutex::new(solver)),
+        })
+    }
+
+    #[getter]
+    fn workers(&self) -> usize {
+        self.workers
+    }
+
+    #[pyo3(signature = (offsets, nodes, prizes, required_node=None, pruning="strong"))]
+    fn prize_collecting_trees_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+    ) -> PyResult<Vec<CoreSolution>> {
+        let pruning = parse_pruning(pruning)?;
+        let off = copy_usize_vec(offsets, "offsets")?;
+        let nds = copy_usize_vec(nodes, "nodes")?;
+        let pzs = copy_f64_vec(prizes);
+        let solver_arc = Arc::clone(&self.inner);
+        let sols = py
+            .allow_threads(move || {
+                let batch = SparsePrizeBatch::new(&off, &nds, &pzs)?;
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.prize_collecting_trees_sparse(batch, required_node, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(sols
+            .into_iter()
+            .map(|s| CoreSolution { inner: Arc::new(s) })
+            .collect())
+    }
+
+    #[pyo3(signature = (offsets, nodes, prizes, required_node=None, pruning="strong"))]
+    fn summarize_trees_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+    ) -> PyResult<CoreBatchSummary> {
+        let pruning = parse_pruning(pruning)?;
+        let off = copy_usize_vec(offsets, "offsets")?;
+        let nds = copy_usize_vec(nodes, "nodes")?;
+        let pzs = copy_f64_vec(prizes);
+        let solver_arc = Arc::clone(&self.inner);
+        let summary = py
+            .allow_threads(move || {
+                let batch = SparsePrizeBatch::new(&off, &nds, &pzs)?;
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.summarize_trees_sparse(batch, required_node, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(CoreBatchSummary { inner: summary })
+    }
+
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong"))]
+    fn prize_collecting_trees_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+    ) -> PyResult<Vec<CoreSolution>> {
+        let pruning = parse_pruning(pruning)?;
+        let (rows, cols, flat) = copy_f64_2d_flat(prizes);
+        if cols != self.num_nodes {
+            return Err(PyValueError::new_err(format!(
+                "received prize matrix with {cols} columns for {} vertices",
+                self.num_nodes
+            )));
+        }
+        let solver_arc = Arc::clone(&self.inner);
+        let sols = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.prize_collecting_trees_dense(&flat, rows, required_node, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(sols
+            .into_iter()
+            .map(|s| CoreSolution { inner: Arc::new(s) })
+            .collect())
+    }
+
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong"))]
+    fn summarize_trees_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+    ) -> PyResult<CoreBatchSummary> {
+        let pruning = parse_pruning(pruning)?;
+        let (rows, cols, flat) = copy_f64_2d_flat(prizes);
+        if cols != self.num_nodes {
+            return Err(PyValueError::new_err(format!(
+                "received prize matrix with {cols} columns for {} vertices",
+                self.num_nodes
+            )));
+        }
+        let solver_arc = Arc::clone(&self.inner);
+        let summary = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.summarize_trees_dense(&flat, rows, required_node, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(CoreBatchSummary { inner: summary })
+    }
+
+    #[pyo3(signature = (offsets, nodes, prizes, num_trees, pruning="strong"))]
+    fn prize_collecting_forests_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+    ) -> PyResult<Vec<CoreSolution>> {
+        let pruning = parse_pruning(pruning)?;
+        let off = copy_usize_vec(offsets, "offsets")?;
+        let nds = copy_usize_vec(nodes, "nodes")?;
+        let pzs = copy_f64_vec(prizes);
+        let solver_arc = Arc::clone(&self.inner);
+        let sols = py
+            .allow_threads(move || {
+                let batch = SparsePrizeBatch::new(&off, &nds, &pzs)?;
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.prize_collecting_forests_sparse(batch, num_trees, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(sols
+            .into_iter()
+            .map(|s| CoreSolution { inner: Arc::new(s) })
+            .collect())
+    }
+
+    #[pyo3(signature = (offsets, nodes, prizes, num_trees, pruning="strong"))]
+    fn summarize_forests_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+    ) -> PyResult<CoreBatchSummary> {
+        let pruning = parse_pruning(pruning)?;
+        let off = copy_usize_vec(offsets, "offsets")?;
+        let nds = copy_usize_vec(nodes, "nodes")?;
+        let pzs = copy_f64_vec(prizes);
+        let solver_arc = Arc::clone(&self.inner);
+        let summary = py
+            .allow_threads(move || {
+                let batch = SparsePrizeBatch::new(&off, &nds, &pzs)?;
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.summarize_forests_sparse(batch, num_trees, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(CoreBatchSummary { inner: summary })
+    }
+
+    #[pyo3(signature = (prizes, num_trees, pruning="strong"))]
+    fn prize_collecting_forests_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+    ) -> PyResult<Vec<CoreSolution>> {
+        let pruning = parse_pruning(pruning)?;
+        let (rows, cols, flat) = copy_f64_2d_flat(prizes);
+        if cols != self.num_nodes {
+            return Err(PyValueError::new_err(format!(
+                "received prize matrix with {cols} columns for {} vertices",
+                self.num_nodes
+            )));
+        }
+        let solver_arc = Arc::clone(&self.inner);
+        let sols = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.prize_collecting_forests_dense(&flat, rows, num_trees, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(sols
+            .into_iter()
+            .map(|s| CoreSolution { inner: Arc::new(s) })
+            .collect())
+    }
+
+    #[pyo3(signature = (prizes, num_trees, pruning="strong"))]
+    fn summarize_forests_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+    ) -> PyResult<CoreBatchSummary> {
+        let pruning = parse_pruning(pruning)?;
+        let (rows, cols, flat) = copy_f64_2d_flat(prizes);
+        if cols != self.num_nodes {
+            return Err(PyValueError::new_err(format!(
+                "received prize matrix with {cols} columns for {} vertices",
+                self.num_nodes
+            )));
+        }
+        let solver_arc = Arc::clone(&self.inner);
+        let summary = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.summarize_forests_dense(&flat, rows, num_trees, pruning)
+            })
+            .map_err(map_batch_err)?;
+        Ok(CoreBatchSummary { inner: summary })
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CoreGraph>()?;
     m.add_class::<CoreForest>()?;
     m.add_class::<CoreSolution>()?;
     m.add_class::<CoreSolver>()?;
+    m.add_class::<CoreBatchSummary>()?;
+    m.add_class::<CoreBatchSolver>()?;
     m.add_class::<CoreProblem>()?;
     m.add_class::<CoreGrowthResult>()?;
     m.add_function(wrap_pyfunction!(py_grow_moats, m)?)?;

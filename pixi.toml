@@ -33,4 +33,5 @@ bench-full = "python benchmarks/compare_full_solve.py --pruning both"
 verify-parity = "python benchmarks/verify_parity.py"
 bench-scalability = { cmd = "python benchmarks/run_scalability.py", depends-on = ["develop"] }
 bench-permutations = { cmd = "python benchmarks/bench_permutations.py", depends-on = ["develop"] }
+bench-batch = { cmd = "python benchmarks/bench_batch.py", depends-on = ["develop"] }
 plot-scalability = "python benchmarks/plot_scalability.py"

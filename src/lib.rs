@@ -1,5 +1,6 @@
 //! Native graph construction and prize-collecting Steiner routines for SteinerX.
 
+mod batch;
 mod forest;
 mod graph;
 mod growth;
@@ -10,6 +11,7 @@ mod solver;
 #[cfg(test)]
 mod growth_tests;
 
+pub use batch::{BatchError, BatchSolver, BatchSummary, SparsePrizeBatch};
 pub use forest::{Forest, ForestError, PruneError, gw_prune, strong_prune};
 pub use graph::{Graph, GraphError};
 pub use growth::{GrowthError, GrowthResult, grow_moats};

@@ -141,6 +141,38 @@ impl Solver {
         )
     }
 
+    pub(crate) fn prize_collecting_tree_sparse_slices(
+        &mut self,
+        nodes: &[usize],
+        prizes: &[f64],
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        self.workspace.solve_sparse_slices(
+            &self.graph,
+            nodes,
+            prizes,
+            Constraint::Tree { required_node },
+            pruning,
+        )
+    }
+
+    pub(crate) fn prize_collecting_forest_sparse_slices(
+        &mut self,
+        nodes: &[usize],
+        prizes: &[f64],
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        self.workspace.solve_sparse_slices(
+            &self.graph,
+            nodes,
+            prizes,
+            Constraint::Forest { num_trees },
+            pruning,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn force_generation_near_wrap(&mut self) {
         self.workspace.force_generation_near_wrap();

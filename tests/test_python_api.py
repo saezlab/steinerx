@@ -9,6 +9,8 @@ import pytest
 
 import steinerx
 from steinerx import (
+    BatchSolver,
+    BatchSummary,
     Forest,
     Graph,
     Solution,
@@ -589,3 +591,140 @@ def test_reusable_solver_matches_stateless_for_sparse_dict_and_dense_arrays():
     ref = prize_collecting_tree(g, prizes={"EGFR": 4.0, "KRAS": 5.0})
     assert recovered.nodes == ref.nodes
     assert recovered.objective == ref.objective
+
+
+def test_batch_solver_sequential_parallel_and_summary_modes():
+    n = 96
+    edges = np.array(
+        [[i, (i + 1) % n] for i in range(n)] + [[i, (i + 7) % n] for i in range(n)],
+        dtype=np.int64,
+    )
+    costs = np.linspace(0.5, 4.0, len(edges), dtype=np.float64)
+    g = Graph.from_arrays(edges, edge_costs=costs, num_nodes=n)
+
+    rng = np.random.Generator(np.random.PCG64(12345))
+    q_count = 32
+    prize_dicts = []
+    prize_mat = np.zeros((q_count, n), dtype=np.float64)
+    offsets = [0]
+    csr_nodes = []
+    csr_vals = []
+    for q in range(q_count):
+        k = 0 if q == 0 else (4 + (q % 12))
+        chosen = rng.choice(n, size=k, replace=False) if k > 0 else np.array([], dtype=np.int64)
+        vals = rng.uniform(1.0, 20.0, size=k)
+        d = {int(u): float(v) for u, v in zip(chosen.tolist(), vals.tolist())}
+        prize_dicts.append(d)
+        for u, v in d.items():
+            prize_mat[q, u] = v
+            csr_nodes.append(u)
+            csr_vals.append(v)
+        offsets.append(len(csr_nodes))
+
+    expected = [prize_collecting_tree(g, prizes=d, pruning="strong") for d in prize_dicts]
+
+    b1 = BatchSolver(g, workers=1)
+    b4 = BatchSolver(g, workers=4)
+    assert b1.graph is g
+    assert b1.workers == 1
+    assert b4.workers == 4
+
+    for b in (b1, b4):
+        sols_dict = b.prize_collecting_tree(prizes=prize_dicts, return_solution=True)
+        sols_mat = b.prize_collecting_tree(prizes=prize_mat, return_solution=True)
+        sols_csr = b.prize_collecting_tree_sparse(
+            offsets=offsets, nodes=csr_nodes, prizes=csr_vals, return_solution=True
+        )
+        sum_dict = b.prize_collecting_tree(prizes=prize_dicts, return_solution=False)
+        sum_mat = b.prize_collecting_tree(prizes=prize_mat, return_solution=False)
+        sum_csr = b.prize_collecting_tree_sparse(
+            offsets=offsets, nodes=csr_nodes, prizes=csr_vals, return_solution=False
+        )
+        assert isinstance(sum_dict, BatchSummary)
+        assert len(sum_dict) == q_count
+        assert not sum_dict.objectives.flags.writeable
+
+        for q, exp in enumerate(expected):
+            for sol in (sols_dict[q], sols_mat[q], sols_csr[q]):
+                np.testing.assert_array_equal(sol.node_indices, exp.node_indices)
+                np.testing.assert_array_equal(sol.edge_indices, exp.edge_indices)
+                assert sol.objective == exp.objective
+            for sm in (sum_dict, sum_mat, sum_csr):
+                assert sm.objectives[q] == exp.objective
+                assert sm.node_counts[q] == len(exp.node_indices)
+                assert sm.edge_counts[q] == len(exp.edge_indices)
+                assert sm.component_counts[q] == exp.num_components
+
+    # Forest batch across labeled graph.
+    gl = Graph.from_edges([("A", "B", 1.0), ("B", "C", 2.0), ("C", "D", 1.5), ("D", "E", 0.8)])
+    bl = BatchSolver(gl, workers=2)
+    f_prizes = [{"A": 5.0, "E": 6.0}, {"B": 3.0, "D": 4.0}, {}]
+    f_sols = bl.prize_collecting_forest(prizes=f_prizes, num_trees=2, pruning="gw")
+    f_sum = bl.prize_collecting_forest(
+        prizes=f_prizes, num_trees=2, pruning="gw", return_solution=False
+    )
+    for q, p in enumerate(f_prizes):
+        ref = prize_collecting_forest(gl, prizes=p, num_trees=2, pruning="gw")
+        assert f_sols[q].nodes == ref.nodes
+        assert f_sols[q].objective == ref.objective
+        assert f_sum.objectives[q] == ref.objective
+        assert f_sum.component_counts[q] == 2
+
+    # Empty batch and validation errors.
+    assert bl.prize_collecting_tree(prizes=[], return_solution=True) == []
+    assert len(bl.prize_collecting_tree(prizes=[], return_solution=False)) == 0
+    with pytest.raises(ValueError):
+        BatchSolver(g, workers=0)
+    with pytest.raises(KeyError):
+        bl.prize_collecting_tree(prizes=[{"NO_SUCH_NODE": 1.0}])
+    with pytest.raises(ValueError):
+        b4.prize_collecting_tree(prizes=np.zeros((2, n + 1), dtype=np.float64))
+
+
+def test_batch_solver_deterministic_lowest_index_error() -> None:
+    """BatchSolver must always report the lowest-index failing query regardless of workers."""
+    n = 80
+    edges = np.array(
+        [[i, (i + 1) % n] for i in range(n)] + [[i, (i * 7 + 3) % n] for i in range(n)],
+        dtype=np.int64,
+    )
+    costs = np.array(
+        [0.75 + i * 0.013 for i in range(n)] + [1.5 + ((i * 5) % 17) * 0.21 for i in range(n)],
+        dtype=np.float64,
+    )
+    g = Graph.from_arrays(edges, edge_costs=costs, num_nodes=n)
+
+    q_count = 64
+    offsets = [0]
+    nodes = []
+    vals = []
+    for q in range(q_count):
+        if q == 0:
+            for u in range(n):
+                nodes.append(u)
+                vals.append(3.0 + (u % 11) * 0.37)
+        elif q == 1:
+            nodes.append(0)
+            vals.append(-1.0)
+        elif q == 2:
+            nodes.append(1)
+            vals.append(float("nan"))
+        else:
+            nodes.append(q % n)
+            vals.append(2.0)
+        offsets.append(len(nodes))
+
+    off_arr = np.asarray(offsets, dtype=np.int64)
+    node_arr = np.asarray(nodes, dtype=np.int64)
+    val_arr = np.asarray(vals, dtype=np.float64)
+
+    for workers in (1, 2, 4, 8):
+        bs = BatchSolver(g, workers=workers)
+        for _ in range(5):
+            with pytest.raises(ValueError, match=r"query 1 failed"):
+                bs.prize_collecting_tree_sparse(
+                    offsets=off_arr,
+                    nodes=node_arr,
+                    prizes=val_arr,
+                    return_solution=False,
+                )

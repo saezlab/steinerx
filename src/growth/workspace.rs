@@ -362,6 +362,56 @@ impl GrowthWorkspace {
         Ok(())
     }
 
+    fn ingest_sparse_slices(
+        &mut self,
+        nodes: &[usize],
+        prizes: &[f64],
+    ) -> Result<(), ProblemError> {
+        debug_assert_eq!(nodes.len(), prizes.len());
+        let num_nodes = self.num_nodes;
+        let epoch = self.epoch;
+        for (&node, &raw_prize) in nodes.iter().zip(prizes) {
+            if node >= num_nodes {
+                return Err(ProblemError::PrizeNodeOutOfRange {
+                    node_index: node,
+                    num_nodes,
+                });
+            }
+            if !raw_prize.is_finite() || raw_prize < 0.0 {
+                return Err(ProblemError::InvalidPrize {
+                    node_index: node,
+                    prize: raw_prize,
+                });
+            }
+            if self.prize_gen[node] == epoch {
+                return Err(ProblemError::DuplicatePrizeNode { node_index: node });
+            }
+            let prize = if raw_prize == 0.0 { 0.0 } else { raw_prize };
+            self.prize_gen[node] = epoch;
+            self.prize_val[node] = prize;
+            if prize > 0.0 {
+                self.sparse_prizes.push((node, prize));
+            }
+        }
+        self.sparse_prizes.sort_unstable_by_key(|&(node, _)| node);
+        Ok(())
+    }
+
+    pub(crate) fn solve_sparse_slices(
+        &mut self,
+        graph: &Arc<Graph>,
+        nodes: &[usize],
+        prizes: &[f64],
+        constraint: Constraint,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
+        debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        Self::validate_constraint(self.num_nodes, constraint)?;
+        self.begin_query();
+        self.ingest_sparse_slices(nodes, prizes)?;
+        self.solve_ingested(graph, constraint, pruning)
+    }
+
     pub(crate) fn solve_sparse(
         &mut self,
         graph: &Arc<Graph>,
@@ -560,18 +610,20 @@ impl GrowthWorkspace {
                 let u_handle = if self.singletons[u].cluster.contains_root {
                     NONE
                 } else {
-                    self.singletons[u]
-                        .cluster
-                        .edge_parts
-                        .insert(&mut self.heap_arena, u_val, u_part)
+                    self.singletons[u].cluster.edge_parts.insert(
+                        &mut self.heap_arena,
+                        u_val,
+                        u_part,
+                    )
                 };
                 let v_handle = if self.singletons[v].cluster.contains_root {
                     NONE
                 } else {
-                    self.singletons[v]
-                        .cluster
-                        .edge_parts
-                        .insert(&mut self.heap_arena, v_val, v_part)
+                    self.singletons[v].cluster.edge_parts.insert(
+                        &mut self.heap_arena,
+                        v_val,
+                        v_part,
+                    )
                 };
                 self.set_edge_part(u_part, false, u_handle);
                 self.set_edge_part(v_part, false, v_handle);
@@ -616,8 +668,7 @@ impl GrowthWorkspace {
 
             // Deactivation wins ties with edge events.
             if next_edge_time < next_cluster_time {
-                let (_, next_edge_part_index) =
-                    self.remove_next_edge_event(next_edge_cluster)?;
+                let (_, next_edge_part_index) = self.remove_next_edge_event(next_edge_cluster)?;
 
                 if next_edge_part_index == NONE || self.edge_part_is_deleted(next_edge_part_index) {
                     continue;
@@ -733,7 +784,8 @@ impl GrowthWorkspace {
                                     csr,
                                 );
                             } else {
-                                let mut other_heap = self.cluster_ref(other_cluster_index).edge_parts;
+                                let mut other_heap =
+                                    self.cluster_ref(other_cluster_index).edge_parts;
                                 let other_end =
                                     self.cluster_ref(other_cluster_index).active_end_time;
                                 let edge_parts = &self.edge_parts;
@@ -746,7 +798,8 @@ impl GrowthWorkspace {
                                         GrowthError::NonFiniteEventTime { edge_index }.into()
                                     );
                                 }
-                                other_heap.add_to_heap(&mut self.heap_arena, edge_event_update_time);
+                                other_heap
+                                    .add_to_heap(&mut self.heap_arena, edge_event_update_time);
                                 if other_heap
                                     .clean_min(&mut self.heap_arena, |p| {
                                         !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
@@ -802,11 +855,8 @@ impl GrowthWorkspace {
                     } else {
                         let mut cur_heap = self.cluster_ref(current_cluster_index).edge_parts;
                         let mut other_heap = self.cluster_ref(other_cluster_index).edge_parts;
-                        let mut merged = PairingHeap::meld(
-                            &mut self.heap_arena,
-                            &mut cur_heap,
-                            &mut other_heap,
-                        );
+                        let mut merged =
+                            PairingHeap::meld(&mut self.heap_arena, &mut cur_heap, &mut other_heap);
                         self.cluster_mut_stamped(current_cluster_index).edge_parts = cur_heap;
                         self.cluster_mut_stamped(other_cluster_index).edge_parts = other_heap;
                         let edge_parts = &self.edge_parts;
@@ -1004,7 +1054,10 @@ impl GrowthWorkspace {
         Ok(())
     }
 
-    fn remove_next_edge_event(&mut self, cluster_index: usize) -> Result<(f64, usize), GrowthError> {
+    fn remove_next_edge_event(
+        &mut self,
+        cluster_index: usize,
+    ) -> Result<(f64, usize), GrowthError> {
         let epoch = self.epoch;
         self.clusters_next_edge_event.delete(cluster_index);
         let mut heap = self.cluster_ref(cluster_index).edge_parts;

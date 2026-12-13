@@ -14,6 +14,8 @@ from steinerx import _core
 PruningMethod = Literal["strong", "gw"]
 
 __all__ = [
+    "BatchSolver",
+    "BatchSummary",
     "Forest",
     "Graph",
     "Solution",
@@ -75,6 +77,17 @@ def _coerce_int_1d(values: Any, name: str) -> np.ndarray:
     if arr.dtype == np.uint64 and arr.size > 0 and int(arr.max()) > _INT64_MAX:
         raise OverflowError(f"{name} contains values exceeding signed 64-bit integer range")
     return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def _coerce_float_2d(values: Any, name: str) -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.ndim != 2:
+        raise ValueError(f"{name} must be a 2D array of shape (q, num_nodes), got shape {arr.shape}")
+    if arr.dtype == np.bool_ or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        raise ValueError(f"{name} must have a real numeric dtype, got {arr.dtype}")
+    return np.ascontiguousarray(arr, dtype=np.float64)
 
 
 def _coerce_float_1d(values: Any, name: str) -> np.ndarray:
@@ -266,6 +279,55 @@ class Graph:
         if self._node_labels is None:
             return index
         return self._node_labels[index]
+
+    def _resolve_sparse_batch(
+        self,
+        prizes: Sequence[Mapping[Any, Any]],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        label_to_index = self._label_to_index
+        num_nodes = self.num_nodes
+        isfinite = math.isfinite
+        offsets: list[int] = [0]
+        nodes: list[int] = []
+        values: list[float] = []
+        for query in prizes:
+            if not isinstance(query, Mapping):
+                raise TypeError(
+                    f"sparse prize batch elements must be mappings, got {type(query).__name__}"
+                )
+            for label, raw_value in query.items():
+                if label_to_index is None:
+                    if isinstance(label, bool) or not isinstance(label, numbers.Integral):
+                        raise KeyError(label)
+                    idx = int(label)
+                    if idx < 0 or idx >= num_nodes:
+                        raise KeyError(label)
+                else:
+                    idx = label_to_index[label]
+                val_type = type(raw_value)
+                if val_type is float:
+                    if not isfinite(raw_value) or raw_value < 0.0:
+                        raise ValueError(
+                            f"prize[{label!r}] must be finite and nonnegative, got {raw_value}"
+                        )
+                    val = raw_value
+                elif val_type is int:
+                    if raw_value < 0:
+                        raise ValueError(
+                            f"prize[{label!r}] must be finite and nonnegative, got {float(raw_value)}"
+                        )
+                    val = float(raw_value)
+                else:
+                    val = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
+                if val > 0.0:
+                    nodes.append(idx)
+                    values.append(val)
+            offsets.append(len(nodes))
+        return (
+            np.asarray(offsets, dtype=np.int64),
+            np.asarray(nodes, dtype=np.int64),
+            np.asarray(values, dtype=np.float64),
+        )
 
     def _resolve_sparse_prizes(self, prizes: Mapping[Any, Any]) -> list[Tuple[int, float]]:
         label_to_index = self._label_to_index
@@ -634,6 +696,211 @@ class Solver:
                 prize_arr, k, pruning_mode
             )
         return Solution(self._graph, core_sol)
+
+
+class BatchSummary:
+    """Aggregated per-query statistics returned when ``return_solution=False``."""
+
+    __slots__ = (
+        "_core",
+        "_objectives",
+        "_node_counts",
+        "_edge_counts",
+        "_component_counts",
+    )
+
+    def __init__(self, core_summary: _core.BatchSummary) -> None:
+        self._core = core_summary
+        self._objectives: Optional[np.ndarray] = None
+        self._node_counts: Optional[np.ndarray] = None
+        self._edge_counts: Optional[np.ndarray] = None
+        self._component_counts: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self._core)
+
+    @property
+    def objectives(self) -> np.ndarray:
+        """Read-only ``float64`` array of per-query objectives."""
+        if self._objectives is None:
+            self._objectives = self._core.objectives
+        return self._objectives
+
+    @property
+    def node_counts(self) -> np.ndarray:
+        """Read-only ``int64`` array of per-query selected vertex counts."""
+        if self._node_counts is None:
+            self._node_counts = self._core.node_counts
+        return self._node_counts
+
+    @property
+    def edge_counts(self) -> np.ndarray:
+        """Read-only ``int64`` array of per-query selected edge counts."""
+        if self._edge_counts is None:
+            self._edge_counts = self._core.edge_counts
+        return self._edge_counts
+
+    @property
+    def component_counts(self) -> np.ndarray:
+        """Read-only ``int64`` array of per-query component counts."""
+        if self._component_counts is None:
+            self._component_counts = self._core.component_counts
+        return self._component_counts
+
+
+class BatchSolver:
+    """Reusable native batch solver with configurable parallel worker workspaces.
+
+    Owns exactly ``workers`` independent Stage B workspaces sharing one immutable
+    :class:`Graph`. Releases the Python GIL for the entire batch and preserves
+    deterministic input ordering across any worker count.
+    """
+
+    __slots__ = ("_graph", "_core")
+
+    def __init__(self, graph: Graph, workers: int = 1) -> None:
+        if not isinstance(graph, Graph):
+            raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
+        w = _coerce_nonneg_int(workers, "workers")
+        self._graph = graph
+        self._core = _core.BatchSolver(graph._core, w)
+
+    @property
+    def graph(self) -> Graph:
+        return self._graph
+
+    @property
+    def workers(self) -> int:
+        return self._core.workers
+
+    def _is_mapping_batch(self, prizes: Any) -> bool:
+        if isinstance(prizes, np.ndarray):
+            return False
+        if isinstance(prizes, (list, tuple)):
+            return len(prizes) == 0 or isinstance(prizes[0], Mapping)
+        return False
+
+    def prize_collecting_tree(
+        self,
+        *,
+        prizes: Union[Sequence[Mapping[Any, Any]], Any],
+        required_node: Any = None,
+        pruning: PruningMethod = "strong",
+        return_solution: bool = True,
+    ) -> Union[list[Solution], BatchSummary]:
+        """Solve a batch of prize-collecting Steiner tree problems.
+
+        ``prizes`` may be a sequence of per-query ``dict`` prize mappings or a
+        2D array of shape ``(num_queries, num_nodes)``. Set
+        ``return_solution=False`` to return compact :class:`BatchSummary` arrays
+        without allocating per-query :class:`Solution` objects.
+        """
+        pruning_mode = _validate_pruning(pruning)
+        req_idx = self._graph._resolve_required_node(required_node)
+        if self._is_mapping_batch(prizes):
+            offsets, nodes, vals = self._graph._resolve_sparse_batch(prizes)
+            if return_solution:
+                sols = self._core.prize_collecting_trees_sparse(
+                    offsets, nodes, vals, req_idx, pruning_mode
+                )
+                return [Solution(self._graph, s) for s in sols]
+            return BatchSummary(
+                self._core.summarize_trees_sparse(
+                    offsets, nodes, vals, req_idx, pruning_mode
+                )
+            )
+        mat = _coerce_float_2d(prizes, "prizes")
+        if return_solution:
+            sols = self._core.prize_collecting_trees_dense(mat, req_idx, pruning_mode)
+            return [Solution(self._graph, s) for s in sols]
+        return BatchSummary(
+            self._core.summarize_trees_dense(mat, req_idx, pruning_mode)
+        )
+
+    def prize_collecting_tree_sparse(
+        self,
+        *,
+        offsets: Any,
+        nodes: Any,
+        prizes: Any,
+        required_node: Any = None,
+        pruning: PruningMethod = "strong",
+        return_solution: bool = True,
+    ) -> Union[list[Solution], BatchSummary]:
+        """Solve a CSR-encoded sparse batch ``(offsets, nodes, prizes)`` of tree problems."""
+        pruning_mode = _validate_pruning(pruning)
+        req_idx = self._graph._resolve_required_node(required_node)
+        off_arr = _coerce_int_1d(offsets, "offsets")
+        node_arr = _coerce_int_1d(nodes, "nodes")
+        val_arr = _coerce_float_1d(prizes, "prizes")
+        if return_solution:
+            sols = self._core.prize_collecting_trees_sparse(
+                off_arr, node_arr, val_arr, req_idx, pruning_mode
+            )
+            return [Solution(self._graph, s) for s in sols]
+        return BatchSummary(
+            self._core.summarize_trees_sparse(
+                off_arr, node_arr, val_arr, req_idx, pruning_mode
+            )
+        )
+
+    def prize_collecting_forest(
+        self,
+        *,
+        prizes: Union[Sequence[Mapping[Any, Any]], Any],
+        num_trees: int,
+        pruning: PruningMethod = "strong",
+        return_solution: bool = True,
+    ) -> Union[list[Solution], BatchSummary]:
+        """Solve a batch of prize-collecting Steiner forest problems."""
+        pruning_mode = _validate_pruning(pruning)
+        k = _coerce_nonneg_int(num_trees, "num_trees")
+        if self._is_mapping_batch(prizes):
+            offsets, nodes, vals = self._graph._resolve_sparse_batch(prizes)
+            if return_solution:
+                sols = self._core.prize_collecting_forests_sparse(
+                    offsets, nodes, vals, k, pruning_mode
+                )
+                return [Solution(self._graph, s) for s in sols]
+            return BatchSummary(
+                self._core.summarize_forests_sparse(
+                    offsets, nodes, vals, k, pruning_mode
+                )
+            )
+        mat = _coerce_float_2d(prizes, "prizes")
+        if return_solution:
+            sols = self._core.prize_collecting_forests_dense(mat, k, pruning_mode)
+            return [Solution(self._graph, s) for s in sols]
+        return BatchSummary(
+            self._core.summarize_forests_dense(mat, k, pruning_mode)
+        )
+
+    def prize_collecting_forest_sparse(
+        self,
+        *,
+        offsets: Any,
+        nodes: Any,
+        prizes: Any,
+        num_trees: int,
+        pruning: PruningMethod = "strong",
+        return_solution: bool = True,
+    ) -> Union[list[Solution], BatchSummary]:
+        """Solve a CSR-encoded sparse batch ``(offsets, nodes, prizes)`` of forest problems."""
+        pruning_mode = _validate_pruning(pruning)
+        k = _coerce_nonneg_int(num_trees, "num_trees")
+        off_arr = _coerce_int_1d(offsets, "offsets")
+        node_arr = _coerce_int_1d(nodes, "nodes")
+        val_arr = _coerce_float_1d(prizes, "prizes")
+        if return_solution:
+            sols = self._core.prize_collecting_forests_sparse(
+                off_arr, node_arr, val_arr, k, pruning_mode
+            )
+            return [Solution(self._graph, s) for s in sols]
+        return BatchSummary(
+            self._core.summarize_forests_sparse(
+                off_arr, node_arr, val_arr, k, pruning_mode
+            )
+        )
 
 
 def prize_collecting_tree(
