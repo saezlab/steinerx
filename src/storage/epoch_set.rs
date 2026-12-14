@@ -34,7 +34,6 @@ impl EpochSet {
     }
 
     #[inline(always)]
-    #[allow(dead_code)]
     pub(crate) fn insert(&mut self, index: usize) -> bool {
         let slot = &mut self.generations[index];
         if *slot == self.generation {

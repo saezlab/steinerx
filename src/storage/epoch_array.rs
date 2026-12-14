@@ -34,13 +34,11 @@ impl<T> EpochArray<T> {
     }
 
     #[inline(always)]
-    #[allow(dead_code)]
     pub(crate) fn contains(&self, index: usize) -> bool {
         self.generations[index] == self.generation
     }
 
     #[inline(always)]
-    #[allow(dead_code)]
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
         if self.generations[index] == self.generation {
             Some(&self.values[index])

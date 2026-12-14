@@ -8,16 +8,17 @@
 use std::sync::Arc;
 
 use super::{
-    InactiveMergeEvent,
+    GrowthError, InactiveMergeEvent,
     clusters::{Cluster, ClusterStore, SparseClusterStore},
     edge_parts::PackedEdgePartTable,
     engine::{GrowthEngine, NoopObserver, extract_candidate_forest},
-    policy,
+    policy, validate_growth_capacities,
 };
 use crate::{
     Constraint, Forest, Graph, ProblemError, Pruning, ScoreError, Solution, SolveError,
     collections::{IndexedMinHeap, NONE, PairingHeapArena},
     forest::pruning::{NecessaryClusters, gw_prune_validated, strong_prune_validated},
+    problem::{validate_and_canonicalize_prize, validate_dense_prize_len},
     storage::{EpochArray, EpochSet},
 };
 
@@ -81,17 +82,25 @@ pub(crate) struct GrowthWorkspace {
 }
 
 impl GrowthWorkspace {
-    pub(crate) fn new(graph: &Graph) -> Self {
+    pub(crate) fn try_new(graph: &Graph) -> Result<Self, GrowthError> {
         let num_nodes = graph.num_nodes();
         let num_edges = graph.num_edges();
+        let num_parts = validate_growth_capacities(num_nodes, num_edges)?;
+        let heap_arena = PairingHeapArena::try_with_capacity(num_parts).ok_or(
+            GrowthError::CapacityExceeded {
+                component: "pairing heap",
+                requested: num_parts,
+                limit: PairingHeapArena::MAX_HANDLE,
+            },
+        )?;
         // Reserve `2 * num_edges` slots virtually (`Vec::with_capacity` does not
         // fault untouched pages) so large queries stay on the contiguous primary
         // slab without hitting `#[cold]` overflow indirection.
-        Self {
+        Ok(Self {
             num_nodes,
             clusters: SparseClusterStore::new(num_nodes),
-            edge_parts: PackedEdgePartTable::new(2 * num_edges),
-            heap_arena: PairingHeapArena::with_capacity(2 * num_edges),
+            edge_parts: PackedEdgePartTable::new(num_parts),
+            heap_arena,
             clusters_deactivation: IndexedMinHeap::with_capacities(0, num_nodes),
             clusters_next_edge_event: IndexedMinHeap::with_capacities(0, num_nodes),
             prizes: EpochArray::new(num_nodes),
@@ -108,7 +117,7 @@ impl GrowthWorkspace {
             candidate_nodes: Vec::new(),
             candidate_edges: Vec::new(),
             candidate_edge_inactive_merge: Vec::new(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -140,25 +149,6 @@ impl GrowthWorkspace {
         self.merged_necessary.clear();
     }
 
-    fn validate_constraint(num_nodes: usize, constraint: Constraint) -> Result<(), ProblemError> {
-        if num_nodes == 0 {
-            return Err(ProblemError::EmptyGraph);
-        }
-        match constraint {
-            Constraint::Tree {
-                required_node: Some(node),
-            } if node >= num_nodes => Err(ProblemError::RequiredNodeOutOfRange { node, num_nodes }),
-            Constraint::Forest { num_trees: 0 } => Err(ProblemError::ZeroTrees),
-            Constraint::Forest { num_trees } if num_trees > num_nodes => {
-                Err(ProblemError::TooManyTrees {
-                    num_trees,
-                    num_nodes,
-                })
-            }
-            _ => Ok(()),
-        }
-    }
-
     fn ingest_sparse_iter(
         &mut self,
         entries: impl Iterator<Item = (usize, f64)>,
@@ -171,13 +161,7 @@ impl GrowthWorkspace {
                     num_nodes,
                 });
             }
-            if !raw_prize.is_finite() || raw_prize < 0.0 {
-                return Err(ProblemError::InvalidPrize {
-                    node_index: node,
-                    prize: raw_prize,
-                });
-            }
-            let prize = if raw_prize == 0.0 { 0.0 } else { raw_prize };
+            let prize = validate_and_canonicalize_prize(node, raw_prize)?;
             if !self.prizes.try_insert(node, prize) {
                 return Err(ProblemError::DuplicatePrizeNode { node_index: node });
             }
@@ -190,23 +174,12 @@ impl GrowthWorkspace {
     }
 
     fn ingest_dense_prizes(&mut self, prizes: &[f64]) -> Result<(), ProblemError> {
-        let num_nodes = self.num_nodes;
-        if prizes.len() != num_nodes {
-            return Err(ProblemError::PrizeLengthMismatch {
-                num_nodes,
-                num_prizes: prizes.len(),
-            });
-        }
+        validate_dense_prize_len(self.num_nodes, prizes.len())?;
         for (node, &raw_prize) in prizes.iter().enumerate() {
-            if !raw_prize.is_finite() || raw_prize < 0.0 {
-                return Err(ProblemError::InvalidPrize {
-                    node_index: node,
-                    prize: raw_prize,
-                });
-            }
-            if raw_prize > 0.0 {
-                self.prizes.set(node, raw_prize);
-                self.sparse_prizes.push((node, raw_prize));
+            let prize = validate_and_canonicalize_prize(node, raw_prize)?;
+            if prize > 0.0 {
+                self.prizes.set(node, prize);
+                self.sparse_prizes.push((node, prize));
             }
         }
         Ok(())
@@ -222,7 +195,7 @@ impl GrowthWorkspace {
     ) -> Result<Solution, SolveError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
         debug_assert_eq!(nodes.len(), prizes.len());
-        Self::validate_constraint(self.num_nodes, constraint)?;
+        constraint.validate(self.num_nodes)?;
         self.begin_query();
         self.ingest_sparse_iter(nodes.iter().copied().zip(prizes.iter().copied()))?;
         self.solve_ingested(graph, constraint, pruning)
@@ -236,7 +209,7 @@ impl GrowthWorkspace {
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
-        Self::validate_constraint(self.num_nodes, constraint)?;
+        constraint.validate(self.num_nodes)?;
         self.begin_query();
         self.ingest_sparse_iter(prizes.iter().copied())?;
         self.solve_ingested(graph, constraint, pruning)
@@ -250,7 +223,7 @@ impl GrowthWorkspace {
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
-        Self::validate_constraint(self.num_nodes, constraint)?;
+        constraint.validate(self.num_nodes)?;
         self.begin_query();
         self.ingest_dense_prizes(prizes)?;
         self.solve_ingested(graph, constraint, pruning)
@@ -264,19 +237,8 @@ impl GrowthWorkspace {
     ) -> Result<Solution, SolveError> {
         let num_nodes = self.num_nodes;
         let num_edges = graph.num_edges();
-        let required_node = match constraint {
-            Constraint::Tree { required_node } => required_node,
-            Constraint::Forest { .. } => None,
-        };
-        let target_active = match constraint {
-            Constraint::Tree {
-                required_node: Some(_),
-            } => 0,
-            Constraint::Tree {
-                required_node: None,
-            } => 1,
-            Constraint::Forest { num_trees } => num_trees,
-        };
+        let required_node = constraint.required_node();
+        let target_active = constraint.target_num_active_clusters();
 
         if let Some(root) = required_node {
             self.clusters.set_singleton(root, Cluster::root_singleton());

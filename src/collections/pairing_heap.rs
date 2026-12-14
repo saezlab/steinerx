@@ -3,7 +3,7 @@
 //! Adapted from the reference pairing heap in `pcst_fast` (`src/pairing_heap.h`,
 //! commit `25ab31a245b2278848b5a8814924cdb3039b4279`, MIT License).
 //! Uses a non-reallocating contiguous primary slab for single-indirection hot-path
-//! indexing, backed by fixed-size 160 KiB overflow chunks and an intrusive
+//! indexing, backed by fixed-size 128 KiB overflow chunks and an intrusive
 //! free-list so stale-node bursts never trigger multi-MiB `Vec` reallocations.
 
 pub(crate) const NONE: usize = usize::MAX;
@@ -25,13 +25,36 @@ struct HeapNode {
     payload: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<HeapNode>() == 32);
+
+/// Maximum valid `u32` arena handle (`u32::MAX - 1`, reserving `u32::MAX` as sentinel).
+pub(crate) const MAX_HANDLE: usize = (NONE_U32 as usize) - 1;
+
+#[inline]
+pub(crate) const fn checked_handle(handle: usize) -> Option<u32> {
+    if handle <= MAX_HANDLE {
+        Some(handle as u32)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) const fn checked_primary_capacity(capacity: usize) -> Option<usize> {
+    if capacity == 0 {
+        return Some(0);
+    }
+    let eighth = capacity / 8;
+    let headroom = if eighth > 64 { eighth } else { 64 };
+    match capacity.checked_add(headroom) {
+        Some(primary_cap) if primary_cap < NONE_U32 as usize => Some(primary_cap),
+        _ => None,
+    }
+}
+
 #[inline]
 fn handle_to_u32(handle: usize) -> u32 {
-    assert!(
-        handle < NONE_U32 as usize,
-        "pairing heap handle {handle} exceeds u32::MAX - 1"
-    );
-    handle as u32
+    checked_handle(handle).expect("pairing heap handle exceeds u32::MAX - 1")
 }
 
 /// Shared arena holding all pairing-heap nodes and scratch storage for a solve.
@@ -45,23 +68,28 @@ pub(crate) struct PairingHeapArena {
 }
 
 impl PairingHeapArena {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        let primary_cap = if capacity == 0 {
-            0
-        } else {
-            capacity.saturating_add((capacity / 8).max(64))
-        };
-        assert!(
-            primary_cap < NONE_U32 as usize,
-            "pairing heap primary capacity {primary_cap} exceeds u32::MAX - 1"
-        );
-        Self {
+    pub(crate) const MAX_HANDLE: usize = MAX_HANDLE;
+
+    #[inline]
+    pub(crate) const fn checked_primary_capacity(capacity: usize) -> Option<usize> {
+        checked_primary_capacity(capacity)
+    }
+
+    pub(crate) fn try_with_capacity(capacity: usize) -> Option<Self> {
+        let primary_cap = Self::checked_primary_capacity(capacity)?;
+        Some(Self {
             primary: Vec::with_capacity(primary_cap),
             primary_cap,
             overflow: Vec::new(),
             free_head: NONE_U32,
             scratch: Vec::new(),
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::try_with_capacity(capacity)
+            .expect("pairing heap primary capacity exceeds u32::MAX - 1")
     }
 
     pub(crate) fn clear(&mut self) {
@@ -199,7 +227,7 @@ impl PairingHeap {
         Self { root: NONE_U32 }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         self.root == NONE_U32
@@ -457,5 +485,35 @@ mod tests {
         assert!(arena.primary.is_empty());
         assert_eq!(arena.overflow.len(), 1);
         assert_eq!(heap.delete_min(&mut arena), Some((1.0, 31)));
+    }
+
+    #[test]
+    fn checked_capacity_and_handle_boundaries_match_u32_limits() {
+        use super::{HeapNode, MAX_HANDLE, checked_handle, checked_primary_capacity};
+
+        assert_eq!(std::mem::size_of::<HeapNode>(), 32);
+        assert_eq!(std::mem::size_of::<HeapNode>() * OVERFLOW_LEN, 128 * 1024);
+
+        assert_eq!(checked_handle(0), Some(0));
+        assert_eq!(checked_handle(MAX_HANDLE), Some(u32::MAX - 1));
+        assert_eq!(checked_handle(MAX_HANDLE + 1), None);
+        assert_eq!(checked_handle(usize::MAX), None);
+
+        assert_eq!(checked_primary_capacity(0), Some(0));
+        assert_eq!(checked_primary_capacity(1), Some(65));
+        assert_eq!(checked_primary_capacity(512), Some(576));
+        assert_eq!(checked_primary_capacity(520), Some(585));
+
+        // Exact upper threshold: largest `c` with `c + c / 8 <= u32::MAX - 1`.
+        let max_valid = (MAX_HANDLE as u64 * 8 / 9) as usize;
+        // Adjust to the exact boundary where primary_cap <= MAX_HANDLE.
+        let mut boundary = max_valid;
+        while checked_primary_capacity(boundary + 1).is_some() {
+            boundary += 1;
+        }
+        assert!(checked_primary_capacity(boundary).is_some());
+        assert_eq!(checked_primary_capacity(boundary + 1), None);
+        assert_eq!(checked_primary_capacity(u32::MAX as usize), None);
+        assert_eq!(checked_primary_capacity(usize::MAX), None);
     }
 }

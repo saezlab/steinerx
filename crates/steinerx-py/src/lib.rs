@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use steinerx::{
@@ -34,10 +34,9 @@ fn map_growth_err(err: GrowthError) -> PyErr {
         GrowthError::NonFinitePrizeSum { .. }
         | GrowthError::NonFiniteMoat { .. }
         | GrowthError::NonFiniteDeactivationTime { .. }
-        | GrowthError::NonFiniteEventTime { .. } => PyOverflowError::new_err(err.to_string()),
-        GrowthError::NoPendingEvent | GrowthError::CandidateForest(_) => {
-            PyValueError::new_err(err.to_string())
-        }
+        | GrowthError::NonFiniteEventTime { .. }
+        | GrowthError::CapacityExceeded { .. } => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
@@ -80,6 +79,7 @@ fn map_solve_err(err: SolveError) -> PyErr {
         SolveError::Prune(e) => map_prune_err(e),
         SolveError::Score(e) => map_score_err(e),
         SolveError::SteinerTree(e) => map_steiner_tree_err(e),
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
@@ -91,13 +91,17 @@ fn map_batch_err(err: BatchError) -> PyErr {
                     GrowthError::NonFinitePrizeSum { .. }
                     | GrowthError::NonFiniteMoat { .. }
                     | GrowthError::NonFiniteDeactivationTime { .. }
-                    | GrowthError::NonFiniteEventTime { .. },
+                    | GrowthError::NonFiniteEventTime { .. }
+                    | GrowthError::CapacityExceeded { .. },
                 )
                 | SolveError::Prune(PruneError::PayoffOverflow(_))
                 | SolveError::Score(ScoreError::ObjectiveOverflow)
-                | SolveError::SteinerTree(SteinerTreeError::CostOverflow),
+                | SolveError::SteinerTree(
+                    SteinerTreeError::CostOverflow | SteinerTreeError::CapacityExceeded { .. },
+                ),
             ..
         } => PyOverflowError::new_err(err.to_string()),
+        BatchError::WorkerPanicked { .. } => PyRuntimeError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
     }
 }

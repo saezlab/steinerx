@@ -1,8 +1,9 @@
 use std::{fmt, sync::Arc};
 
+use crate::steiner_tree::SteinerTreeStats;
 use crate::{
     Constraint, Forest, Graph, GrowthError, MultiSourceDistances, Problem, ProblemError,
-    PruneError, ScoreError, ShortestPathError, SteinerTreeError, SteinerTreeStats, grow_moats,
+    PruneError, ScoreError, ShortestPathError, SteinerTreeError, grow_moats,
     growth::GrowthWorkspace, gw_prune, score, shortest_path::DijkstraWorkspace,
     steiner_tree::MehlhornScratch, strong_prune,
 };
@@ -29,26 +30,34 @@ impl Solution {
         Self { forest, objective }
     }
 
+    /// Returns the selected acyclic subgraph as a [`Forest`].
     pub fn forest(&self) -> &Forest {
         &self.forest
     }
 
+    /// Consumes the solution and returns its underlying [`Forest`].
     pub fn into_forest(self) -> Forest {
         self.forest
     }
 
+    /// Returns the selected dense vertex IDs in strictly ascending order.
     pub fn node_indices(&self) -> &[usize] {
         self.forest.node_indices()
     }
 
+    /// Returns the selected original edge IDs.
     pub fn edge_indices(&self) -> &[usize] {
         self.forest.edge_indices()
     }
 
+    /// Returns the number of connected components (including singleton vertices).
     pub fn num_components(&self) -> usize {
         self.forest.num_components()
     }
 
+    /// Returns the solution objective (selected edge costs plus omitted prizes for
+    /// prize-collecting solves, or selected edge cost sum for mandatory-terminal
+    /// Steiner trees).
     pub fn objective(&self) -> f64 {
         self.objective
     }
@@ -59,6 +68,32 @@ impl Solution {
 /// Lazily allocates only the scratch buffers needed by the algorithms actually
 /// invoked (PCST growth, multi-source Dijkstra, Mehlhorn Steiner tree) and
 /// shares the Dijkstra workspace between distance queries and Mehlhorn solves.
+/// Generation-stamped scratch tables avoid `O(|V| + |E|)` clears between sparse
+/// queries.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use steinerx::{Graph, Pruning, Solver};
+///
+/// let graph = Arc::new(Graph::new(
+///     5,
+///     vec![[0, 1], [1, 2], [2, 3], [3, 4]],
+///     vec![1.0, 1.0, 1.0, 1.0],
+/// )?);
+/// let mut solver = Solver::new(graph);
+///
+/// // Consecutive disjoint sparse queries reuse internal buffers cleanly.
+/// let first = solver.prize_collecting_tree_sparse(&[(0, 4.0), (1, 4.0)], None, Pruning::Strong)?;
+/// assert_eq!(first.node_indices(), &[0, 1]);
+/// assert_eq!(first.objective(), 1.0);
+///
+/// let second = solver.prize_collecting_tree_sparse(&[(3, 5.0), (4, 5.0)], None, Pruning::Strong)?;
+/// assert_eq!(second.node_indices(), &[3, 4]);
+/// assert_eq!(second.objective(), 1.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct Solver {
     graph: Arc<Graph>,
@@ -78,12 +113,24 @@ impl Solver {
         }
     }
 
+    /// Returns a reference to the bound [`Graph`].
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
 
+    /// Returns the shared [`Arc<Graph>`] bound to this solver.
     pub fn graph_arc(&self) -> &Arc<Graph> {
         &self.graph
+    }
+
+    fn ensure_growth_workspace<'a>(
+        graph: &Graph,
+        slot: &'a mut Option<Box<GrowthWorkspace>>,
+    ) -> Result<&'a mut GrowthWorkspace, SolveError> {
+        if slot.is_none() {
+            *slot = Some(Box::new(GrowthWorkspace::try_new(graph)?));
+        }
+        Ok(slot.as_mut().expect("growth workspace initialized"))
     }
 
     /// Solves a prize-collecting Steiner tree problem with a dense prize slice.
@@ -93,11 +140,13 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let graph = &self.graph;
-        let ws = self
-            .growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
-        ws.solve_dense(graph, prizes, Constraint::Tree { required_node }, pruning)
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
+        ws.solve_dense(
+            &self.graph,
+            prizes,
+            Constraint::Tree { required_node },
+            pruning,
+        )
     }
 
     /// Solves a prize-collecting Steiner tree problem with sparse `(node_index, prize)` entries.
@@ -110,11 +159,13 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let graph = &self.graph;
-        let ws = self
-            .growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
-        ws.solve_sparse(graph, prizes, Constraint::Tree { required_node }, pruning)
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
+        ws.solve_sparse(
+            &self.graph,
+            prizes,
+            Constraint::Tree { required_node },
+            pruning,
+        )
     }
 
     /// Solves a prize-collecting Steiner forest problem with a dense prize slice.
@@ -124,11 +175,13 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let graph = &self.graph;
-        let ws = self
-            .growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
-        ws.solve_dense(graph, prizes, Constraint::Forest { num_trees }, pruning)
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
+        ws.solve_dense(
+            &self.graph,
+            prizes,
+            Constraint::Forest { num_trees },
+            pruning,
+        )
     }
 
     /// Solves a prize-collecting Steiner forest problem with sparse `(node_index, prize)` entries.
@@ -138,11 +191,13 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let graph = &self.graph;
-        let ws = self
-            .growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
-        ws.solve_sparse(graph, prizes, Constraint::Forest { num_trees }, pruning)
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
+        ws.solve_sparse(
+            &self.graph,
+            prizes,
+            Constraint::Forest { num_trees },
+            pruning,
+        )
     }
 
     pub(crate) fn prize_collecting_tree_sparse_slices(
@@ -152,12 +207,9 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let graph = &self.graph;
-        let ws = self
-            .growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
         ws.solve_sparse_slices(
-            graph,
+            &self.graph,
             nodes,
             prizes,
             Constraint::Tree { required_node },
@@ -172,12 +224,9 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let graph = &self.graph;
-        let ws = self
-            .growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
         ws.solve_sparse_slices(
-            graph,
+            &self.graph,
             nodes,
             prizes,
             Constraint::Forest { num_trees },
@@ -262,9 +311,8 @@ impl Solver {
 
     #[cfg(test)]
     pub(crate) fn force_generation_near_wrap(&mut self) {
-        let graph = &self.graph;
-        self.growth
-            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)))
+        Self::ensure_growth_workspace(&self.graph, &mut self.growth)
+            .expect("test graph fits workspace capacity")
             .force_generation_near_wrap();
     }
 }
@@ -283,6 +331,20 @@ pub fn solve(problem: &Problem, pruning: Pruning) -> Result<Solution, SolveError
 
 /// Solves the prize-collecting Steiner tree problem with adaptive GW growth
 /// followed by strong pruning.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use steinerx::{Graph, prize_collecting_tree};
+///
+/// let graph = Arc::new(Graph::new(3, vec![[0, 1], [1, 2]], vec![1.0, 4.0])?);
+/// let sol = prize_collecting_tree(graph, vec![5.0, 5.0, 1.0], None)?;
+/// assert_eq!(sol.node_indices(), &[0, 1]);
+/// assert_eq!(sol.edge_indices(), &[0]);
+/// assert_eq!(sol.objective(), 2.0); // edge (0, 1) cost 1.0 + omitted prize 1.0
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn prize_collecting_tree(
     graph: Arc<Graph>,
     prizes: Vec<f64>,
@@ -294,6 +356,21 @@ pub fn prize_collecting_tree(
 
 /// Solves the prize-collecting Steiner forest problem for exactly `num_trees`
 /// components with adaptive GW growth followed by strong pruning.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use steinerx::{Graph, prize_collecting_forest};
+///
+/// let graph = Arc::new(Graph::new(3, vec![[0, 1], [1, 2]], vec![1.0, 5.0])?);
+/// let sol = prize_collecting_forest(graph, vec![4.0, 4.0, 4.0], 2)?;
+/// assert_eq!(sol.num_components(), 2);
+/// assert_eq!(sol.node_indices(), &[0, 1, 2]);
+/// assert_eq!(sol.edge_indices(), &[0]);
+/// assert_eq!(sol.objective(), 1.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn prize_collecting_forest(
     graph: Arc<Graph>,
     prizes: Vec<f64>,
@@ -304,12 +381,18 @@ pub fn prize_collecting_forest(
 }
 
 /// Error returned by the high-level Steiner solvers.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum SolveError {
+    /// Invalid problem specification (prize values, constraints, or vertex indices).
     Problem(ProblemError),
+    /// Failure during adaptive Goemans–Williamson moat growth.
     Growth(GrowthError),
+    /// Failure during Goemans–Williamson or strong pruning.
     Prune(PruneError),
+    /// Failure while scoring the resulting forest objective.
     Score(ScoreError),
+    /// Failure during mandatory-terminal Steiner tree construction.
     SteinerTree(SteinerTreeError),
 }
 
@@ -394,5 +477,72 @@ mod tests {
         assert_eq!(gw.node_indices(), &[0, 1]);
         assert_eq!(gw.edge_indices(), &[0]);
         assert_eq!(gw.objective(), 3.0);
+    }
+
+    #[test]
+    fn consecutive_disjoint_workspace_queries_after_errors_match_fresh_solves() {
+        use super::{SolveError, Solver};
+        use crate::ProblemError;
+
+        let graph = Arc::new(
+            Graph::new(
+                6,
+                vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [0, 5]],
+                vec![1.0, 2.0, 1.5, 1.0, 2.5, 3.0],
+            )
+            .unwrap(),
+        );
+        let mut solver = Solver::new(Arc::clone(&graph));
+
+        // 1. Constraint error before prize error.
+        assert!(matches!(
+            solver.prize_collecting_tree(&[f64::NAN], Some(99), Pruning::Strong),
+            Err(SolveError::Problem(ProblemError::RequiredNodeOutOfRange {
+                node: 99,
+                num_nodes: 6
+            }))
+        ));
+        // 2. Sparse out-of-range node before invalid prize.
+        assert!(matches!(
+            solver.prize_collecting_tree_sparse(&[(99, -1.0)], None, Pruning::Strong),
+            Err(SolveError::Problem(ProblemError::PrizeNodeOutOfRange {
+                node_index: 99,
+                num_nodes: 6
+            }))
+        ));
+        // 3. Sparse duplicate node after valid entry.
+        assert!(matches!(
+            solver.prize_collecting_tree_sparse(&[(1, 5.0), (1, 2.0)], None, Pruning::Strong),
+            Err(SolveError::Problem(ProblemError::DuplicatePrizeNode {
+                node_index: 1
+            }))
+        ));
+
+        // 4. Consecutive disjoint valid queries (including zero-prize singletons) match fresh solves.
+        type SparseTreeQuery<'a> = (&'a [(usize, f64)], Option<usize>);
+        let queries: &[SparseTreeQuery<'_>] = &[
+            (&[(0, 5.0), (1, 4.0)], None),
+            (&[(4, 6.0), (5, 7.0)], None),
+            (&[], None),
+            (&[(2, -0.0)], Some(2)),
+            (&[(3, 10.0)], Some(0)),
+        ];
+        for &(sparse, req) in queries {
+            let mut dense = vec![0.0; 6];
+            for &(u, p) in sparse {
+                dense[u] = if p == 0.0 { 0.0 } else { p };
+            }
+            let reused = solver
+                .prize_collecting_tree_sparse(sparse, req, Pruning::Strong)
+                .unwrap();
+            let fresh = solve(
+                &Problem::tree(Arc::clone(&graph), dense, req).unwrap(),
+                Pruning::Strong,
+            )
+            .unwrap();
+            assert_eq!(reused.node_indices(), fresh.node_indices());
+            assert_eq!(reused.edge_indices(), fresh.edge_indices());
+            assert_eq!(reused.objective().to_bits(), fresh.objective().to_bits());
+        }
     }
 }

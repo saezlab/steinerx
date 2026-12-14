@@ -135,10 +135,38 @@ impl IncidentParts {
     }
 }
 
-/// A weighted undirected graph with dense vertex IDs.
+/// A weighted undirected graph with dense vertex IDs `0..num_nodes`.
 ///
-/// An edge's ID is its position in the input arrays. The explicit vertex count
-/// includes isolated vertices. Parallel edges and self-loops retain their IDs.
+/// # Behavioral Contracts
+///
+/// - **Vertex & edge IDs**: Vertices are densely indexed `0..num_nodes`
+///   (including isolated vertices). Each edge's stable ID is its `0..num_edges`
+///   position in the input `endpoints` and `edge_costs` vectors.
+/// - **Parallel edges & self-loops**: Parallel edges and self-loops are
+///   accepted and retain their distinct original edge IDs. Self-loops are
+///   ignored during shortest-path and moat-growth incidence traversal.
+/// - **Edge costs**: Every edge cost must be finite and nonnegative (`>= 0.0`).
+///   Negative zero (`-0.0`) is canonicalized to `+0.0`.
+/// - **Instance identity**: Workspaces, forests, and problems validate graph
+///   membership by [`std::sync::Arc::ptr_eq`] on the shared `Arc<Graph>`
+///   instance rather than structural equality.
+///
+/// # Examples
+///
+/// ```
+/// use steinerx::Graph;
+///
+/// let graph = Graph::new(
+///     4,
+///     vec![[0, 1], [1, 2], [0, 1], [3, 3]],
+///     vec![2.5, 1.0, 0.5, 0.0],
+/// )?;
+/// assert_eq!(graph.num_nodes(), 4);
+/// assert_eq!(graph.num_edges(), 4);
+/// assert_eq!(graph.endpoints()[2], [0, 1]);
+/// assert_eq!(graph.edge_costs()[2], 0.5);
+/// # Ok::<(), steinerx::GraphError>(())
+/// ```
 #[derive(Debug)]
 pub struct Graph {
     num_nodes: usize,
@@ -190,18 +218,22 @@ impl Graph {
         })
     }
 
+    /// Returns the number of vertices (`0..num_nodes`), including isolated vertices.
     pub fn num_nodes(&self) -> usize {
         self.num_nodes
     }
 
+    /// Returns the number of edges (`0..num_edges`), including parallel edges and self-loops.
     pub fn num_edges(&self) -> usize {
         self.endpoints.len()
     }
 
+    /// Returns the undirected `[u, v]` endpoint pairs indexed by original edge ID.
     pub fn endpoints(&self) -> &[[usize; 2]] {
         &self.endpoints
     }
 
+    /// Returns the finite, nonnegative edge costs indexed by original edge ID.
     pub fn edge_costs(&self) -> &[f64] {
         &self.edge_costs
     }
@@ -252,20 +284,31 @@ impl Graph {
     }
 }
 
-/// Invalid input to the graph constructor.
+/// Invalid input to [`Graph::new`].
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum GraphError {
+    /// `endpoints` and `edge_costs` had different lengths.
     LengthMismatch {
+        /// Number of endpoint pairs supplied.
         num_edges: usize,
+        /// Number of edge costs supplied.
         num_costs: usize,
     },
+    /// An edge referenced a vertex ID outside `0..num_nodes`.
     EndpointOutOfRange {
+        /// Original index of the invalid edge.
         edge_index: usize,
+        /// Out-of-range vertex ID.
         endpoint: usize,
+        /// Total number of vertices in the graph.
         num_nodes: usize,
     },
+    /// An edge cost was negative, `NaN`, or infinite.
     InvalidCost {
+        /// Original index of the edge with an invalid cost.
         edge_index: usize,
+        /// Invalid edge cost value.
         cost: f64,
     },
 }

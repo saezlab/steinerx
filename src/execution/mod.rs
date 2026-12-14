@@ -2,4 +2,6 @@
 
 mod batch;
 
-pub(crate) use batch::{BatchExecutor, SparseBatch, SparseBatchError};
+pub(crate) use batch::{
+    BatchExecutor, BatchRunError, SparseBatch, SparseBatchError, validate_csr_offsets,
+};

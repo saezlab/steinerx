@@ -21,6 +21,23 @@ pub(crate) struct SparsePool<T> {
 }
 
 impl<T> SparsePool<T> {
+    /// Maximum number of entries representable with 32-bit slot indices (`0..u32::MAX`).
+    pub(crate) const MAX_LEN: usize = u32::MAX as usize;
+
+    #[inline]
+    pub(crate) const fn check_capacity(len: usize) -> bool {
+        len <= Self::MAX_LEN
+    }
+
+    #[inline]
+    pub(crate) const fn checked_slot(slot: usize) -> Option<u32> {
+        if slot < Self::MAX_LEN {
+            Some(slot as u32)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn new(len: usize) -> Self {
         Self {
             index: vec![0u64; len],
@@ -70,13 +87,6 @@ impl<T> SparsePool<T> {
         self.slot(id).map(|slot| &self.entries[slot])
     }
 
-    #[inline(always)]
-    #[allow(dead_code)]
-    pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut T> {
-        let slot = self.slot(id)?;
-        Some(&mut self.entries[slot])
-    }
-
     /// Returns a reference to an entry already materialized in the current generation.
     #[inline(always)]
     pub(crate) fn get_stamped(&self, id: usize) -> &T {
@@ -102,9 +112,9 @@ impl<T> SparsePool<T> {
             slot
         } else {
             let slot = self.entries.len();
-            assert!(slot < u32::MAX as usize, "sparse pool exceeds u32::MAX");
+            let slot_u32 = Self::checked_slot(slot).expect("sparse pool exceeds u32::MAX");
             self.entries.push(value);
-            self.index[id] = pack_index(self.generation, slot as u32);
+            self.index[id] = pack_index(self.generation, slot_u32);
             slot
         }
     }
@@ -116,9 +126,9 @@ impl<T> SparsePool<T> {
             (raw & SLOT_MASK) as usize
         } else {
             let s = self.entries.len();
-            assert!(s < u32::MAX as usize, "sparse pool exceeds u32::MAX");
+            let slot_u32 = Self::checked_slot(s).expect("sparse pool exceeds u32::MAX");
             self.entries.push(f());
-            self.index[id] = pack_index(self.generation, s as u32);
+            self.index[id] = pack_index(self.generation, slot_u32);
             s
         };
         &mut self.entries[slot]
@@ -174,5 +184,22 @@ mod tests {
         assert!(!pool.contains(9));
         pool.insert(9, 99);
         assert_eq!(pool.get_stamped(9), &99);
+    }
+
+    #[test]
+    fn checked_capacity_and_slot_boundaries_match_u32_limits() {
+        let max_len = SparsePool::<u8>::MAX_LEN;
+        assert!(SparsePool::<u8>::check_capacity(0));
+        assert!(SparsePool::<u8>::check_capacity(max_len));
+        assert_eq!(SparsePool::<u8>::checked_slot(0), Some(0));
+        assert_eq!(
+            SparsePool::<u8>::checked_slot(max_len - 1),
+            Some(u32::MAX - 1)
+        );
+        assert_eq!(SparsePool::<u8>::checked_slot(max_len), None);
+        assert_eq!(SparsePool::<u8>::checked_slot(usize::MAX), None);
+        if max_len < usize::MAX {
+            assert!(!SparsePool::<u8>::check_capacity(max_len + 1));
+        }
     }
 }

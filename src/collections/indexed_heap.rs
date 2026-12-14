@@ -26,6 +26,23 @@ pub(crate) struct IndexedMinHeap {
 }
 
 impl IndexedMinHeap {
+    /// Maximum number of elements representable with 1-based `u32` positions.
+    pub(crate) const MAX_LEN: usize = u32::MAX as usize;
+
+    #[inline]
+    pub(crate) const fn check_capacity(max_items: usize) -> bool {
+        max_items <= Self::MAX_LEN
+    }
+
+    #[inline]
+    pub(crate) const fn checked_position(idx: usize) -> Option<u32> {
+        if idx < Self::MAX_LEN {
+            Some((idx + 1) as u32)
+        } else {
+            None
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self::with_capacities(capacity, capacity)
@@ -38,7 +55,7 @@ impl IndexedMinHeap {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.heap.is_empty()
@@ -86,16 +103,13 @@ impl IndexedMinHeap {
         }
         debug_assert_eq!(self.positions[id], ABSENT, "id {id} already in heap");
         let idx = self.heap.len();
-        assert!(
-            idx < u32::MAX as usize,
-            "indexed heap capacity exceeds u32::MAX - 1"
-        );
+        let pos = Self::checked_position(idx).expect("indexed heap capacity exceeds u32::MAX");
         self.heap.push((value, id));
-        self.positions[id] = (idx + 1) as u32;
+        self.positions[id] = pos;
         self.sift_up(idx);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn decrease_key(&mut self, new_value: f64, id: usize) {
         debug_assert!(!new_value.is_nan());
         let pos = self.positions[id];
@@ -111,7 +125,7 @@ impl IndexedMinHeap {
 
     /// Inserts `(value, id)` if absent, or decreases its key if `value` is
     /// strictly smaller than the current key. Returns `true` if inserted or improved.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn push_or_decrease_key(&mut self, value: f64, id: usize) -> bool {
         debug_assert!(!value.is_nan());
         if id < self.positions.len() {
@@ -257,5 +271,22 @@ mod tests {
         assert_eq!(heap.pop_min(), Some((1.5, 2)));
         assert_eq!(heap.pop_min(), Some((3.0, 0)));
         assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn checked_capacity_and_position_boundaries_match_u32_limits() {
+        let max_len = IndexedMinHeap::MAX_LEN;
+        assert!(IndexedMinHeap::check_capacity(0));
+        assert!(IndexedMinHeap::check_capacity(max_len));
+        assert_eq!(IndexedMinHeap::checked_position(0), Some(1));
+        assert_eq!(
+            IndexedMinHeap::checked_position(max_len - 1),
+            Some(u32::MAX)
+        );
+        assert_eq!(IndexedMinHeap::checked_position(max_len), None);
+        assert_eq!(IndexedMinHeap::checked_position(usize::MAX), None);
+        if max_len < usize::MAX {
+            assert!(!IndexedMinHeap::check_capacity(max_len + 1));
+        }
     }
 }
