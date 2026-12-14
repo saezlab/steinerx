@@ -5,7 +5,8 @@ use std::{
     time::Instant,
 };
 
-use steinerx::{Forest, Graph, Problem, score, strong_prune};
+use steinerx::experimental::{Problem, score, strong_prune};
+use steinerx::{Forest, Graph};
 
 const GRAPH_NODES: usize = 65_536;
 const WARMUPS: usize = 5;

@@ -6,7 +6,8 @@ use std::{
     time::Instant,
 };
 
-use steinerx::{Forest, Graph, Problem, Pruning, Solver, solve};
+use steinerx::experimental::{Problem, solve};
+use steinerx::{Forest, Graph, Pruning, Solver};
 
 fn parse_pruning(s: &str) -> Option<Pruning> {
     match s {
@@ -23,11 +24,15 @@ fn pruning_as_str(pruning: Pruning) -> &'static str {
     }
 }
 
-#[cfg(all(unix, target_pointer_width = "64"))]
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux")
+))]
 fn get_peak_rss_kb() -> i64 {
     #[repr(C)]
     struct RusageBuf {
-        // ru_utime (16B) + ru_stime (16B) + ru_maxrss (8B at offset 32) + padding
+        // Validated 64-bit macOS / Linux `struct rusage` layout:
+        // ru_utime (16B) + ru_stime (16B) + ru_maxrss (8B at offset 32) + padding.
         words: [i64; 32],
     }
 
@@ -49,7 +54,10 @@ fn get_peak_rss_kb() -> i64 {
     }
 }
 
-#[cfg(not(all(unix, target_pointer_width = "64")))]
+#[cfg(not(all(
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux")
+)))]
 fn get_peak_rss_kb() -> i64 {
     -1
 }
@@ -116,8 +124,9 @@ fn read_f64_vec_le<R: Read>(reader: &mut R, len: usize) -> Vec<f64> {
         reader
             .read_exact(slice)
             .expect("unexpected EOF reading f64 array");
-        for chunk in slice.as_chunks::<8>().0 {
-            out.push(f64::from_le_bytes(*chunk));
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        for chunk in slice.chunks_exact(8) {
+            out.push(f64::from_le_bytes(chunk.try_into().unwrap()));
         }
         remaining -= count;
     }
@@ -156,7 +165,8 @@ fn read_case_binary<R: Read>(reader: &mut R) -> WorkloadCase {
         reader
             .read_exact(slice)
             .expect("unexpected EOF reading edges");
-        for chunk in slice.as_chunks::<8>().0 {
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        for chunk in slice.chunks_exact(8) {
             let u = u32::from_le_bytes(chunk[0..4].try_into().unwrap()) as usize;
             let v = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
             endpoints.push([u, v]);

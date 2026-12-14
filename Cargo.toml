@@ -6,9 +6,30 @@ resolver = "2"
 name = "steinerx"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.85"
 license = "MIT"
-description = "Graph construction routines for use inside other algorithms"
+description = "Fast Steiner tree, prize-collecting Steiner tree/forest, and multi-source shortest-path routines"
+readme = "README.md"
+repository = "https://github.com/saezlab/steinerx"
+keywords = ["steiner-tree", "pcst", "pcsf", "graph", "shortest-path"]
+categories = ["algorithms", "science"]
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/NOTICE",
+    "/src/**",
+    "/benches/**",
+    "/tests/*.rs",
+]
+
+[features]
+default = []
+petgraph = ["dep:petgraph"]
+bench-internals = []
+
+[dependencies]
+petgraph = { version = "0.8", optional = true, default-features = false, features = ["stable_graph"] }
 
 [[bench]]
 name = "strong_prune"
@@ -24,3 +45,4 @@ test = false
 name = "localized_mehlhorn"
 harness = false
 test = false
+required-features = ["bench-internals"]

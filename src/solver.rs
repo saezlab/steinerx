@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc};
 
+#[cfg(any(test, feature = "bench-internals"))]
 use crate::steiner_tree::SteinerTreeStats;
 use crate::{
     Constraint, Forest, Graph, GrowthError, MultiSourceDistances, Problem, ProblemError,
@@ -261,6 +262,7 @@ impl Solver {
     /// counters (`settled_vertices`, `scanned_edges`) alongside the solution.
     ///
     /// Intended for benchmarks and diagnostics; adds no overhead to [`Solver::steiner_tree`].
+    #[cfg(any(test, feature = "bench-internals"))]
     #[doc(hidden)]
     pub fn steiner_tree_with_stats(
         &mut self,
