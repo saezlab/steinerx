@@ -16,9 +16,18 @@ networkx = ">=3.0"
 matplotlib-base = ">=3.8"
 scipy = ">=1.12"
 
+[feature.examples.dependencies]
+jupyterlab = ">=4.0"
+ipykernel = ">=6.29"
+nbconvert = ">=7.16"
+
+[feature.examples.pypi-dependencies]
+easydot = { version = ">=0.4", extras = ["pydot", "wasm"] }
+
 [environments]
 default = { solve-group = "default" }
 bench = { features = ["bench"], solve-group = "default" }
+examples = { features = ["examples"], solve-group = "default" }
 
 [tasks]
 test-rust = "cargo test -p steinerx --lib"
@@ -29,6 +38,8 @@ clippy = "cargo clippy -p steinerx --all-targets"
 develop = "maturin develop --release"
 build-wheel = "maturin build --release"
 test-py = { cmd = "pytest", depends-on = ["develop"] }
+lab = { cmd = "jupyter lab examples/", depends-on = ["develop"] }
+run-examples = { cmd = "jupyter nbconvert --to notebook --execute --inplace examples/quickstart.ipynb", depends-on = ["develop"] }
 bench-full = "python benchmarks/compare_full_solve.py --pruning both"
 verify-parity = "python benchmarks/verify_parity.py"
 bench-scalability = { cmd = "python benchmarks/run_scalability.py", depends-on = ["develop"] }

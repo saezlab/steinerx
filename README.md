@@ -176,6 +176,8 @@ sol = prize_collecting_tree(graph, prizes={"A": 4.0, "C": 5.0})
 sub = sol.to_networkx(G)  # subgraph of G with original attributes
 ```
 
+For a full visual walkthrough with NetworkX and [`easydot`](https://pypi.org/project/easydot/) (plotting trees, forests, Mehlhorn Steiner trees, and Voronoi regions), see [`examples/quickstart.ipynb`](examples/quickstart.ipynb).
+
 ### Migrating from `pcst_fast`
 
 ```python
@@ -287,6 +289,7 @@ pixi run test-py        # Build extension and run pytest
 pixi run fmt-check      # cargo fmt check
 pixi run clippy         # cargo clippy lints
 pixi run build-wheel    # Build release wheel with maturin
+pixi run -e examples lab  # Launch JupyterLab for examples/quickstart.ipynb
 ```
 
 Without Pixi (requires Rust 1.88+, Python 3.11+, `maturin`, `numpy`, `pytest`, and `networkx` for NetworkX tests):

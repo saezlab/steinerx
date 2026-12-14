@@ -38,6 +38,7 @@ exclude = [
     "pixi.lock",
     "private/**",
     "benchmarks/**",
+    "examples/**",
     "assets/**",
     ".github/**",
     "**/.DS_Store",
