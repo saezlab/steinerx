@@ -7,7 +7,7 @@ Fast Prize-Collecting Steiner Trees and Forests for Python, backed by Rust.
 [![NumPy 1.24+ | 2.x](https://img.shields.io/badge/numpy-1.24%2B%20%7C%202.x-013243?logo=numpy&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-SteinerX is a fast, memory-efficient Rust implementation of the adaptive Goemans–Williamson algorithm (as in [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)), with ergonomic Python bindings and a standalone Rust core crate.
+SteinerX is a fast, memory-efficient Rust implementation of the adaptive Goemans–Williamson algorithm (as in [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)), with ergonomic Python bindings and a standalone Rust core crate. It is developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
 
 Compared to `pcst_fast`, SteinerX:
 
@@ -239,10 +239,45 @@ maturin develop --release
 pytest
 ```
 
-## License, Attribution & Citation
+## Citation & License
 
-SteinerX is developed as part of the Open Targets NetworkCommons project. Its growth and pruning routines are adapted from Ludwig Schmidt’s MIT-licensed [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast), which also serves as the benchmark baseline.
+SteinerX is developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`). Its growth and pruning routines are adapted from Ludwig Schmidt’s MIT-licensed [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast), which also serves as the benchmark baseline.
 
 Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for full attribution.
 
-If you use SteinerX in academic work, please cite the underlying algorithm papers ([Hegde, Indyk, & Schmidt, 2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf); [Goemans & Williamson, 1995](https://doi.org/10.1137/S0097539793242618)) and link to this repository.
+If you use SteinerX in academic work, please cite both this repository and the original `pcst_fast` papers:
+
+```bibtex
+@software{steinerx,
+  title        = {SteinerX: Fast Prize-Collecting Steiner Trees and Forests in Rust and Python},
+  author       = {Rodriguez-Mier, Pablo},
+  organization = {EMBL-EBI},
+  note         = {Open Targets NetworkCommons (OTAR3096)},
+  year         = {2026},
+  url          = {https://github.com/saezlab/steinerx}
+}
+
+@inproceedings{hegde2015nearly,
+  title     = {A Nearly-Linear Time Framework for Graph-Structured Sparsity},
+  author    = {Hegde, Chinmay and Indyk, Piotr and Schmidt, Ludwig},
+  booktitle = {Proceedings of the 32nd International Conference on Machine Learning (ICML)},
+  pages     = {928--937},
+  year      = {2015},
+  volume    = {37},
+  series    = {Proceedings of Machine Learning Research},
+  publisher = {PMLR},
+  url       = {https://proceedings.mlr.press/v37/hegde15.html}
+}
+
+@inproceedings{hegde2014fast,
+  title     = {A Fast, Adaptive Variant of the Goemans-Williamson Scheme for the Prize-Collecting Steiner Tree Problem},
+  author    = {Hegde, Chinmay and Indyk, Piotr and Schmidt, Ludwig},
+  booktitle = {Workshop of the 11th DIMACS Implementation Challenge: Steiner Tree Problems},
+  year      = {2014},
+  url       = {https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf}
+}
+```
+
+---
+
+*Developed with assistance from Gemini 4 (accessed via Google's Gemini for Science program) and ChatGPT Astra 6.3.*
