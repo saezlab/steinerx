@@ -13,6 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from _stats import P95_METHOD, nearest_rank_percentile
 from compare_full_solve import (
     PROJECT_DIR,
     WORKLOAD_SPECS,
@@ -33,8 +34,7 @@ def peak_rss_kb():
 
 
 def p95(values):
-    ordered = sorted(values)
-    return ordered[math.ceil(0.95 * len(ordered)) - 1]
+    return nearest_rank_percentile(values, 95.0)
 
 
 def solve_steinerx(steinerx, exp, graph, prizes, required_node, num_trees, pruning):
@@ -336,6 +336,7 @@ def main():
         "host": platform.platform(),
         "comparison_mode": comparison_mode,
         "pcst_fast_commit": REFERENCE_COMMIT,
+        "p95_method": P95_METHOD,
     }
     if fallback_reason is not None:
         metadata["fallback_reason"] = fallback_reason

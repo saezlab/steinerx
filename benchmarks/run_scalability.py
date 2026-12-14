@@ -50,6 +50,12 @@ from generators import (
     read_binary_fixture,
     write_binary_fixture,
 )
+from _stats import (
+    P95_METHOD,
+    QUARTILE_METHOD,
+    interpolated_percentile,
+    nearest_rank_percentile,
+)
 from run_reference import COMPILER_FLAGS, REFERENCE_COMMIT, checked_reference
 
 EXACT_REL_TOL = 1e-9
@@ -72,17 +78,12 @@ def _peak_rss_kb() -> int:
     return int(raw)
 
 
-def _percentile(values: list[float], pct: float) -> float:
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return float(ordered[0])
-    pos = (pct / 100.0) * (len(ordered) - 1)
-    lo = math.floor(pos)
-    hi = math.ceil(pos)
-    if lo == hi:
-        return float(ordered[lo])
-    frac = pos - lo
-    return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
+def _p95(values: list[float]) -> float:
+    return nearest_rank_percentile(values, 95.0)
+
+
+def _quartile(values: list[float], pct: float) -> float:
+    return interpolated_percentile(values, pct)
 
 
 def _warmups_and_samples(num_nodes: int, preset: str) -> tuple[int, int]:
@@ -300,7 +301,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             "cold_median_ns": cold_ns,
             "batch_end_to_end_ns": batch_end_to_end_ns,
             "median_ns": float(statistics.median(timings)),
-            "p95_ns": _percentile(timings, 95.0),
+            "p95_ns": _p95(timings),
             "total_solve_ns": float(total_ns),
             "repeated_throughput_qps": (samples * 1e9 / total_ns) if total_ns > 0 else 0.0,
             "peak_rss_kb": _peak_rss_kb(),
@@ -419,7 +420,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             "cold_median_ns": cold_ns,
             "batch_end_to_end_ns": batch_end_to_end_ns,
             "median_ns": float(statistics.median(timings)),
-            "p95_ns": _percentile(timings, 95.0),
+            "p95_ns": _p95(timings),
             "total_solve_ns": float(total_ns),
             "repeated_throughput_qps": (samples * 1e9 / total_ns) if total_ns > 0 else 0.0,
             "peak_rss_kb": _peak_rss_kb(),
@@ -496,7 +497,7 @@ def _run_python_worker(fixture_path: Path, backend: str, measure_prep: bool) -> 
             "cold_median_ns": med,
             "batch_end_to_end_ns": float(total_ns),
             "median_ns": med,
-            "p95_ns": _percentile(timings, 95.0),
+            "p95_ns": _p95(timings),
             "total_solve_ns": float(total_ns),
             "repeated_throughput_qps": (samples * 1e9 / total_ns) if total_ns > 0 else 0.0,
             "peak_rss_kb": _peak_rss_kb(),
@@ -933,15 +934,15 @@ def _aggregate_summary(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "backend": backend,
             "runs": len(items),
             "median_ns": med_ns,
-            "q25_ns": _percentile(med_list, 25.0),
-            "q75_ns": _percentile(med_list, 75.0),
+            "q25_ns": _quartile(med_list, 25.0),
+            "q75_ns": _quartile(med_list, 75.0),
             "graph_prep_median_ns": float(statistics.median(prep_list)),
             "first_solve_median_ns": float(statistics.median(first_list)),
             "cold_median_ns": float(statistics.median(cold_list)),
             "batch_end_to_end_median_ns": float(statistics.median(batch_list)),
             "cumulative_median_ns": cum_ns,
-            "cumulative_q25_ns": _percentile(cum_list, 25.0),
-            "cumulative_q75_ns": _percentile(cum_list, 75.0),
+            "cumulative_q25_ns": _quartile(cum_list, 25.0),
+            "cumulative_q75_ns": _quartile(cum_list, 75.0),
             "peak_rss_kb_median": float(statistics.median(rss_list)),
             "peak_rss_kb_max": max(rss_list),
             "speedup_vs_cpp": (ref_med_ns / med_ns) if med_ns > 0 and math.isfinite(ref_med_ns) else None,
@@ -1195,6 +1196,8 @@ def main() -> None:
         "total_records": len(records),
         "parity_failures": parity_failures,
         "all_parity_passed": len(parity_failures) == 0,
+        "p95_method": P95_METHOD,
+        "quartile_method": QUARTILE_METHOD,
     }
 
     (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")

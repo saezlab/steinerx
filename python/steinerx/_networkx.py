@@ -24,6 +24,35 @@ def _same_node_label(a: Any, b: Any) -> bool:
     return a is b or bool(a == b)
 
 
+def _validate_undirected_nx_graph(nx: Any, graph: Any) -> None:
+    if not isinstance(graph, nx.Graph):
+        raise TypeError(
+            f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
+        )
+    if graph.is_directed():
+        raise TypeError(
+            "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
+        )
+
+
+def _resolve_edge_cost(
+    edge_id: Tuple[Any, ...],
+    data: Any,
+    weight: Optional[str],
+    fallback_cost: Optional[float],
+) -> Any:
+    if weight is None:
+        return fallback_cost
+    cost = data.get(weight, _MISSING)
+    if cost is _MISSING:
+        if fallback_cost is None:
+            raise KeyError(
+                f"edge {edge_id!r} is missing weight attribute {weight!r}"
+            )
+        return fallback_cost
+    return cost
+
+
 def from_networkx(
     graph_cls: Any,
     graph: Any,
@@ -33,14 +62,7 @@ def from_networkx(
 ) -> Any:
     """Build a SteinerX ``Graph`` from an undirected NetworkX ``Graph`` or ``MultiGraph``."""
     nx = _import_networkx()
-    if not isinstance(graph, nx.Graph):
-        raise TypeError(
-            f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
-        )
-    if graph.is_directed():
-        raise TypeError(
-            "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
-        )
+    _validate_undirected_nx_graph(nx, graph)
     if weight is None and default_cost is None:
         raise ValueError("default_cost cannot be None when weight is None")
     fallback_cost = (
@@ -53,35 +75,19 @@ def from_networkx(
     source_ids: list[Tuple[Any, ...]] = []
 
     if graph.is_multigraph():
-        for u, v, key, data in graph.edges(keys=True, data=True):
-            edge_id = (u, v, key)
-            if weight is None:
-                cost = fallback_cost
-            else:
-                cost = data.get(weight, _MISSING)
-                if cost is _MISSING:
-                    if fallback_cost is None:
-                        raise KeyError(
-                            f"edge {edge_id!r} is missing weight attribute {weight!r}"
-                        )
-                    cost = fallback_cost
-            edge_triples.append((u, v, cost))
-            source_ids.append(edge_id)
+        edge_iter = (
+            (u, v, (u, v, key), data)
+            for u, v, key, data in graph.edges(keys=True, data=True)
+        )
     else:
-        for u, v, data in graph.edges(data=True):
-            edge_id = (u, v)
-            if weight is None:
-                cost = fallback_cost
-            else:
-                cost = data.get(weight, _MISSING)
-                if cost is _MISSING:
-                    if fallback_cost is None:
-                        raise KeyError(
-                            f"edge {edge_id!r} is missing weight attribute {weight!r}"
-                        )
-                    cost = fallback_cost
-            edge_triples.append((u, v, cost))
-            source_ids.append(edge_id)
+        edge_iter = (
+            (u, v, (u, v), data) for u, v, data in graph.edges(data=True)
+        )
+
+    for u, v, edge_id, data in edge_iter:
+        cost = _resolve_edge_cost(edge_id, data, weight, fallback_cost)
+        edge_triples.append((u, v, cost))
+        source_ids.append(edge_id)
 
     return graph_cls.from_edges(
         edge_triples,
@@ -109,14 +115,7 @@ def to_networkx(
                 out.edges[u, v][weight] = cost
         return out
 
-    if not isinstance(graph, nx.Graph):
-        raise TypeError(
-            f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
-        )
-    if graph.is_directed():
-        raise TypeError(
-            "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
-        )
+    _validate_undirected_nx_graph(nx, graph)
 
     out = graph.__class__()
     out.graph.update(graph.graph)

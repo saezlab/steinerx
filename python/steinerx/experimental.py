@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Optional, Union
 
-from steinerx import Forest, Graph, _coerce_nonneg_int, _core
+from steinerx import _core
+from steinerx._graph import Graph
+from steinerx._results import Forest
+from steinerx._validation import _coerce_nonneg_int
 
 __all__ = [
     "GrowthResult",

@@ -110,13 +110,12 @@ def from_rustworkx(
         edge_triples.append((u, v, cost))
         source_ids.append(rx_edge_idx)
 
-    built = graph_cls.from_edges(
+    return graph_cls._from_edges(
         edge_triples,
         nodes=rx_node_indices,
         source_edge_ids=source_ids,
+        strict_int_labels=True,
     )
-    built._strict_int_labels = True
-    return built
 
 
 def to_rustworkx(
