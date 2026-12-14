@@ -4,6 +4,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ipynb_checkpoints/
 python/steinerx/_core*.so
 python/steinerx/_core*.pyd
 dist/

@@ -1,38 +1,40 @@
-# AGENTS.md
+# Developing SteinerX
 
-SteinerX is an early experimental research library. Its API and internals are provisional. Treat the [technical design](private/design.md) and [API proposal](private/api.md) as working documents and update them when experiments change the design.
+Run commands from the SteinerX root, which has its own `pixi.toml`. Use the
+[README](README.md) for public examples and [Pixi tasks](pixi.toml) for build commands.
 
-## Development approach
+If dependency edits are in progress, use `pixi run --frozen <task>` to test
+against the existing lockfile without rewriting it.
 
-- Start with the simplest implementation that exercises the algorithm. Add abstractions or configuration when a concrete use case needs them. Make prototypes easy to replace.
-- Fail fast on invalid inputs, unsupported options, and violated assumptions. Report the specific error so the caller can fix it.
-- Break the API when it makes the library clearer or faster. Replace superseded interfaces outright, remove any old aliases or compatibility shims, and update in-tree callers and examples in the same change.
+## Where to start
 
-## Project goals
+- **Prize-collecting trees and forests** — Trace `src/solver.rs` through `src/growth/`, `src/forest/pruning.rs` and `src/score.rs`. Keep these stages callable independently. Growth regression tests live in `src/growth_tests.rs`.
+- **Mandatory terminals and distances** — Mehlhorn's algorithm in `src/steiner_tree.rs` and multi-source distances share `src/shortest_path/dijkstra.rs`. Test both callers after changing Dijkstra.
+- **Repeated and parallel queries** — See `src/solver.rs` for workspace reuse, `src/batch.rs` for the batch API and `src/execution/batch.rs` for scheduling. Share the immutable graph and keep scratch state per worker. Avoid full-graph clears on sparse queries.
+- **Python** — Start in `python/steinerx/__init__.py` for labels, arrays and optional NetworkX conversion. Follow `_core` into `crates/steinerx-py/src/lib.rs` for PyO3 bindings. Low-level stages live in `python/steinerx/experimental.py`.
 
-- Start with prize-collecting Steiner trees and forests. Use `pcst_fast` as the solver behavior and performance reference. Single-threaded parity is the first performance milestone.
-- Keep the solver usable as a component in other algorithms. Share immutable graph data and keep mutable state per solve when adding support for repeated or concurrent calls.
-- Keep growth, pruning, and scoring callable as separate native stages. Use those stages in both the high-level solvers and the experimental Python API.
+For API changes, check Rust re-exports in `src/lib.rs`, Python `__all__`, callers,
+tests and README examples. For intentional replacements, remove the superseded
+interface and migrate callers together.
 
-## Toolchain
+## Focused checks
 
-- SteinerX uses Pixi (`pixi.toml` and `pixi.lock`) to provide `rust`, `python`, `numpy`, `maturin`, and `pytest`. Commit `pixi.toml` and `pixi.lock`; never commit `.pixi/`.
-- Run development commands through Pixi tasks:
-  - `pixi run test-rust` (`cargo test -p steinerx --lib`)
-  - `pixi run test-rust-core` (compiles and runs the zero-dependency Rust core tests directly with `rustc`, useful in offline/sandboxed environments when workspace `crates/steinerx-py` dependencies are not cached)
-  - `pixi run develop` / `pixi run test-py` (builds the PyO3 extension with `maturin` and runs `pytest`)
-  - `pixi run fmt-check`, `pixi run clippy`, `pixi run verify-parity`, `pixi run bench-full`
-  - `pixi run -e bench bench-scalability --preset quick --plot` / `pixi run -e bench plot-scalability --latest` (optional `bench` environment with `matplotlib-base` and `scipy`)
+- **Rust** — Start with a test filter, e.g. `pixi run test-rust shortest_path`. Drop the filter for the full core suite. Keep the core dependency-free so `pixi run test-rust-core` can run directly with rustc without resolving PyO3.
+- **Python** — `pixi run test-py -k multi_source_distances` rebuilds the native extension before pytest. Drop `-k multi_source_distances` for the full suite. For Python-only iterations after the first build, use `pixi run pytest`. Add boundary tests in `tests/test_python_api.py`.
+- **Rust CI checks** — Run `pixi run fmt-check` and `pixi run 'cargo clippy -p steinerx --all-targets -- -D warnings'`. For release-only behavior use `pixi run test-rust --release`.
 
-## Validation and packaging
+Check feasibility, required vertices, component counts and objective on small
+graphs. For workspace changes, compare consecutive disjoint queries against
+fresh solves. For batch changes, compare serial and parallel results in input order.
 
-- Prioritize a small set of Rust tests for algorithmic correctness. Check feasibility, objective values, required vertices, and component counts. Use small instances with known results or exhaustive checks where practical, and account for ties when comparing against the reference.
-- Add Python tests for concrete correctness risks at the language boundary, such as array conversion or node and edge index mapping. Keep test assertions focused on behavior that matters to the computation.
-- Run benchmarks separately from correctness tests. Use optimized builds, record the workload and environment, and report timings without wall-clock assertions in tests.
-- For performance changes, measure single-solve latency, repeated-solve throughput, and memory as applicable. Measure Python input conversion separately from native solver time.
-- Before releasing, smoke-test installation and import from prebuilt wheels on the supported platforms.
+Use `pixi run verify-parity` for prize-collecting algorithm changes. It expects
+the sibling `../pcst_fast` checkout pinned in `benchmarks/run_reference.py`.
+Continuous cases check exact selections. Tied cases check feasibility and
+quality because several selections may be valid.
 
-## Attribution
+For performance work, choose a matching [benchmark](benchmarks/README.md).
+Measure optimized builds and separate setup, repeated solves and Python
+conversion. Keep timings out of correctness assertions.
 
-- Cite the relevant algorithm papers and credit `pcst_fast` as the upstream reference implementation.
-- If upstream code is copied or adapted, preserve its copyright and license notices and include the applicable notices in distributed source and binary packages.
+Credit algorithm sources and preserve applicable upstream notices when
+adapting code. Keep private notes and benchmark outputs out of distributions.
