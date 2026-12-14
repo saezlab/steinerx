@@ -111,6 +111,19 @@ pub fn multi_source_distances(
     })
 }
 
+/// Static-dispatch observer for incremental settled-to-settled Voronoi boundary
+/// discovery and early termination in [`DijkstraWorkspace::search_voronoi_early`].
+pub(crate) trait VoronoiEarlyObserver {
+    /// Invoked with `threshold = 2.0 * dist_u` before settling the next heap
+    /// vertex (and with `0.0` after expanding all sources). Return `true` to
+    /// stop exploration immediately.
+    fn on_threshold(&mut self, threshold: f64) -> bool;
+
+    /// Invoked once for each finite settled-to-settled edge crossing two
+    /// distinct Voronoi regions `(src_u, src_v)`.
+    fn on_settled_bridge(&mut self, weight: f64, edge_index: usize, src_u: usize, src_v: usize);
+}
+
 /// Result of a targeted bidirectional Voronoi search between two distinct terminals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TwoTerminalSearch {
@@ -437,6 +450,151 @@ impl DijkstraWorkspace {
         }
     }
 
+    /// Runs multi-source Voronoi Dijkstra from `unique_sources` (non-empty,
+    /// distinct, sorted ascending, in range) with incremental settled-to-settled
+    /// cross-Voronoi boundary discovery and observer-controlled early termination.
+    ///
+    /// - Expands all sources at distance `0.0` before entering the heap loop,
+    ///   then invokes `observer.on_threshold(0.0)`.
+    /// - Before settling each subsequent `(dist_u, u)`, invokes
+    ///   `observer.on_threshold(2.0 * dist_u)`. Because every undiscovered
+    ///   cross-Voronoi boundary edge has contracted weight `>= 2.0 * dist_u`,
+    ///   returning `true` stops exploration immediately once the caller's MST is
+    ///   provably complete.
+    /// - Returns `true` if any relaxation or boundary weight overflowed `f64`.
+    pub(crate) fn search_voronoi_early<O: VoronoiEarlyObserver>(
+        &mut self,
+        graph: &Graph,
+        unique_sources: &[usize],
+        observer: &mut O,
+    ) -> bool {
+        debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        debug_assert!(!unique_sources.is_empty());
+        debug_assert!(unique_sources.windows(2).all(|w| w[0] < w[1]));
+
+        self.distances.reset();
+        self.nearest_source.reset();
+        self.predecessor.reset();
+        self.settled.reset();
+        self.queue.clear();
+        self.settled_nodes.clear();
+
+        for &s in unique_sources {
+            self.distances.set(s, 0.0);
+            self.nearest_source.set(s, s);
+            self.settled.mark(s);
+            self.settled_nodes.push(s);
+        }
+
+        let mut saw_overflow = false;
+        for &s in unique_sources {
+            self.relax_voronoi_early_settled(graph, s, 0.0, s, true, &mut saw_overflow, observer);
+        }
+
+        if observer.on_threshold(0.0) {
+            return saw_overflow;
+        }
+
+        while let Some((dist_u, u)) = self.queue.pop_min() {
+            if observer.on_threshold(2.0 * dist_u) {
+                break;
+            }
+
+            self.settled.mark(u);
+            self.settled_nodes.push(u);
+
+            let src_u = self.nearest_source.get_or_default(u);
+            self.relax_voronoi_early_settled(
+                graph,
+                u,
+                dist_u,
+                src_u,
+                false,
+                &mut saw_overflow,
+                observer,
+            );
+        }
+
+        saw_overflow
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn relax_voronoi_early_settled<O: VoronoiEarlyObserver>(
+        &mut self,
+        graph: &Graph,
+        u: usize,
+        dist_u: f64,
+        src_u: usize,
+        is_initial_source: bool,
+        saw_overflow: &mut bool,
+        observer: &mut O,
+    ) {
+        let costs = graph.edge_costs();
+
+        graph.for_each_incident(u, |edge_index, v| {
+            if self.settled.contains(v) {
+                let src_v = self.nearest_source.get_or_default(v);
+                if src_v != src_u {
+                    // During the initial distance-0 batch all sources are pre-marked
+                    // settled; emit each direct terminal-terminal edge only once.
+                    if is_initial_source && u >= v {
+                        return;
+                    }
+                    let dist_v = self.distances.get_or_default(v);
+                    let (d_lo, d_hi) = if u < v {
+                        (dist_u, dist_v)
+                    } else {
+                        (dist_v, dist_u)
+                    };
+                    let mut weight = d_lo + costs[edge_index] + d_hi;
+                    if !weight.is_finite() {
+                        match sum_nonneg_f64_exact([d_lo, costs[edge_index], d_hi]) {
+                            Some(exact_w) => weight = exact_w,
+                            None => {
+                                *saw_overflow = true;
+                                return;
+                            }
+                        }
+                    }
+                    observer.on_settled_bridge(weight, edge_index, src_u, src_v);
+                }
+                return;
+            }
+
+            let cand = dist_u + costs[edge_index];
+            if !cand.is_finite() {
+                *saw_overflow = true;
+                return;
+            }
+
+            if let Some(&cur_dist) = self.distances.get(v) {
+                if cand < cur_dist {
+                    self.distances.set(v, cand);
+                    self.nearest_source.set(v, src_u);
+                    self.predecessor.set(v, (u, edge_index));
+                    self.queue.decrease_key(cand, v);
+                } else if cand == cur_dist {
+                    let cur_src = self.nearest_source.get_or_default(v);
+                    let better_tie = if src_u != cur_src {
+                        src_u < cur_src
+                    } else {
+                        edge_index < self.predecessor.get_or_default(v).1
+                    };
+                    if better_tie {
+                        self.nearest_source.set(v, src_u);
+                        self.predecessor.set(v, (u, edge_index));
+                    }
+                }
+            } else {
+                self.distances.set(v, cand);
+                self.nearest_source.set(v, src_u);
+                self.predecessor.set(v, (u, edge_index));
+                self.queue.insert(cand, v);
+            }
+        });
+    }
+
     #[inline]
     fn relax_two_terminal_settled(
         &mut self,
@@ -572,6 +730,7 @@ impl DijkstraWorkspace {
     }
 
     /// Returns whether any unsettled vertex was reached via an overflowing edge.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_unsettled_overflow(&self) -> bool {
         self.overflow_nodes
@@ -585,6 +744,7 @@ impl DijkstraWorkspace {
         self.settled.contains(node)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn distance(&self, node: usize) -> Option<f64> {
         if self.settled.contains(node) {
@@ -594,6 +754,7 @@ impl DijkstraWorkspace {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn nearest_source(&self, node: usize) -> Option<usize> {
         if self.settled.contains(node) {

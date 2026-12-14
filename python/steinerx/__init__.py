@@ -1031,11 +1031,13 @@ def steiner_tree(
     *,
     terminals: Iterable[Any],
 ) -> Solution:
-    """Compute a Mehlhorn 2-approximate Steiner tree spanning ``terminals``.
+    """Compute an early-terminating Mehlhorn 2-approximate Steiner tree spanning ``terminals``.
 
-    When there are exactly two distinct terminals, uses an exact bidirectional
-    shortest-path search; if multiple equal-cost optimal paths exist, selection
-    is deterministic and independent of terminal order.
+    Selection is deterministic and independent of terminal order. For two
+    distinct terminals the returned path has exact minimum cost (equal-cost
+    optimal ties may differ from a full traversal); for three or more terminals
+    positive-weight ties match full Mehlhorn, while zero-cost ties may stop
+    early once zero-cost connectivity is reached.
     """
     if not isinstance(graph, Graph):
         raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")

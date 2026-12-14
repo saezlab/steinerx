@@ -5,5 +5,5 @@
 
 mod dijkstra;
 
-pub(crate) use dijkstra::{DijkstraWorkspace, TwoTerminalSearch};
+pub(crate) use dijkstra::{DijkstraWorkspace, TwoTerminalSearch, VoronoiEarlyObserver};
 pub use dijkstra::{MultiSourceDistances, ShortestPathError, multi_source_distances};
