@@ -26,4 +26,6 @@ pub use shortest_path::{MultiSourceDistances, ShortestPathError, multi_source_di
 pub use solver::{
     Pruning, Solution, SolveError, Solver, prize_collecting_forest, prize_collecting_tree, solve,
 };
+#[doc(hidden)]
+pub use steiner_tree::SteinerTreeStats;
 pub use steiner_tree::{SteinerTreeError, steiner_tree};

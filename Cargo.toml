@@ -19,3 +19,8 @@ test = false
 name = "full_solve"
 harness = false
 test = false
+
+[[bench]]
+name = "localized_mehlhorn"
+harness = false
+test = false

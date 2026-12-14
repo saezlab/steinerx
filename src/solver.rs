@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use crate::{
     Constraint, Forest, Graph, GrowthError, MultiSourceDistances, Problem, ProblemError,
-    PruneError, ScoreError, ShortestPathError, SteinerTreeError, grow_moats,
+    PruneError, ScoreError, ShortestPathError, SteinerTreeError, SteinerTreeStats, grow_moats,
     growth::GrowthWorkspace, gw_prune, score, shortest_path::DijkstraWorkspace,
     steiner_tree::MehlhornScratch, strong_prune,
 };
@@ -185,7 +185,8 @@ impl Solver {
         )
     }
 
-    /// Solves a mandatory-terminal Steiner tree problem using Mehlhorn's algorithm,
+    /// Solves a mandatory-terminal Steiner tree problem using Mehlhorn's algorithm
+    /// (or an exact bidirectional shortest-path search for two distinct terminals),
     /// sharing the lazily initialized Dijkstra workspace with [`Solver::multi_source_distances`].
     pub fn steiner_tree(&mut self, terminals: &[usize]) -> Result<Solution, SteinerTreeError> {
         let graph = &self.graph;
@@ -196,6 +197,30 @@ impl Solver {
             .mehlhorn
             .get_or_insert_with(|| Box::new(MehlhornScratch::new(graph)));
         scratch.solve(graph, dijkstra, terminals)
+    }
+
+    /// Solves a mandatory-terminal Steiner tree problem and returns exploration
+    /// counters (`settled_vertices`, `scanned_edges`) alongside the solution.
+    ///
+    /// Intended for benchmarks and diagnostics; adds no overhead to [`Solver::steiner_tree`].
+    #[doc(hidden)]
+    pub fn steiner_tree_with_stats(
+        &mut self,
+        terminals: &[usize],
+    ) -> Result<(Solution, SteinerTreeStats), SteinerTreeError> {
+        let solution = self.steiner_tree(terminals)?;
+        let stats = self
+            .mehlhorn
+            .as_ref()
+            .zip(self.dijkstra.as_ref())
+            .map(|(scratch, dijkstra)| scratch.last_stats(&self.graph, dijkstra))
+            .unwrap_or(SteinerTreeStats {
+                settled_vertices: 0,
+                dijkstra_scanned_edges: 0,
+                boundary_scanned_edges: 0,
+                scanned_edges: 0,
+            });
+        Ok((solution, stats))
     }
 
     /// Computes multi-source shortest distances and Voronoi nearest-source labels

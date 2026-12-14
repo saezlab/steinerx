@@ -34,6 +34,16 @@ use crate::{
 /// inter-region boundary deduplication table ($\binom{256}{2} = 32{,}640$ pairs).
 const SMALL_K_DEDUP_LIMIT: usize = 256;
 
+/// Exploration counters from a [`crate::Solver::steiner_tree`] solve.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteinerTreeStats {
+    pub settled_vertices: usize,
+    pub dijkstra_scanned_edges: usize,
+    pub boundary_scanned_edges: usize,
+    pub scanned_edges: usize,
+}
+
 /// Failure during mandatory-terminal Steiner tree construction.
 #[derive(Debug, PartialEq)]
 pub enum SteinerTreeError {
@@ -104,6 +114,8 @@ pub(crate) struct MehlhornScratch {
     sub_edge_seen: EpochSet,
     sub_nodes: Vec<usize>,
     sub_edges: Vec<usize>,
+    last_used_dijkstra: bool,
+    last_scanned_boundary_pass: bool,
 }
 
 impl MehlhornScratch {
@@ -126,6 +138,36 @@ impl MehlhornScratch {
             sub_edge_seen: EpochSet::new(num_edges),
             sub_nodes: Vec::new(),
             sub_edges: Vec::new(),
+            last_used_dijkstra: false,
+            last_scanned_boundary_pass: false,
+        }
+    }
+
+    pub(crate) fn last_stats(
+        &self,
+        graph: &Graph,
+        dijkstra: &DijkstraWorkspace,
+    ) -> SteinerTreeStats {
+        if !self.last_used_dijkstra {
+            return SteinerTreeStats {
+                settled_vertices: 0,
+                dijkstra_scanned_edges: 0,
+                boundary_scanned_edges: 0,
+                scanned_edges: 0,
+            };
+        }
+        let settled = dijkstra.settled_nodes();
+        let dijkstra_scanned_edges: usize = settled.iter().map(|&u| graph.degree(u)).sum();
+        let boundary_scanned_edges = if self.last_scanned_boundary_pass {
+            dijkstra_scanned_edges
+        } else {
+            0
+        };
+        SteinerTreeStats {
+            settled_vertices: settled.len(),
+            dijkstra_scanned_edges,
+            boundary_scanned_edges,
+            scanned_edges: dijkstra_scanned_edges + boundary_scanned_edges,
         }
     }
 
@@ -160,6 +202,8 @@ impl MehlhornScratch {
 
         let k = self.unique_terminals.len();
         if k == 1 {
+            self.last_used_dijkstra = false;
+            self.last_scanned_boundary_pass = false;
             let forest = Forest::new_unchecked(
                 Arc::clone(graph),
                 vec![self.unique_terminals[0]],
@@ -169,6 +213,8 @@ impl MehlhornScratch {
         }
 
         if k == 2 {
+            self.last_used_dijkstra = true;
+            self.last_scanned_boundary_pass = false;
             let s = self.unique_terminals[0];
             let t = self.unique_terminals[1];
             let bridge_edge = match dijkstra.search_two_terminal(graph, s, t) {
@@ -210,6 +256,8 @@ impl MehlhornScratch {
         // Step 1: Multi-source Voronoi Dijkstra from all mandatory terminals.
         // Overflow on distant irrelevant non-terminal paths does not invalidate
         // a finite Steiner tree among the terminals.
+        self.last_used_dijkstra = true;
+        self.last_scanned_boundary_pass = true;
         dijkstra
             .search(graph, &self.unique_terminals, None, None, true, false)
             .map_err(|err| match err {
@@ -979,5 +1027,43 @@ mod tests {
                 assert_eq!(sol_st.objective().to_bits(), sol_ts.objective().to_bits());
             }
         }
+    }
+
+    #[test]
+    fn steiner_tree_with_stats_reports_settled_and_scanned_counts_across_regimes() {
+        use crate::Solver;
+
+        // 5-node path 0-1-2-3-4 (8 half-edges total).
+        let graph = Arc::new(
+            Graph::new(
+                5,
+                vec![[0, 1], [1, 2], [2, 3], [3, 4]],
+                vec![1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let mut solver = Solver::new(Arc::clone(&graph));
+
+        // k >= 3: full graph Dijkstra + boundary pass (2x half-edges).
+        let (sol3, stats3) = solver.steiner_tree_with_stats(&[0, 2, 4]).unwrap();
+        assert_eq!(sol3.objective(), 4.0);
+        assert_eq!(stats3.settled_vertices, 5);
+        assert_eq!(stats3.dijkstra_scanned_edges, 8);
+        assert_eq!(stats3.boundary_scanned_edges, 8);
+        assert_eq!(stats3.scanned_edges, 16);
+
+        // k == 2: localized bidirectional search, no separate boundary pass.
+        let (sol2, stats2) = solver.steiner_tree_with_stats(&[0, 1]).unwrap();
+        assert_eq!(sol2.objective(), 1.0);
+        assert_eq!(stats2.settled_vertices, 2);
+        assert_eq!(stats2.dijkstra_scanned_edges, 3); // deg(0)=1 + deg(1)=2
+        assert_eq!(stats2.boundary_scanned_edges, 0);
+        assert_eq!(stats2.scanned_edges, 3);
+
+        // k == 1 after k >= 2 resets stats cleanly to 0 (no stale counts).
+        let (sol1, stats1) = solver.steiner_tree_with_stats(&[3]).unwrap();
+        assert_eq!(sol1.objective(), 0.0);
+        assert_eq!(stats1.settled_vertices, 0);
+        assert_eq!(stats1.scanned_edges, 0);
     }
 }

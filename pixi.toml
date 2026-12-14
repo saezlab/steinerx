@@ -46,4 +46,5 @@ verify-parity = "python benchmarks/verify_parity.py"
 bench-scalability = { cmd = "python benchmarks/run_scalability.py", depends-on = ["develop"] }
 bench-permutations = { cmd = "python benchmarks/bench_permutations.py", depends-on = ["develop"] }
 bench-batch = { cmd = "python benchmarks/bench_batch.py", depends-on = ["develop"] }
+bench-mehlhorn-local = "cargo bench --bench localized_mehlhorn -- --bench"
 plot-scalability = "python benchmarks/plot_scalability.py"

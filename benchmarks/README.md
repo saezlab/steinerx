@@ -186,3 +186,20 @@ cargo bench --bench strong_prune
 The benchmark prints CSV with median and p95 latency in nanoseconds and the result objective. Both workloads use the same graph with 65,536 vertices and the same prize vector. The small candidate has 256 vertices and the full candidate contains the entire tree. This exposes how much work is tied to the candidate size when the input graph stays fixed.
 
 The timer covers `strong_prune`, including problem validation, candidate adjacency construction, dynamic programming, and result construction. Graph and candidate setup, warmup samples, and result destruction are outside the reported timings. Record the machine and `rustc -Vv` alongside saved results. Compare these numbers against other runs of the pruning benchmark.
+
+## Measure localized Mehlhorn Steiner trees
+
+```bash
+pixi run bench-mehlhorn-local
+# or with JSON output / workload filter:
+cargo bench --bench localized_mehlhorn -- --bench --json --filter grid_102k
+```
+
+`benches/localized_mehlhorn.rs` measures mandatory-terminal `steiner_tree` workloads across four suites:
+
+- **Grid size scaling** (`1k`, `16k`, `102k` nodes): `k = 2`, `5`, `10` localized terminals, plus medium-radius and corner-spread `k = 5` terminals.
+- **Barabási–Albert scale-free graphs** (`16k`, `65k` nodes): localized low-degree, hub-centered, and random terminal sets.
+- **Multi-community clustered graph** (`16k` nodes, 64 communities of 256 nodes): intra-community (`k = 2`, `5`, `10`), 2-community, and 5-community queries.
+- **Edge-weight regimes** (`16k` grid, `k = 5` localized): continuous, tied integer, zero-cost mixed, and heavy-tailed weights.
+
+For each workload it reports `settled_vertices` (`%n`), `scanned_edges` (Dijkstra + boundary pass, `%2m`), warm reused-`Solver` median/p95 latency, one-shot latency, and solution `objective` (`selected_nodes` / `selected_edges`). Graph generation, CSR warmup, and exploration-stat collection happen outside the timed loops.
