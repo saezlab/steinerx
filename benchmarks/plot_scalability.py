@@ -848,7 +848,7 @@ def _plot_overview(
     ax_a.xaxis.set_major_formatter(mticker.FuncFormatter(_format_count))
     ax_a.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.1f×"))
     if all_a_sp:
-        ax_a.set_ylim(0.85, max(2.2, max(all_a_sp) + 0.22))
+        ax_a.set_ylim(0.85, max(2.4, max(all_a_sp) + 0.55))
     ax_a.set_xlabel("Graph edges (m)")
     ax_a.set_ylabel("Speedup vs native C++ pcst_fast")
     ax_a.set_title("(a) Runtime Speedup Across Topologies (Strong Pruning)")

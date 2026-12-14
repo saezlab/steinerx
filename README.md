@@ -20,9 +20,9 @@ SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in
 
 | Benchmark | Result |
 | :--- | :--- |
-| **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5x faster** (single-threaded) · **39%–42% less peak memory** (65k nodes) · verified against `pcst_fast` across 440 test graphs |
-| **Steiner tree vs NetworkX (`mehlhorn`)** | **65x–180x faster** single-threaded (**~255x–465x** with 4 `BatchSolver` workers) · matching tree costs |
-| **Parallel batches (`BatchSolver`)** | **3x–4.5x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, NetworkX, and rustworkx |
+| **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5.5x faster** (single-threaded) · **46%–54% less peak memory** (65k nodes) · verified against `pcst_fast` across 440 comparisons (220 graphs) |
+| **Steiner tree vs NetworkX (`mehlhorn`)** | **69x–175x faster** single-threaded (**~250x–430x** with 4 `BatchSolver` workers) · matching tree costs |
+| **Parallel batches (`BatchSolver`)** | **2.5x–4.8x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, NetworkX, and rustworkx |
 
 Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
 
@@ -292,10 +292,10 @@ The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust 
 
 Benchmarked against C++ `pcst_fast` (`25ab31a2`, `clang -O3`) on Apple M5 (Python 3.13, NumPy 2.5):
 
-- **Up to 5x faster** from Python (5.4x in Rust) on sparse GraphRAG queries, and **1.6x–3x faster** across standard topologies and repeated-query workloads.
-- **~40% less memory** (39%–42% lower peak RSS at 65k nodes) in a memory-safe, zero-dependency Rust core.
-- **Verified against `pcst_fast`** — produces identical subgraphs within $10^{-9}\max(1, |\text{reference}|)$ objective tolerance across 320 continuous-weight comparisons (160 graphs × 2 pruning modes) and matching solution quality on 120 tied integer-weight comparisons (see [benchmarks/README.md](benchmarks/README.md)).
-- **65x–180x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 3.0x–3.3x across 4 `BatchSolver` workers, with localized queries remaining sub-microsecond to tens of microseconds even at 65k–102k vertices.
+- **Up to 5.4x faster** from Python (**5.5x** in Rust; up to **5.95x** with `gw` pruning) on sparse GraphRAG queries, and **1.6x–3.1x faster** across standard topologies and repeated-query workloads.
+- **Roughly half the peak memory** (**46%–54% lower peak RSS** at 65k nodes: 32–40 MB vs 63–81 MB) in a memory-safe, zero-dependency Rust core.
+- **Verified against `pcst_fast`** — produces identical subgraphs across 320 continuous-weight comparisons (160 graphs × 2 pruning modes) and matching solution quality on 120 tied integer-weight comparisons (see [benchmarks/README.md](benchmarks/README.md)).
+- **69x–175x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 2.7x–3.0x across 4 `BatchSolver` workers, with localized queries remaining sub-microsecond to tens of microseconds even at 65k–102k vertices.
 
 ![SteinerX vs C++ pcst_fast overview](assets/benchmark_overview.png)
 
@@ -307,9 +307,9 @@ Measured on Apple M5 via [`benchmarks/bench_mehlhorn.py`](benchmarks/bench_mehlh
 
 | Workload | Nodes / Edges | Terminals | NetworkX (1q) | SteinerX `Solver` (1q) | 1q Speedup | `BatchSolver` 4w (40q) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `er_2k_k10` | 2,044 / 6,144 | 10 | 7.16 ms | 0.056 ms | **128.5x** | 0.81 ms (2.97x vs 1w) |
-| `er_16k_k20` | 16,341 / 49,152 | 20 | 72.46 ms | 0.403 ms | **179.8x** | 6.21 ms (3.15x vs 1w) |
-| `ba_16k_k20` | 16,384 / 32,765 | 20 | 53.88 ms | 0.829 ms | **65.0x** | 8.37 ms (3.26x vs 1w) |
+| `er_2k_k10` | 2,044 / 6,144 | 10 | 7.28 ms | 0.060 ms | **121.0x** | 0.94 ms (2.70x vs 1w) |
+| `er_16k_k20` | 16,341 / 49,152 | 20 | 77.37 ms | 0.442 ms | **175.1x** | 7.19 ms (2.91x vs 1w) |
+| `ba_16k_k20` | 16,384 / 32,765 | 20 | 60.31 ms | 0.877 ms | **68.7x** | 9.62 ms (3.01x vs 1w) |
 
 Unlike standard implementations that scan the entire graph on every call, SteinerX searches outward from the terminals and stops as soon as no cheaper connection can exist elsewhere in the network. When terminals are close together (such as nodes in the same pathway or community), queries visit only a tiny fraction of the graph — for example, 8 of 102,400 nodes on a 2D grid and 50 of 65,536 nodes on a scale-free network — keeping latency in the microsecond range even on large graphs. When terminals are spread across the whole network, SteinerX still avoids a second full-graph pass and stays faster than a full traversal. See [benchmarks/README.md](benchmarks/README.md) for the full 34-workload breakdown.
 
@@ -323,7 +323,7 @@ Unlike standard implementations that scan the entire graph on every call, Steine
 | Input representations | Dense NumPy arrays, labeled `(u, v, cost)` edges, NetworkX, rustworkx | Dense `0..n-1` integer arrays only |
 | Graph & workspace reuse | Immutable `Graph` + reusable `Solver` | Rebuilt per call |
 | Parallel batch execution | Built-in `BatchSolver` (GIL-released) | Manual in Python |
-| Peak RSS at 65k nodes | 36–47 MB (-39% to -42%) | 63–81 MB (baseline) |
+| Peak RSS at 65k nodes | 32–40 MB (-46% to -54%) | 63–81 MB (baseline) |
 | Python & NumPy support | Python 3.11+, NumPy 1.26+ & 2.x | Legacy C++ extension |
 
 See [benchmarks/README.md](benchmarks/README.md) for full tables, large-sparse (`262k`-node) sweeps, correctness checks, and reproduction scripts.

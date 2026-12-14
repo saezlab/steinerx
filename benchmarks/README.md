@@ -84,38 +84,38 @@ Measured on `macOS-27.2.1-arm64-arm-64bit-Mach-O` with `rustc 1.100.1` (`--relea
 
 | Workload | Mode | Nodes / Edges | `pcst_fast` Median (ms) | SteinerX Median (ms) | Speedup | `pcst_fast` RSS (KB) | SteinerX RSS (KB) | `pcst_fast` Obj | SteinerX Obj |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `small_grid` | strong | 256 / 480 | 0.129 | 0.083 | **1.55x** | 2592 | 2768 | 102.0 | 97.0 |
-| `large_grid` | strong | 16384 / 32512 | 10.100 | 8.077 | **1.25x** | 17024 | 14032 | 7953.0 | 7956.0 |
-| `repeated_queries` | strong | 2304 / 4512 | 1.386 | 1.100 | **1.26x** | 5728 | 4544 | 1136.0 | 1134.0 |
-| `sparse_prizes` | strong | 16384 / 32512 | 10.246 | 9.098 | **1.13x** | 17488 | 15552 | 574.0 | 574.0 |
-| `rooted_grid` | strong | 4096 / 8064 | 3.050 | 2.723 | **1.12x** | 6272 | 7968 | 2049.0 | 2065.0 |
-| `forest_grid` | strong | 4096 / 8064 | 2.115 | 1.582 | **1.34x** | 6192 | 5520 | 1989.0 | 2006.0 |
-| `small_grid` | gw | 256 / 480 | 0.121 | 0.080 | **1.52x** | 2560 | 2768 | 107.0 | 102.0 |
-| `large_grid` | gw | 16384 / 32512 | 9.817 | 8.038 | **1.22x** | 16848 | 13952 | 7978.0 | 7983.0 |
-| `repeated_queries` | gw | 2304 / 4512 | 1.357 | 1.097 | **1.24x** | 5552 | 5904 | 1136.0 | 1134.0 |
-| `sparse_prizes` | gw | 16384 / 32512 | 9.994 | 9.148 | **1.09x** | 22384 | 15568 | 881.0 | 881.0 |
-| `rooted_grid` | gw | 4096 / 8064 | 3.028 | 2.704 | **1.12x** | 6144 | 7632 | 2051.0 | 2069.0 |
-| `forest_grid` | gw | 4096 / 8064 | 2.062 | 1.554 | **1.33x** | 6032 | 5472 | 1990.0 | 2009.0 |
+| `small_grid` | strong | 256 / 480 | 0.144 | 0.076 | **1.90x** | 2704 | 2848 | 102.0 | 102.0 |
+| `large_grid` | strong | 16384 / 32512 | 10.548 | 5.969 | **1.77x** | 16816 | 12800 | 7953.0 | 7945.0 |
+| `repeated_queries` | strong | 2304 / 4512 | 1.399 | 0.732 | **1.91x** | 5312 | 4816 | 1136.0 | 1131.0 |
+| `sparse_prizes` | strong | 16384 / 32512 | 10.422 | 5.175 | **2.01x** | 17616 | 16112 | 574.0 | 574.0 |
+| `rooted_grid` | strong | 4096 / 8064 | 3.128 | 1.677 | **1.86x** | 6352 | 6896 | 2049.0 | 2043.0 |
+| `forest_grid` | strong | 4096 / 8064 | 2.164 | 1.061 | **2.04x** | 6192 | 5552 | 1989.0 | 1983.0 |
+| `small_grid` | gw | 256 / 480 | 0.120 | 0.065 | **1.86x** | 2640 | 2784 | 107.0 | 110.0 |
+| `large_grid` | gw | 16384 / 32512 | 10.088 | 5.891 | **1.71x** | 16704 | 12272 | 7978.0 | 7968.0 |
+| `repeated_queries` | gw | 2304 / 4512 | 1.425 | 0.735 | **1.94x** | 6688 | 5664 | 1136.0 | 1131.0 |
+| `sparse_prizes` | gw | 16384 / 32512 | 10.197 | 5.285 | **1.93x** | 19376 | 16480 | 881.0 | 882.0 |
+| `rooted_grid` | gw | 4096 / 8064 | 3.025 | 1.647 | **1.84x** | 8320 | 5568 | 2051.0 | 2047.0 |
+| `forest_grid` | gw | 4096 / 8064 | 2.121 | 1.035 | **2.05x** | 6112 | 6224 | 1990.0 | 1986.0 |
 
-Note: Small objective differences on integer-weighted grid workloads arise from legitimate pairing-heap tie-breaking among simultaneous equal-cost merges (for example, SteinerX finds lower-cost trees on `small_grid` and `repeated_queries` and exact-matches `sparse_prizes`). Perturbing those same six grids to break exact ties yields 12/12 exact parity with `pcst_fast`; see [Validate parity and solution quality](#validate-parity-and-solution-quality) below, alongside the exact-arithmetic dual invariant checks in `src/growth_tests.rs`.
+Note: Small objective differences on integer-weighted grid workloads arise from legitimate pairing-heap tie-breaking among simultaneous equal-cost merges (for example, SteinerX finds lower-cost trees on `large_grid`, `repeated_queries`, `rooted_grid`, and `forest_grid`, and exact-matches `small_grid` and `sparse_prizes` under strong pruning). Perturbing those same six grids to break exact ties yields 12/12 exact parity with `pcst_fast`; see [Validate parity and solution quality](#validate-parity-and-solution-quality) below, alongside the exact-arithmetic dual invariant checks in `src/growth_tests.rs`.
 
 ### Strong pruning stage (`compare_strong_prune.py`, 7 alternating runs)
 
 | Workload | Graph / Candidate Nodes | `pcst_fast` Median (ms) | SteinerX Median (ms) | Speedup | Objective |
 |---|---:|---:|---:|---:|---:|
-| `small_candidate` | 65536 / 256 | 0.069 | 0.004 | **15.54x** | 47383.0 |
-| `full_candidate` | 65536 / 65536 | 2.658 | 0.729 | **3.64x** | 35471.0 |
+| `small_candidate` | 65536 / 256 | 0.072 | 0.005 | **15.12x** | 47383.0 |
+| `full_candidate` | 65536 / 65536 | 2.739 | 0.778 | **3.52x** | 35471.0 |
 
 ### Python API (`compare_python.py --pruning strong`, Python 3.13.18 / NumPy 2.5.5, native C++ fallback)
 
 | Workload | NumPy Prep (ms) | NumPy Warm (ms) | Labeled Warm (ms) | Labeled / NumPy | Native C++ `pcst_fast` (ms) | NumPy vs C++ |
 |---|---:|---:|---:|---:|---:|---:|
-| `small_grid` | 0.006 | 0.082 | 0.075 | 0.91x | 0.293 | **3.57x** |
-| `large_grid` | 0.069 | 8.379 | 8.575 | 1.02x | 10.040 | **1.20x** |
-| `repeated_queries` | 0.012 | 1.104 | 1.129 | 1.02x | 1.385 | **1.25x** |
-| `sparse_prizes` | 0.061 | 9.433 | 9.462 | 1.00x | 10.215 | **1.08x** |
-| `rooted_grid` | 0.017 | 2.776 | 2.794 | 1.01x | 3.024 | **1.09x** |
-| `forest_grid` | 0.018 | 1.682 | 1.653 | 0.98x | 2.120 | **1.26x** |
+| `small_grid` | 0.005 | 0.059 | 0.063 | 1.05x | 0.169 | **2.86x** |
+| `large_grid` | 0.095 | 6.253 | 6.583 | 1.05x | 10.094 | **1.61x** |
+| `repeated_queries` | 0.016 | 0.739 | 0.787 | 1.06x | 1.405 | **1.90x** |
+| `sparse_prizes` | 0.096 | 5.193 | 5.530 | 1.06x | 10.250 | **1.97x** |
+| `rooted_grid` | 0.026 | 1.749 | 2.035 | 1.16x | 3.236 | **1.85x** |
+| `forest_grid` | 0.031 | 1.072 | 1.289 | 1.20x | 2.425 | **2.26x** |
 
 ## Validate parity and solution quality
 
@@ -129,7 +129,7 @@ Pass `--json` for machine-readable output or `--reference /path/to/pcst_fast` to
 
 The suite runs 440 batched comparisons (220 graphs × both `strong` and `gw` pruning) against pinned `pcst_fast` across three groups:
 
-- **Continuous-weight parity (300 cases):** Perturbed versions of the six benchmark grids, Erdős–Rényi random graphs, Barabási–Albert scale-free hubs, continuous 2D grids (dense and sparse prizes), DIMACS-style 2D Euclidean k-NN geometric graphs, multi-community clustered-bridge graphs, and large sparse-terminal GraphRAG graphs (`n = 1000..2000`), spanning unrooted trees, rooted trees, and multi-tree forests. In this regime event times are distinct, so SteinerX is asserted to match `pcst_fast` identically on selected `node_ids`, selected `edge_ids`, `node_count`, `edge_count`, and `objective` (`rel_tol = 1e-9`).
+- **Continuous-weight parity (300 cases):** Perturbed versions of the six benchmark grids, Erdős–Rényi random graphs, Barabási–Albert scale-free hubs, continuous 2D grids (dense and sparse prizes), DIMACS-style 2D Euclidean k-NN geometric graphs, multi-community clustered-bridge graphs, and large sparse-terminal GraphRAG graphs (`n = 1000..2000`), spanning unrooted trees, rooted trees, and multi-tree forests. In this regime event times are distinct, so SteinerX is asserted to match `pcst_fast` identically on selected `node_ids`, selected `edge_ids`, `node_count`, `edge_count`, and `objective` (within `1e-9 * max(1, |reference|)`).
 - **Structural edge cases (20 cases):** Single-vertex rooted/unrooted graphs, all-zero prizes, singleton forests (`num_trees = n`), disconnected forests, isolated required roots, parallel edges with distinct costs, zero-cost mixed edges, and self-loops, all asserted for exact parity (including selected node and edge IDs).
 - **Tied discrete-weight quality (120 cases):** Unperturbed integer benchmark grids, integer Barabási–Albert hubs, and rounded-integer geometric graphs where simultaneous equal-time merges trigger legitimate heap tie-breaking (which may also differ from earlier SteinerX versions after zero-prize pre-deactivation and lazy heap materialization). Asserts feasibility (`component_count`, required vertex, `edge_count == node_count - component_count`), SteinerX `strong <= gw` dominance on every graph, and unbiased quality (`|mean_rel_diff| <= 1.0%` per family).
 
@@ -145,9 +145,9 @@ The suite runs 440 batched comparisons (220 graphs × both `strong` and `gw` pru
 | `dimacs_clustered_bridges` | exact | **48/48** | 48/48 | 0 | 0 | 0.0000% | 0.0000% |
 | `dimacs_sparse_graphrag` | exact | **24/24** | 24/24 | 0 | 0 | 0.0000% | 0.0000% |
 | `edge_cases` | exact | **20/20** | 20/20 | 0 | 0 | 0.0000% | 0.0000% |
-| `tied_benchmarks` | tied | 2/12 | 2/12 | 4 | 6 | -0.5299% | 4.9020% |
-| `tied_barabasi_albert` | tied | 23/60 | 31/60 | 12 | 17 | +0.0460% | 4.8387% |
-| `tied_dimacs_geometric` | tied | 3/48 | 34/48 | 12 | 2 | -0.3022% | 2.0000% |
+| `tied_benchmarks` | tied | 2/12 | 2/12 | 8 | 2 | +0.0684% | 2.8037% |
+| `tied_barabasi_albert` | tied | 2/60 | 13/60 | 28 | 19 | -0.4618% | 3.5398% |
+| `tied_dimacs_geometric` | tied | 1/48 | 25/48 | 16 | 7 | -0.5500% | 6.0000% |
 
 Result: **320/320** exact-regime cases match `pcst_fast` identically across both pruning modes, and all **120/120** tied discrete-weight cases are feasible with slightly lower mean objective on average.
 
@@ -209,23 +209,23 @@ For each workload it reports `settled_vertices` (`%n`), `scanned_edges` (single-
 
 ### Verified early-terminating Mehlhorn results (Apple M5, `rustc 1.100.1 --release`)
 
-Selected workloads comparing early-terminating online Kruskal Mehlhorn (`d1e25c1`) against the previous full-traversal baseline (`5e66e2e`, which settled 100% of vertices and scanned 200% of half-edges for all $k \ge 3$):
+Selected workloads comparing early-terminating online Kruskal Mehlhorn (`c106724`, `0.1.2`) against the previous full-traversal baseline (`5e66e2e`, which settled 100% of vertices and scanned 200% of half-edges for all $k \ge 3$):
 
 | Workload | Nodes | $k$ | Settled (`%n`) | Reused median | One-shot median | Previous baseline (reused) | Internal speedup | Objective |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `grid_102k_k2_local` | 102,400 | 2 | 3 (0.003%) | 0.13 µs | 8.21 µs | — (bidir. fast path) | — | 1.9884 |
-| `grid_102k_k5_local` | 102,400 | 5 | 8 (0.008%) | 0.29 µs | 9.17 µs | 10,157.8 µs | ~34,800× | 5.4980 |
-| `grid_102k_k10_local` | 102,400 | 10 | 29 (0.028%) | 0.96 µs | 11.08 µs | 10,223.0 µs | ~10,700× | 16.8370 |
-| `grid_102k_k5_medium` | 102,400 | 5 | 13,704 (13.4%) | 1,156.9 µs | 1,164.8 µs | 11,861.7 µs | 10.3× | 283.9258 |
-| `grid_102k_k5_spread` | 102,400 | 5 | 88,039 (86.0%) | 8,976.6 µs | 8,965.0 µs | 10,897.5 µs | 1.21× | 1102.7160 |
-| `ba_65k_k5_local` | 65,536 | 5 | 50 (0.08%) | 5.50 µs | 38.92 µs | 12,225.9 µs | ~2,220× | 10.3945 |
-| `ba_65k_k5_hub` | 65,536 | 5 | 111 (0.17%) | 48.83 µs | 79.17 µs | 12,700.7 µs | ~260× | 4.7739 |
-| `ba_65k_k10_local` | 65,536 | 10 | 605 (0.92%) | 136.79 µs | 168.08 µs | 12,159.8 µs | ~89× | 28.5943 |
-| `ba_65k_k5_random` | 65,536 | 5 | 2,293 (3.5%) | 677.75 µs | 724.83 µs | 12,326.5 µs | 18.2× | 26.6461 |
-| `clustered_16k_k5_intra` | 16,384 | 5 | 57 (0.35%) | 2.79 µs | 14.25 µs | 1,843.6 µs | ~660× | 10.3601 |
-| `clustered_16k_k5_2comm` | 16,384 | 5 | 512 (3.1%) | 18.88 µs | 30.67 µs | 1,867.8 µs | ~99× | 21.8713 |
-| `clustered_16k_k5_5comm` | 16,384 | 5 | 2,334 (14.2%) | 139.13 µs | 149.38 µs | 1,915.3 µs | 13.8× | 89.3975 |
-| `weights_16k_k5_tied_int` | 16,384 | 5 | 14 (0.09%) | 0.46 µs | 11.25 µs | 1,312.3 µs | ~2,860× | 9.0000 |
-| `weights_16k_k5_zero_mixed` | 16,384 | 5 | 64 (0.39%) | 1.92 µs | 13.17 µs | 1,574.0 µs | ~820× | 3.0000 |
+| `grid_102k_k2_local` | 102,400 | 2 | 3 (0.003%) | 0.21 µs | 31.00 µs | — (bidir. fast path) | — | 1.9884 |
+| `grid_102k_k5_local` | 102,400 | 5 | 8 (0.008%) | 0.58 µs | 31.92 µs | 10,157.8 µs | ~17,400× | 5.4980 |
+| `grid_102k_k10_local` | 102,400 | 10 | 29 (0.028%) | 1.88 µs | 34.42 µs | 10,223.0 µs | ~5,450× | 16.8370 |
+| `grid_102k_k5_medium` | 102,400 | 5 | 13,704 (13.4%) | 1,243.42 µs | 1,237.33 µs | 11,861.7 µs | 9.5× | 283.9258 |
+| `grid_102k_k5_spread` | 102,400 | 5 | 88,039 (86.0%) | 9,287.79 µs | 9,575.00 µs | 10,897.5 µs | 1.17× | 1102.7160 |
+| `ba_65k_k5_local` | 65,536 | 5 | 50 (0.08%) | 6.83 µs | 56.67 µs | 12,225.9 µs | ~1,790× | 10.3945 |
+| `ba_65k_k5_hub` | 65,536 | 5 | 111 (0.17%) | 56.38 µs | 111.67 µs | 12,700.7 µs | ~225× | 4.7739 |
+| `ba_65k_k10_local` | 65,536 | 10 | 605 (0.92%) | 141.25 µs | 182.96 µs | 12,159.8 µs | 86.1× | 28.5943 |
+| `ba_65k_k5_random` | 65,536 | 5 | 2,293 (3.5%) | 689.58 µs | 673.46 µs | 12,326.5 µs | 17.9× | 26.6461 |
+| `clustered_16k_k5_intra` | 16,384 | 5 | 57 (0.35%) | 3.50 µs | 19.50 µs | 1,843.6 µs | ~527× | 10.3601 |
+| `clustered_16k_k5_2comm` | 16,384 | 5 | 512 (3.1%) | 24.12 µs | 40.29 µs | 1,867.8 µs | 77.4× | 21.8713 |
+| `clustered_16k_k5_5comm` | 16,384 | 5 | 2,334 (14.2%) | 116.08 µs | 140.67 µs | 1,915.3 µs | 16.5× | 89.3975 |
+| `weights_16k_k5_tied_int` | 16,384 | 5 | 14 (0.09%) | 0.75 µs | 13.25 µs | 1,312.3 µs | ~1,750× | 9.0000 |
+| `weights_16k_k5_zero_mixed` | 16,384 | 5 | 64 (0.39%) | 3.67 µs | 17.12 µs | 1,574.0 µs | ~429× | 3.0000 |
 
 Note: The internal speedups above compare early-terminating Mehlhorn against SteinerX's previous full-traversal implementation on identical workloads (all 34 workloads match objectives). External comparisons against NetworkX (`benchmarks/bench_mehlhorn.py`) are reported separately in the root [README](../README.md) and Panel (a) of `assets/benchmark_mehlhorn.png`.
