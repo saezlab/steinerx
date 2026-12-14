@@ -1,6 +1,6 @@
-use std::{fmt, sync::Arc};
+use std::{cmp::Ordering, fmt, sync::Arc};
 
-use super::Forest;
+use super::{Forest, exact_payoff::ExactPayoff};
 use crate::{GrowthResult, Problem, growth::InactiveMergeEvent};
 
 const NONE: usize = usize::MAX;
@@ -51,10 +51,11 @@ where
     let mut payoffs: Vec<_> = candidate
         .node_indices
         .iter()
-        .map(|&node| prize_of(node))
+        .map(|&node| ExactPayoff::from_nonneg_f64(prize_of(node)))
         .collect();
     let mut visited = vec![false; num_nodes];
     let mut parent_edge = vec![None; num_nodes];
+    let mut branch_profitable = vec![false; num_nodes];
     let mut kept_nodes = vec![false; num_nodes];
     let mut kept_edges = vec![false; candidate.edge_indices.len()];
     let mut order = Vec::new();
@@ -83,29 +84,42 @@ where
 
         // A connected subtree has one vertex closest to the traversal root.
         // Its best payoff is its prize plus the profitable branches below it.
+        let is_rooted = required == Some(root);
         let mut best = root;
+        let mut best_payoff = ExactPayoff::from_nonneg_f64(0.0);
+        let mut has_best = false;
         for &node in order.iter().rev() {
-            if payoffs[node] > payoffs[best] || (payoffs[node] == payoffs[best] && node < best) {
+            if !is_rooted
+                && (!has_best
+                    || match payoffs[node].cmp_exact(&best_payoff) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => node < best,
+                        Ordering::Less => false,
+                    })
+            {
                 best = node;
+                best_payoff = payoffs[node].clone();
+                has_best = true;
             }
             if let Some((parent, edge)) = parent_edge[node] {
-                let gain = payoffs[node] - costs[candidate.edge_indices[edge]];
-                if gain > 0.0 {
-                    payoffs[parent] += gain;
-                    if !payoffs[parent].is_finite() {
-                        return Err(PruneError::PayoffOverflow(candidate.node_indices[parent]));
-                    }
+                let payoff =
+                    std::mem::replace(&mut payoffs[node], ExactPayoff::from_nonneg_f64(0.0));
+                if let Some(gain) = payoff.into_positive_gain(costs[candidate.edge_indices[edge]]) {
+                    branch_profitable[node] = true;
+                    payoffs[parent]
+                        .add_assign(gain)
+                        .map_err(|()| PruneError::PayoffOverflow(candidate.node_indices[parent]))?;
                 }
             }
         }
 
-        let start = if required == Some(root) { root } else { best };
+        let start = if is_rooted { root } else { best };
         kept_nodes[start] = true;
         for &node in &order {
             let Some((parent, edge)) = parent_edge[node] else {
                 continue;
             };
-            if kept_nodes[parent] && payoffs[node] - costs[candidate.edge_indices[edge]] > 0.0 {
+            if kept_nodes[parent] && branch_profitable[node] {
                 kept_nodes[node] = true;
                 kept_edges[edge] = true;
             }
@@ -403,8 +417,11 @@ impl std::error::Error for PruneError {}
 #[cfg(test)]
 mod tests {
     use super::{NodeToLocal, PruneError, strong_prune};
-    use crate::{Forest, Graph, Problem, score};
-    use std::sync::Arc;
+    use crate::{
+        Forest, Graph, Problem, Pruning, Solver, forest::exact_payoff::tests::ExactDyadic,
+        grow_moats, gw_prune, score, solve,
+    };
+    use std::{cmp::Ordering, sync::Arc};
 
     #[test]
     fn prunes_branches_and_preserves_a_required_vertex_and_singletons() {
@@ -589,5 +606,273 @@ mod tests {
         assert_eq!(dense_pruned.node_indices(), &[400, 401, 402]);
         assert_eq!(dense_pruned.edge_indices(), &[200, 201]);
         assert_eq!(score(&dense_pruned, &dense_problem).unwrap(), 2.0);
+    }
+
+    fn exact_objective(forest: &Forest, prizes: &[f64]) -> ExactDyadic {
+        let mut selected = vec![false; prizes.len()];
+        for &node in forest.node_indices() {
+            selected[node] = true;
+        }
+        let mut total = ExactDyadic::zero();
+        for (node, &prize) in prizes.iter().enumerate() {
+            if !selected[node] {
+                total = total.add(&ExactDyadic::from_f64(prize));
+            }
+        }
+        let costs = forest.graph().edge_costs();
+        for &edge in forest.edge_indices() {
+            total = total.add(&ExactDyadic::from_f64(costs[edge]));
+        }
+        total
+    }
+
+    #[test]
+    fn strong_prune_preserves_small_edge_cost_against_huge_prizes_and_permutations() {
+        // Reproducer: edge (0, 1) has cost 0.75 with prizes [0, P, 1].
+        // Selecting {1} achieves objective 1.0, strictly better than {0, 1} (1.75).
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let scales = [1e16, 1e20, 1e40, 1e100, 1e200, 1e300, f64::MAX];
+
+        for &huge in &scales {
+            for perm in perms {
+                let mut inv = [0usize; 3];
+                for (old, &new_id) in perm.iter().enumerate() {
+                    inv[new_id] = old;
+                }
+                let u = perm[0];
+                let v = perm[1];
+                let graph = Arc::new(Graph::new(3, vec![[u, v]], vec![0.75]).unwrap());
+                let base_prizes = [0.0, huge, 1.0];
+                let prizes: Vec<f64> = (0..3).map(|new_id| base_prizes[inv[new_id]]).collect();
+                let problem = Problem::tree(Arc::clone(&graph), prizes.clone(), None).unwrap();
+
+                let strong = solve(&problem, Pruning::Strong).unwrap();
+                let gw = solve(&problem, Pruning::Gw).unwrap();
+                assert_eq!(strong.node_indices(), &[v]);
+                assert!(strong.edge_indices().is_empty());
+                assert_eq!(strong.objective(), 1.0);
+                assert_eq!(gw.objective(), 1.0);
+                assert!(
+                    exact_objective(strong.forest(), &prizes)
+                        .cmp_exact(&exact_objective(gw.forest(), &prizes))
+                        != Ordering::Greater
+                );
+
+                // Also verify reusable Solver dense and sparse paths.
+                let mut solver = Solver::new(Arc::clone(&graph));
+                let dense_sol = solver
+                    .prize_collecting_tree(&prizes, None, Pruning::Strong)
+                    .unwrap();
+                assert_eq!(dense_sol.node_indices(), &[v]);
+                assert_eq!(dense_sol.objective(), 1.0);
+
+                let sparse_prizes: Vec<(usize, f64)> = prizes
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, p)| p > 0.0)
+                    .collect();
+                let sparse_sol = solver
+                    .prize_collecting_tree_sparse(&sparse_prizes, None, Pruning::Strong)
+                    .unwrap();
+                assert_eq!(sparse_sol.node_indices(), &[v]);
+                assert_eq!(sparse_sol.objective(), 1.0);
+            }
+        }
+
+        // Boundary behavior around edge cost 0.75 with huge prize 1e40:
+        // p0 < 0.75 drops node 0; p0 > 0.75 keeps {0, 1}; p0 == 0.75 ties at objective 1.75.
+        let graph = Arc::new(Graph::new(3, vec![[0, 1]], vec![0.75]).unwrap());
+        let cand = Forest::new(Arc::clone(&graph), vec![0, 1], vec![0]).unwrap();
+
+        let p_below = Problem::tree(Arc::clone(&graph), vec![0.74, 1e40, 1.0], None).unwrap();
+        let r_below = strong_prune(&cand, &p_below).unwrap();
+        assert_eq!(r_below.node_indices(), &[1]);
+        assert_eq!(score(&r_below, &p_below).unwrap(), 1.74);
+
+        let p_above = Problem::tree(Arc::clone(&graph), vec![0.76, 1e40, 1.0], None).unwrap();
+        let r_above = strong_prune(&cand, &p_above).unwrap();
+        assert_eq!(r_above.node_indices(), &[0, 1]);
+        assert_eq!(score(&r_above, &p_above).unwrap(), 1.75);
+
+        let p_tie = Problem::tree(Arc::clone(&graph), vec![0.75, 1e40, 1.0], None).unwrap();
+        let r_tie = strong_prune(&cand, &p_tie).unwrap();
+        assert_eq!(score(&r_tie, &p_tie).unwrap(), 1.75);
+    }
+
+    #[test]
+    fn strong_prune_rooted_handles_multi_scale_cancellation() {
+        // Path 0 --(1.5)-- 1 --(1e40)-- 2 --(0.0)-- 3 rooted at 0.
+        // Keeping {1, 2, 3} gains (1.0 + 1e40 + p3) - (1.5 + 1e40) = p3 - 0.5.
+        let graph =
+            Arc::new(Graph::new(4, vec![[0, 1], [1, 2], [2, 3]], vec![1.5, 1e40, 0.0]).unwrap());
+        let cand = Forest::new(Arc::clone(&graph), vec![0, 1, 2, 3], vec![0, 1, 2]).unwrap();
+
+        let keep_prob =
+            Problem::tree(Arc::clone(&graph), vec![0.0, 1.0, 1e40, 0.75], Some(0)).unwrap();
+        let kept = strong_prune(&cand, &keep_prob).unwrap();
+        assert_eq!(kept.node_indices(), &[0, 1, 2, 3]);
+        assert_eq!(kept.edge_indices(), &[0, 1, 2]);
+
+        let drop_prob = Problem::tree(graph, vec![0.0, 1.0, 1e40, 0.25], Some(0)).unwrap();
+        let dropped = strong_prune(&cand, &drop_prob).unwrap();
+        assert_eq!(dropped.node_indices(), &[0]);
+        assert!(dropped.edge_indices().is_empty());
+    }
+
+    #[test]
+    fn strong_prune_matches_exact_exhaustive_oracle_across_magnitudes_and_permutations() {
+        // Forked 5-node tree: 0-1, 1-2, 1-3, 3-4 with mixed magnitudes spanning 1e-20..1e100.
+        let base_edges = [[0usize, 1], [1, 2], [1, 3], [3, 4]];
+        let base_costs = [0.75, 1e-20, 1e40, 0.5];
+        let prize_sets = [
+            [0.0, 1e40, 0.0, 1e40, 0.75],
+            [0.25, 1e100, 1e-19, 1e40, 0.25],
+            [0.0, 0.0, 1e20, 1e100, 1.0],
+            [1.0, 1e-20, 0.0, 1e40, 0.5],
+        ];
+        let perms = [
+            [0, 1, 2, 3, 4],
+            [4, 3, 2, 1, 0],
+            [2, 0, 4, 1, 3],
+            [3, 4, 0, 2, 1],
+        ];
+
+        for base_prizes in prize_sets {
+            for perm in perms {
+                let mut inv = [0usize; 5];
+                for (old, &new_id) in perm.iter().enumerate() {
+                    inv[new_id] = old;
+                }
+                let edges: Vec<[usize; 2]> = base_edges
+                    .iter()
+                    .map(|&[u, v]| [perm[u], perm[v]])
+                    .collect();
+                let costs = base_costs.to_vec();
+                let prizes: Vec<f64> = (0..5).map(|new_id| base_prizes[inv[new_id]]).collect();
+                let graph = Arc::new(Graph::new(5, edges, costs).unwrap());
+                let candidate =
+                    Forest::new(Arc::clone(&graph), (0..5).collect(), (0..4).collect()).unwrap();
+
+                for required in std::iter::once(None).chain((0..5).map(Some)) {
+                    let problem =
+                        Problem::tree(Arc::clone(&graph), prizes.clone(), required).unwrap();
+
+                    let mut best_exact: Option<ExactDyadic> = None;
+                    for mask in 1u32..(1 << 5) {
+                        let includes = |node: usize| (mask & (1u32 << node)) != 0;
+                        if required.is_some_and(|r| !includes(r)) {
+                            continue;
+                        }
+                        let nodes: Vec<_> = (0..5).filter(|&n| includes(n)).collect();
+                        let sub_edges: Vec<_> = graph
+                            .endpoints()
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(e, &[u, v])| (includes(u) && includes(v)).then_some(e))
+                            .collect();
+                        if sub_edges.len() + 1 == nodes.len() {
+                            let tree = Forest::new(Arc::clone(&graph), nodes, sub_edges).unwrap();
+                            let obj = exact_objective(&tree, &prizes);
+                            if best_exact
+                                .as_ref()
+                                .is_none_or(|b| obj.cmp_exact(b) == Ordering::Less)
+                            {
+                                best_exact = Some(obj);
+                            }
+                        }
+                    }
+
+                    let pruned = strong_prune(&candidate, &problem).unwrap();
+                    assert_eq!(pruned.num_components(), 1);
+                    if let Some(req) = required {
+                        assert!(pruned.node_indices().contains(&req));
+                    }
+                    assert_eq!(
+                        exact_objective(&pruned, &prizes),
+                        best_exact.unwrap(),
+                        "suboptimal strong_prune for perm={perm:?}, required={required:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strong_pruning_dominates_gw_across_randomized_mixed_magnitude_graphs() {
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let prize_pool = [0.0, 0.0, 1e-12, 0.25, 0.75, 1.5, 1e16, 1e20, 1e40, 1e100];
+        let cost_pool = [0.0, 1e-12, 0.25, 0.75, 1.0, 2.5, 1e16, 1e20, 1e40];
+
+        for trial in 0..80 {
+            let n = 4 + (next_u64() % 9) as usize;
+            let m = n + (next_u64() % (2 * n) as u64) as usize;
+            let mut endpoints = Vec::with_capacity(m);
+            let mut costs = Vec::with_capacity(m);
+            for _ in 0..m {
+                let u = (next_u64() as usize) % n;
+                let v = (next_u64() as usize) % n;
+                endpoints.push([u, v]);
+                costs.push(cost_pool[(next_u64() as usize) % cost_pool.len()]);
+            }
+            let prizes: Vec<f64> = (0..n)
+                .map(|_| prize_pool[(next_u64() as usize) % prize_pool.len()])
+                .collect();
+
+            let graph = Arc::new(Graph::new(n, endpoints, costs).unwrap());
+            let problem = match trial % 3 {
+                0 => Problem::tree(Arc::clone(&graph), prizes.clone(), None).unwrap(),
+                1 => Problem::tree(
+                    Arc::clone(&graph),
+                    prizes.clone(),
+                    Some((next_u64() as usize) % n),
+                )
+                .unwrap(),
+                _ => {
+                    let k = 1 + (next_u64() as usize) % n.min(3);
+                    Problem::forest(Arc::clone(&graph), prizes.clone(), k).unwrap()
+                }
+            };
+
+            let growth = grow_moats(&problem).unwrap();
+            let strong = strong_prune(growth.candidate(), &problem).unwrap();
+            let gw = gw_prune(&growth).unwrap();
+
+            assert_eq!(strong.num_components(), problem.num_trees());
+            assert_eq!(gw.num_components(), problem.num_trees());
+            if let Some(req) = problem.required_node() {
+                assert!(strong.node_indices().contains(&req));
+                assert!(gw.node_indices().contains(&req));
+            }
+
+            let strong_exact = exact_objective(&strong, &prizes);
+            let gw_exact = exact_objective(&gw, &prizes);
+            assert!(
+                strong_exact.cmp_exact(&gw_exact) != Ordering::Greater,
+                "trial {trial}: strong pruning returned worse exact objective than GW"
+            );
+
+            let strong_score = score(&strong, &problem).unwrap();
+            let gw_score = score(&gw, &problem).unwrap();
+            let tol = 1e-12 * gw_score.abs().max(1.0);
+            assert!(
+                strong_score <= gw_score + tol,
+                "trial {trial}: strong score {strong_score} > gw score {gw_score} (+ tol {tol})"
+            );
+        }
     }
 }

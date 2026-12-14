@@ -383,23 +383,6 @@ impl GrowthWorkspace {
     }
 
     fn score_sparse(&mut self, selection: &Forest) -> Result<f64, ScoreError> {
-        self.node_marks.reset();
-        for &node in selection.node_indices() {
-            self.node_marks.mark(node);
-        }
-        let mut omitted_prizes = 0.0;
-        for &(node, prize) in &self.sparse_prizes {
-            if !self.node_marks.contains(node) {
-                omitted_prizes += prize;
-            }
-        }
-        let costs = selection.graph().edge_costs();
-        let edge_cost: f64 = selection.edge_indices().iter().map(|&e| costs[e]).sum();
-        let objective = edge_cost + omitted_prizes;
-        if objective.is_finite() {
-            Ok(objective)
-        } else {
-            Err(ScoreError::ObjectiveOverflow)
-        }
+        crate::score::score_sparse_validated(selection, &self.sparse_prizes, &mut self.node_marks)
     }
 }

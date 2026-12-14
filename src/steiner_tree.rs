@@ -183,9 +183,8 @@ impl MehlhornScratch {
         // for small/moderate k) and compute Kruskal MST over 0..k.
         self.boundary_edges.clear();
         let costs = graph.edge_costs();
-        let mut saw_overflow_boundary = false;
 
-        if k <= SMALL_K_DEDUP_LIMIT {
+        let saw_overflow_boundary = if k <= SMALL_K_DEDUP_LIMIT {
             let num_pairs = k * (k - 1) / 2;
             if self.pair_gen.len() < num_pairs {
                 self.pair_gen.resize(num_pairs, 0);
@@ -200,89 +199,50 @@ impl MehlhornScratch {
             let cur_gen = self.pair_gen_counter;
             self.touched_pairs.clear();
 
-            for &u in dijkstra.settled_nodes() {
-                let su = dijkstra
-                    .nearest_source(u)
-                    .expect("settled node must have Voronoi source");
-                let du = dijkstra
-                    .distance(u)
-                    .expect("settled node must have distance");
-                let lu = self.terminal_local.get_or_default(su);
-                graph.for_each_incident(u, |edge_index, v| {
-                    if u >= v {
-                        return;
-                    }
-                    let Some(sv) = dijkstra.nearest_source(v) else {
-                        return;
-                    };
-                    if su == sv {
-                        return;
-                    }
-                    let dv = dijkstra
-                        .distance(v)
-                        .expect("settled neighbor must have distance");
-                    let weight = du + costs[edge_index] + dv;
-                    if !weight.is_finite() {
-                        saw_overflow_boundary = true;
-                        return;
-                    }
-                    let lv = self.terminal_local.get_or_default(sv);
+            let pair_gen = &mut self.pair_gen;
+            let pair_best = &mut self.pair_best;
+            let touched_pairs = &mut self.touched_pairs;
+            let saw_overflow = for_each_voronoi_boundary_edge(
+                graph,
+                dijkstra,
+                &self.terminal_local,
+                |weight, edge_index, lu, lv| {
                     let (a, b) = if lu < lv { (lu, lv) } else { (lv, lu) };
                     let idx = b * (b - 1) / 2 + a;
-                    if self.pair_gen[idx] != cur_gen {
-                        self.pair_gen[idx] = cur_gen;
-                        self.pair_best[idx] = (weight, edge_index);
-                        self.touched_pairs.push((a, b, idx));
+                    if pair_gen[idx] != cur_gen {
+                        pair_gen[idx] = cur_gen;
+                        pair_best[idx] = (weight, edge_index);
+                        touched_pairs.push((a, b, idx));
                     } else {
-                        let (best_w, best_e) = self.pair_best[idx];
+                        let (best_w, best_e) = pair_best[idx];
                         if weight
                             .total_cmp(&best_w)
                             .then_with(|| edge_index.cmp(&best_e))
                             .is_lt()
                         {
-                            self.pair_best[idx] = (weight, edge_index);
+                            pair_best[idx] = (weight, edge_index);
                         }
                     }
-                });
-            }
+                },
+            );
 
             self.boundary_edges.reserve(self.touched_pairs.len());
             for &(a, b, idx) in &self.touched_pairs {
                 let (w, e) = self.pair_best[idx];
                 self.boundary_edges.push((w, e, a, b));
             }
+            saw_overflow
         } else {
-            for &u in dijkstra.settled_nodes() {
-                let su = dijkstra
-                    .nearest_source(u)
-                    .expect("settled node must have Voronoi source");
-                let du = dijkstra
-                    .distance(u)
-                    .expect("settled node must have distance");
-                let lu = self.terminal_local.get_or_default(su);
-                graph.for_each_incident(u, |edge_index, v| {
-                    if u >= v {
-                        return;
-                    }
-                    let Some(sv) = dijkstra.nearest_source(v) else {
-                        return;
-                    };
-                    if su == sv {
-                        return;
-                    }
-                    let dv = dijkstra
-                        .distance(v)
-                        .expect("settled neighbor must have distance");
-                    let weight = du + costs[edge_index] + dv;
-                    if !weight.is_finite() {
-                        saw_overflow_boundary = true;
-                        return;
-                    }
-                    let lv = self.terminal_local.get_or_default(sv);
-                    self.boundary_edges.push((weight, edge_index, lu, lv));
-                });
-            }
-        }
+            let boundary_edges = &mut self.boundary_edges;
+            for_each_voronoi_boundary_edge(
+                graph,
+                dijkstra,
+                &self.terminal_local,
+                |weight, edge_index, lu, lv| {
+                    boundary_edges.push((weight, edge_index, lu, lv));
+                },
+            )
+        };
 
         self.boundary_edges
             .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -419,6 +379,51 @@ impl MehlhornScratch {
         self.uf_size[larger] += self.uf_size[smaller];
         true
     }
+}
+
+/// Visits every finite undirected edge crossing two distinct Voronoi regions
+/// once (`u < v`), invoking `on_edge(contracted_weight, edge_index, lu, lv)`.
+/// Returns `true` if any boundary edge's contracted weight overflowed `f64`.
+#[inline]
+fn for_each_voronoi_boundary_edge(
+    graph: &Graph,
+    dijkstra: &DijkstraWorkspace,
+    terminal_local: &EpochArray<usize>,
+    mut on_edge: impl FnMut(f64, usize, usize, usize),
+) -> bool {
+    let costs = graph.edge_costs();
+    let mut saw_overflow_boundary = false;
+    for &u in dijkstra.settled_nodes() {
+        let su = dijkstra
+            .nearest_source(u)
+            .expect("settled node must have Voronoi source");
+        let du = dijkstra
+            .distance(u)
+            .expect("settled node must have distance");
+        let lu = terminal_local.get_or_default(su);
+        graph.for_each_incident(u, |edge_index, v| {
+            if u >= v {
+                return;
+            }
+            let Some(sv) = dijkstra.nearest_source(v) else {
+                return;
+            };
+            if su == sv {
+                return;
+            }
+            let dv = dijkstra
+                .distance(v)
+                .expect("settled neighbor must have distance");
+            let weight = du + costs[edge_index] + dv;
+            if !weight.is_finite() {
+                saw_overflow_boundary = true;
+                return;
+            }
+            let lv = terminal_local.get_or_default(sv);
+            on_edge(weight, edge_index, lu, lv);
+        });
+    }
+    saw_overflow_boundary
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ use std::{fmt, sync::Arc};
 
 use crate::Graph;
 
+mod exact_payoff;
 pub(crate) mod pruning;
 
 pub use pruning::{PruneError, gw_prune, strong_prune};

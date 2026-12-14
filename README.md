@@ -196,7 +196,7 @@ vertices, edges = sol.node_indices, sol.edge_indices
 
 | Symbol | Purpose |
 | :--- | :--- |
-| `Graph.from_edges(edges, *, nodes=None, source_edge_ids=None)` | Build an immutable graph from `(u, v, cost)` triples with hashable node labels. |
+| `Graph.from_edges(edges, *, nodes=None, source_edge_ids=None)` | Build an immutable graph from `(u, v, cost)` triples with non-`None` hashable node labels. |
 | `Graph.from_arrays(edges, *, edge_costs, num_nodes, source_edge_ids=None)` | Build directly from `(m, 2)` integer edge and `(m,)` float64 cost arrays. |
 | `Graph.from_networkx(graph, *, weight="weight", default_cost=1.0)` | Convert an undirected NetworkX `Graph` or `MultiGraph`. |
 | `prize_collecting_tree(graph, *, prizes, required_node=None, pruning="strong")` | One-shot unrooted or rooted tree solve. |
@@ -274,7 +274,7 @@ Mehlhorn's Voronoi-based algorithm achieves a $2(1 - 1/k)$-approximation (for $k
 
 ### Implementation Notes
 
-SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X).
+SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X). Strong pruning accumulates subtree payoffs with adaptive exact floating-point expansions following [Shewchuk (1997)](https://doi.org/10.1007/PL00009321) so small edge costs are preserved against arbitrarily large prizes.
 
 For repeated sparse queries, SteinerX builds local edge heaps on demand. `Solver` lazily allocates only the generation-stamped workspaces actually used (sharing a single Dijkstra workspace between `multi_source_distances` and `steiner_tree`) so repeated queries skip clearing dense arrays. `BatchSolver` runs independent queries in parallel, sharing the immutable graph across workers and giving each worker its own workspace.
 

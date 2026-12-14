@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc};
 
-use crate::{Forest, Problem};
+use crate::{Forest, Problem, storage::EpochSet};
 
 /// Returns the selected edge costs plus the prizes of omitted vertices.
 ///
@@ -25,7 +25,6 @@ pub fn score(selection: &Forest, problem: &Problem) -> Result<f64, ScoreError> {
         return Err(ScoreError::MissingRequiredNode(node));
     }
 
-    let graph = selection.graph();
     let mut remaining_selected = selection.node_indices();
     let mut omitted_prizes = 0.0;
     for (node_index, &prize) in problem.prizes().iter().enumerate() {
@@ -36,10 +35,35 @@ pub fn score(selection: &Forest, problem: &Problem) -> Result<f64, ScoreError> {
         }
     }
 
+    finalize_objective(selection, omitted_prizes)
+}
+
+/// Scores an already-validated selection against sparse `(node, prize)` entries
+/// using a reusable generation-stamped mark set, avoiding full-graph clears.
+pub(crate) fn score_sparse_validated(
+    selection: &Forest,
+    sparse_prizes: &[(usize, f64)],
+    node_marks: &mut EpochSet,
+) -> Result<f64, ScoreError> {
+    node_marks.reset();
+    for &node in selection.node_indices() {
+        node_marks.mark(node);
+    }
+    let mut omitted_prizes = 0.0;
+    for &(node, prize) in sparse_prizes {
+        if !node_marks.contains(node) {
+            omitted_prizes += prize;
+        }
+    }
+    finalize_objective(selection, omitted_prizes)
+}
+
+fn finalize_objective(selection: &Forest, omitted_prizes: f64) -> Result<f64, ScoreError> {
+    let costs = selection.graph().edge_costs();
     let edge_cost: f64 = selection
         .edge_indices()
         .iter()
-        .map(|&edge| graph.edge_costs()[edge])
+        .map(|&edge| costs[edge])
         .sum();
     let objective = edge_cost + omitted_prizes;
     if objective.is_finite() {

@@ -322,6 +322,9 @@ impl CoreGraph {
         if let Some(nodes_iter) = nodes {
             for item in nodes_iter.try_iter()? {
                 let label = item?;
+                if label.is_none() {
+                    return Err(PyValueError::new_err("None cannot be a vertex label"));
+                }
                 if label_to_index.get_item(&label)?.is_none() {
                     let idx = labels.len();
                     label_to_index.set_item(&label, idx)?;
@@ -356,6 +359,10 @@ impl CoreGraph {
                     "edge {edge_idx} must be a (u, v, cost) triple, got {item:?}"
                 )));
             };
+
+            if u_label.is_none() || v_label.is_none() {
+                return Err(PyValueError::new_err("None cannot be a vertex label"));
+            }
 
             let cost = extract_nonneg_finite_cost(py, &raw_cost, edge_idx, &mut real_abc_cache)?;
 

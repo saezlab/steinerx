@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Iterable, Mapping
-from typing import Any, Literal, Optional, Sequence, Tuple, Union
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Literal, Optional, Tuple, Union
 
 import numpy as np
 
@@ -114,6 +114,10 @@ def _coerce_nonneg_finite_float(value: Any, name: str) -> float:
     return fval
 
 
+def _same_node_label(a: Any, b: Any) -> bool:
+    return a is b or bool(a == b)
+
+
 def _validate_source_edge_ids(
     source_edge_ids: Optional[Iterable[Any]],
     num_edges: int,
@@ -171,11 +175,13 @@ class Graph:
         nodes: Optional[Iterable[Any]] = None,
         source_edge_ids: Optional[Iterable[Any]] = None,
     ) -> Graph:
-        """Build a graph from weighted ``(u, v, cost)`` triples with hashable labels.
+        """Build a graph from weighted ``(u, v, cost)`` triples with non-``None`` hashable labels.
 
         Vertex labels are assigned dense integer IDs deterministically in
         first-seen order: vertices from ``nodes`` first (preserving isolated
-        vertices), then edge endpoints in input order.
+        vertices), then edge endpoints in input order. ``None`` is reserved as
+        the sentinel for omitted node arguments (such as ``required_node=None``)
+        and raises ``ValueError``.
         """
         core_graph, node_labels, label_to_index = _core.Graph.from_labeled_edges(
             edges, nodes
@@ -282,60 +288,13 @@ class Graph:
             return index
         return self._node_labels[index]
 
-    def _resolve_sparse_batch(
+    def _iter_validated_prize_items(
         self,
-        prizes: Sequence[Mapping[Any, Any]],
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        prizes: Mapping[Any, Any],
+    ) -> Iterable[Tuple[int, float]]:
         label_to_index = self._label_to_index
         num_nodes = self.num_nodes
         isfinite = math.isfinite
-        offsets: list[int] = [0]
-        nodes: list[int] = []
-        values: list[float] = []
-        for query in prizes:
-            if not isinstance(query, Mapping):
-                raise TypeError(
-                    f"sparse prize batch elements must be mappings, got {type(query).__name__}"
-                )
-            for label, raw_value in query.items():
-                if label_to_index is None:
-                    if isinstance(label, bool) or not isinstance(label, numbers.Integral):
-                        raise KeyError(label)
-                    idx = int(label)
-                    if idx < 0 or idx >= num_nodes:
-                        raise KeyError(label)
-                else:
-                    idx = label_to_index[label]
-                val_type = type(raw_value)
-                if val_type is float:
-                    if not isfinite(raw_value) or raw_value < 0.0:
-                        raise ValueError(
-                            f"prize[{label!r}] must be finite and nonnegative, got {raw_value}"
-                        )
-                    val = raw_value
-                elif val_type is int:
-                    if raw_value < 0:
-                        raise ValueError(
-                            f"prize[{label!r}] must be finite and nonnegative, got {float(raw_value)}"
-                        )
-                    val = float(raw_value)
-                else:
-                    val = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
-                if val > 0.0:
-                    nodes.append(idx)
-                    values.append(val)
-            offsets.append(len(nodes))
-        return (
-            np.asarray(offsets, dtype=np.int64),
-            np.asarray(nodes, dtype=np.int64),
-            np.asarray(values, dtype=np.float64),
-        )
-
-    def _resolve_sparse_prizes(self, prizes: Mapping[Any, Any]) -> list[Tuple[int, float]]:
-        label_to_index = self._label_to_index
-        num_nodes = self.num_nodes
-        isfinite = math.isfinite
-        entries: list[Tuple[int, float]] = []
         for label, raw_value in prizes.items():
             if label_to_index is None:
                 if isinstance(label, bool) or not isinstance(label, numbers.Integral):
@@ -360,40 +319,43 @@ class Graph:
                 val = float(raw_value)
             else:
                 val = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
-            if val > 0.0:
-                entries.append((idx, val))
-        return entries
+            yield idx, val
+
+    def _resolve_sparse_batch(
+        self,
+        prizes: Sequence[Mapping[Any, Any]],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        offsets: list[int] = [0]
+        nodes: list[int] = []
+        values: list[float] = []
+        for query in prizes:
+            if not isinstance(query, Mapping):
+                raise TypeError(
+                    f"sparse prize batch elements must be mappings, got {type(query).__name__}"
+                )
+            for idx, val in self._iter_validated_prize_items(query):
+                if val > 0.0:
+                    nodes.append(idx)
+                    values.append(val)
+            offsets.append(len(nodes))
+        return (
+            np.asarray(offsets, dtype=np.int64),
+            np.asarray(nodes, dtype=np.int64),
+            np.asarray(values, dtype=np.float64),
+        )
+
+    def _resolve_sparse_prizes(self, prizes: Mapping[Any, Any]) -> list[Tuple[int, float]]:
+        return [
+            (idx, val)
+            for idx, val in self._iter_validated_prize_items(prizes)
+            if val > 0.0
+        ]
 
     def _resolve_prizes(self, prizes: Union[Mapping[Any, Any], Any]) -> np.ndarray:
         if isinstance(prizes, Mapping):
             out = np.zeros(self.num_nodes, dtype=np.float64)
-            label_to_index = self._label_to_index
-            num_nodes = self.num_nodes
-            isfinite = math.isfinite
-            for label, raw_value in prizes.items():
-                if label_to_index is None:
-                    if isinstance(label, bool) or not isinstance(label, numbers.Integral):
-                        raise KeyError(label)
-                    idx = int(label)
-                    if idx < 0 or idx >= num_nodes:
-                        raise KeyError(label)
-                else:
-                    idx = label_to_index[label]
-                val_type = type(raw_value)
-                if val_type is float:
-                    if not isfinite(raw_value) or raw_value < 0.0:
-                        raise ValueError(
-                            f"prize[{label!r}] must be finite and nonnegative, got {raw_value}"
-                        )
-                    out[idx] = raw_value
-                elif val_type is int:
-                    if raw_value < 0:
-                        raise ValueError(
-                            f"prize[{label!r}] must be finite and nonnegative, got {float(raw_value)}"
-                        )
-                    out[idx] = float(raw_value)
-                else:
-                    out[idx] = _coerce_nonneg_finite_float(raw_value, f"prize[{label!r}]")
+            for idx, val in self._iter_validated_prize_items(prizes):
+                out[idx] = val
             return out
         arr = _coerce_float_1d(prizes, "prizes")
         if arr.shape[0] != self.num_nodes:
@@ -580,45 +542,75 @@ class Forest:
         out = graph.__class__()
         out.graph.update(graph.graph)
         for node in self.nodes:
+            node_data = graph.nodes[node]
             out.add_node(node)
-            out.nodes[node].update(graph.nodes[node])
+            out.nodes[node].update(node_data)
 
         if graph.is_multigraph():
             src_ids = self._graph.source_edge_ids
-            if src_ids is not None:
-                for raw_idx in self.edge_indices:
-                    src_id = src_ids[int(raw_idx)]
+            for raw_idx in self.edge_indices:
+                idx = int(raw_idx)
+                u_idx, v_idx, cost = self._graph._core.edge_triple(idx)
+                lu = self._graph._node_label(u_idx)
+                lv = self._graph._node_label(v_idx)
+
+                if src_ids is not None:
+                    src_id = src_ids[idx]
                     if isinstance(src_id, tuple) and len(src_id) == 3:
-                        u, v, key = src_id
-                        out.add_edge(u, v, key=key)
-                        out.edges[u, v, key].update(graph.edges[u, v, key])
-                    else:
-                        u, v, cost = self._graph._core.edge_triple(int(raw_idx))
-                        lu, lv = self._graph._node_label(u), self._graph._node_label(v)
-                        if weight is None:
-                            out.add_edge(lu, lv)
-                        else:
-                            edge_key = out.add_edge(lu, lv)
-                            out.edges[lu, lv, edge_key][weight] = cost
-            else:
-                for u, v, cost in self.edges:
-                    edge_dict = graph.get_edge_data(u, v)
-                    if edge_dict is None:
-                        raise KeyError((u, v))
-                    matched_key = None
-                    if weight is not None:
-                        for key, data in edge_dict.items():
-                            if data.get(weight) == cost:
-                                matched_key = key
-                                break
-                    if matched_key is None:
-                        matched_key = next(iter(edge_dict))
-                    out.add_edge(u, v, key=matched_key)
-                    out.edges[u, v, matched_key].update(edge_dict[matched_key])
+                        su, sv, key = src_id
+                        if not (
+                            (_same_node_label(su, lu) and _same_node_label(sv, lv))
+                            or (_same_node_label(su, lv) and _same_node_label(sv, lu))
+                        ):
+                            raise ValueError(
+                                f"source_edge_ids[{idx}]={src_id!r} does not match "
+                                f"selected edge endpoints ({lu!r}, {lv!r})"
+                            )
+                        if not graph.has_edge(lu, lv, key=key):
+                            raise KeyError(src_id)
+                        out.add_edge(lu, lv, key=key)
+                        out.edges[lu, lv, key].update(graph.edges[lu, lv, key])
+                        continue
+
+                edge_dict = graph.get_edge_data(lu, lv)
+                if edge_dict is None:
+                    raise KeyError((lu, lv))
+                if len(edge_dict) == 1:
+                    matched_key = next(iter(edge_dict))
+                else:
+                    if weight is None:
+                        raise ValueError(
+                            f"cannot disambiguate {len(edge_dict)} parallel edges between "
+                            f"({lu!r}, {lv!r}) when weight is None; construct the graph with "
+                            "Graph.from_networkx() or (u, v, key) source_edge_ids"
+                        )
+                    matches = [
+                        key
+                        for key, data in edge_dict.items()
+                        if (val := data.get(weight, _MISSING)) is not _MISSING
+                        and not isinstance(val, bool)
+                        and isinstance(val, numbers.Real)
+                        and val == cost
+                    ]
+                    if len(matches) != 1:
+                        if not matches:
+                            raise ValueError(
+                                f"no parallel edge between ({lu!r}, {lv!r}) matches "
+                                f"weight {weight!r}={cost!r}"
+                            )
+                        raise ValueError(
+                            f"ambiguous parallel edges between ({lu!r}, {lv!r}) matching "
+                            f"weight {weight!r}={cost!r}; construct the graph with "
+                            "Graph.from_networkx() or (u, v, key) source_edge_ids"
+                        )
+                    matched_key = matches[0]
+                out.add_edge(lu, lv, key=matched_key)
+                out.edges[lu, lv, matched_key].update(edge_dict[matched_key])
         else:
             for u, v, _ in self.edges:
+                edge_data = graph.edges[u, v]
                 out.add_edge(u, v)
-                out.edges[u, v].update(graph.edges[u, v])
+                out.edges[u, v].update(edge_data)
 
         return out
 
@@ -857,9 +849,9 @@ class BatchSolver:
         return self._core.workers
 
     def _is_mapping_batch(self, prizes: Any) -> bool:
-        if isinstance(prizes, np.ndarray):
+        if isinstance(prizes, (np.ndarray, str, bytes, bytearray, memoryview, range)):
             return False
-        if isinstance(prizes, (list, tuple)):
+        if isinstance(prizes, Sequence):
             return len(prizes) == 0 or isinstance(prizes[0], Mapping)
         return False
 

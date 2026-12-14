@@ -41,6 +41,7 @@ from run_reference import COMPILER_FLAGS, REFERENCE_COMMIT, checked_reference
 
 EXACT_REL_TOL = 1e-9
 TIED_MEAN_REL_LIMIT = 0.01  # 1.0% max mean relative drift on heavily tied integer suites
+TIED_MAX_REGRESSION_LIMIT = 0.08  # 8.0% max single-case relative regression on tied suites
 
 
 def format_batch(cases, pruning):
@@ -518,6 +519,13 @@ def build_all_cases():
     )
 
 
+def _parse_id_list(raw):
+    text = raw.strip()
+    if not text:
+        return []
+    return [int(tok) for tok in text.split(";")]
+
+
 def check_feasibility(row, case, backend, pruning):
     nc = int(row["node_count"])
     ec = int(row["edge_count"])
@@ -534,11 +542,90 @@ def check_feasibility(row, case, backend, pruning):
         )
     if not has_req:
         return f"{backend} {case['name']} ({pruning}): missing required node {case['root']}"
-    if ec != nc - cc:
+
+    # Independently reconstruct the selected subgraph from emitted node/edge IDs.
+    try:
+        nodes = _parse_id_list(row["node_ids"])
+        edges = _parse_id_list(row["edge_ids"])
+    except (KeyError, ValueError) as exc:
+        return f"{backend} {case['name']} ({pruning}): malformed emitted IDs ({exc})"
+
+    if len(nodes) != nc or len(edges) != ec:
         return (
             f"{backend} {case['name']} ({pruning}): "
-            f"forest identity failed (nodes={nc}, edges={ec}, components={cc})"
+            f"emitted ID counts ({len(nodes)}n/{len(edges)}e) != reported ({nc}n/{ec}e)"
         )
+
+    num_nodes = case["num_nodes"]
+    graph_edges = case["edges"]
+    num_edges = len(graph_edges)
+
+    node_set = set()
+    for node in nodes:
+        if node < 0 or node >= num_nodes:
+            return f"{backend} {case['name']} ({pruning}): out-of-range node ID {node}"
+        if node in node_set:
+            return f"{backend} {case['name']} ({pruning}): duplicate node ID {node}"
+        node_set.add(node)
+
+    if case["root"] >= 0 and case["root"] not in node_set:
+        return (
+            f"{backend} {case['name']} ({pruning}): "
+            f"required node {case['root']} absent from emitted node_ids"
+        )
+
+    edge_set = set()
+    parent = {node: node for node in nodes}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    actual_components = len(nodes)
+    selected_edge_costs = []
+    for edge_id in edges:
+        if edge_id < 0 or edge_id >= num_edges:
+            return f"{backend} {case['name']} ({pruning}): out-of-range edge ID {edge_id}"
+        if edge_id in edge_set:
+            return f"{backend} {case['name']} ({pruning}): duplicate edge ID {edge_id}"
+        edge_set.add(edge_id)
+
+        u, v, cost = graph_edges[edge_id]
+        if u not in node_set or v not in node_set:
+            return (
+                f"{backend} {case['name']} ({pruning}): "
+                f"edge {edge_id} endpoints ({u}, {v}) not in emitted node_ids"
+            )
+        ru = find(u)
+        rv = find(v)
+        if ru == rv:
+            return (
+                f"{backend} {case['name']} ({pruning}): "
+                f"cycle detected at edge {edge_id} ({u}, {v})"
+            )
+        parent[ru] = rv
+        actual_components -= 1
+        selected_edge_costs.append(cost)
+
+    if actual_components != expected_cc:
+        return (
+            f"{backend} {case['name']} ({pruning}): "
+            f"reconstructed component count={actual_components}, expected {expected_cc}"
+        )
+
+    omitted_prizes = [
+        prize for idx, prize in enumerate(case["prizes"]) if idx not in node_set
+    ]
+    recomputed_obj = math.fsum(selected_edge_costs) + math.fsum(omitted_prizes)
+    obj_tol = EXACT_REL_TOL * max(abs(recomputed_obj), 1.0)
+    if abs(obj - recomputed_obj) > obj_tol:
+        return (
+            f"{backend} {case['name']} ({pruning}): "
+            f"reported objective {obj:.12g} != recomputed {recomputed_obj:.12g}"
+        )
+
     return None
 
 
@@ -672,13 +759,21 @@ def main():
     for fam, stats in family_stats.items():
         mean_rel = statistics.mean(stats["rel_diffs"])
         max_abs_rel = max(abs(x) for x in stats["rel_diffs"])
-        if not stats["exact_regime"] and abs(mean_rel) > TIED_MEAN_REL_LIMIT:
-            failures.append(
-                f"TIED QUALITY DRIFT in {fam}: mean_rel_diff={mean_rel * 100:+.4f}% "
-                f"exceeds ±{TIED_MEAN_REL_LIMIT * 100:.2f}%"
-            )
+        max_pos_rel = max(0.0, max(stats["rel_diffs"]))
+        if not stats["exact_regime"]:
+            if abs(mean_rel) > TIED_MEAN_REL_LIMIT:
+                failures.append(
+                    f"TIED QUALITY DRIFT in {fam}: mean_rel_diff={mean_rel * 100:+.4f}% "
+                    f"exceeds ±{TIED_MEAN_REL_LIMIT * 100:.2f}%"
+                )
+            if max_pos_rel > TIED_MAX_REGRESSION_LIMIT:
+                failures.append(
+                    f"TIED CASE REGRESSION in {fam}: max_pos_rel_diff={max_pos_rel * 100:+.4f}% "
+                    f"exceeds +{TIED_MAX_REGRESSION_LIMIT * 100:.2f}%"
+                )
         mean_pct = round(mean_rel * 100.0, 6) + 0.0
         max_abs_pct = round(max_abs_rel * 100.0, 6) + 0.0
+        max_pos_pct = round(max_pos_rel * 100.0, 6) + 0.0
         summary_rows.append({
             "family": fam,
             "regime": "exact" if stats["exact_regime"] else "tied",
@@ -689,6 +784,7 @@ def main():
             "pcst_fast_better": stats["pcst_fast_better"],
             "mean_rel_diff_pct": mean_pct,
             "max_abs_rel_diff_pct": max_abs_pct,
+            "max_pos_rel_diff_pct": max_pos_pct,
         })
 
     report = {
@@ -716,16 +812,17 @@ def main():
         )
         print(
             f"{'Family':26s} {'Regime':6s} {'Exact':9s} {'ObjTie':9s} {'SX<Ref':7s} {'Ref<SX':7s} "
-            f"{'MeanDiff':10s} {'Max|Diff|':10s}"
+            f"{'MeanDiff':10s} {'Max+Diff':10s} {'Max|Diff|':10s}"
         )
-        print("-" * 92)
+        print("-" * 103)
         for r in summary_rows:
             exact_str = f"{r['exact_matches']}/{r['cases']}"
             obj_str = f"{r['obj_matches']}/{r['cases']}"
             print(
                 f"{r['family']:26s} {r['regime']:6s} {exact_str:9s} {obj_str:9s} "
                 f"{r['steinerx_better']:7d} {r['pcst_fast_better']:7d} "
-                f"{r['mean_rel_diff_pct']:+9.4f}% {r['max_abs_rel_diff_pct']:9.4f}%"
+                f"{r['mean_rel_diff_pct']:+9.4f}% {r['max_pos_rel_diff_pct']:+9.4f}% "
+                f"{r['max_abs_rel_diff_pct']:9.4f}%"
             )
         if failures:
             print(f"\nFAILED ({len(failures)} issues):")
@@ -735,7 +832,8 @@ def main():
             print(
                 f"\nPASSED: {report['exact_matches']}/{report['exact_cases']} exact-regime "
                 f"cases matched pcst_fast identically; all {report['tied_cases']} tied-regime "
-                f"cases feasible and within ±{TIED_MEAN_REL_LIMIT * 100:.1f}% mean relative diff."
+                f"cases feasible and within ±{TIED_MEAN_REL_LIMIT * 100:.1f}% mean / "
+                f"+{TIED_MAX_REGRESSION_LIMIT * 100:.1f}% max single-case relative diff."
             )
 
     if failures:

@@ -900,3 +900,185 @@ def test_to_networkx_preserves_reserved_attribute_names() -> None:
     # Fresh Graph without reference graph using a reserved weight attribute name.
     fresh = sol_sg.to_networkx(weight="u_of_edge")
     assert fresh.edges["x", "y"]["u_of_edge"] == pytest.approx(2.0)
+
+
+def test_strong_pruning_numerical_precision_mixed_magnitudes() -> None:
+    g = Graph.from_edges([(0, 1, 0.75)], nodes=range(3))
+
+    for huge in (1e16, 1e20, 1e40, 1e100, 1e300):
+        prizes = [0.0, huge, 1.0]
+        strong_sol = prize_collecting_tree(g, prizes=prizes, pruning="strong")
+        gw_sol = prize_collecting_tree(g, prizes=prizes, pruning="gw")
+        assert strong_sol.nodes == (1,)
+        assert strong_sol.edges == ()
+        assert strong_sol.objective == 1.0
+        assert strong_sol.objective <= gw_sol.objective
+
+        # Reusable Solver and BatchSolver (dense and sparse) agree.
+        solver = Solver(g)
+        s_dense = solver.prize_collecting_tree(prizes=prizes, pruning="strong")
+        s_sparse = solver.prize_collecting_tree(prizes={1: huge, 2: 1.0}, pruning="strong")
+        assert s_dense.nodes == (1,) and s_dense.objective == 1.0
+        assert s_sparse.nodes == (1,) and s_sparse.objective == 1.0
+
+        batch = BatchSolver(g, workers=2)
+        b_sols = batch.prize_collecting_tree(prizes=[{1: huge, 2: 1.0}], pruning="strong")
+        assert b_sols[0].nodes == (1,) and b_sols[0].objective == 1.0
+
+    # Reversed vertex order yields the same optimal selection.
+    g_rev = Graph.from_edges([(1, 0, 0.75)], nodes=range(3))
+    sol_rev = prize_collecting_tree(g_rev, prizes=[1e20, 0.0, 1.0], pruning="strong")
+    assert sol_rev.nodes == (0,)
+    assert sol_rev.objective == 1.0
+
+    # Small positive margin above edge cost is still preserved against a 1e40 prize.
+    sol_keep = prize_collecting_tree(g, prizes=[0.76, 1e40, 1.0], pruning="strong")
+    assert sol_keep.nodes == (0, 1)
+    assert sol_keep.objective == pytest.approx(1.75)
+
+
+def test_to_networkx_validates_multigraph_source_ids_and_parallel_edges() -> None:
+    nx = pytest.importorskip("networkx")
+
+    # Audit reproducer: inconsistent 3-tuple source_edge_ids must not change topology.
+    mg = nx.MultiGraph()
+    mg.add_edge("a", "b", key=0, weight=1.0, tag="ab")
+    mg.add_edge("c", "d", key=0, weight=1.0, tag="cd")
+
+    g_bad = Graph.from_edges([("a", "b", 1.0)], source_edge_ids=[("c", "d", 0)])
+    sol_bad = prize_collecting_tree(g_bad, prizes={"a": 5.0, "b": 5.0})
+    with pytest.raises(ValueError, match="does not match selected edge endpoints"):
+        sol_bad.to_networkx(mg)
+
+    # Valid reversed endpoints in a 3-tuple source_edge_id work for undirected MultiGraph.
+    g_rev = Graph.from_edges([("a", "b", 1.0)], source_edge_ids=[("b", "a", 0)])
+    sol_rev = prize_collecting_tree(g_rev, prizes={"a": 5.0, "b": 5.0})
+    sub_rev = sol_rev.to_networkx(mg)
+    assert set(sub_rev.nodes) == {"a", "b"}
+    assert list(sub_rev.edges(keys=True, data=True)) == [
+        ("a", "b", 0, {"weight": 1.0, "tag": "ab"})
+    ]
+
+    # Matching endpoints with missing key in MultiGraph raises KeyError.
+    g_missing_key = Graph.from_edges([("a", "b", 1.0)], source_edge_ids=[("a", "b", "nope")])
+    sol_missing_key = prize_collecting_tree(g_missing_key, prizes={"a": 5.0, "b": 5.0})
+    with pytest.raises(KeyError):
+        sol_missing_key.to_networkx(mg)
+
+    # Parallel edges without source_edge_ids: unique matching weight succeeds.
+    mg_par = nx.MultiGraph()
+    mg_par.add_edge("a", "b", key="slow", weight=5.0, tag="slow")
+    mg_par.add_edge("a", "b", key="fast", weight=1.0, tag="fast")
+    g_plain = Graph.from_edges([("a", "b", 5.0), ("a", "b", 1.0)])
+    sol_plain = prize_collecting_tree(g_plain, prizes={"a": 5.0, "b": 5.0})
+    sub_plain = sol_plain.to_networkx(mg_par)
+    assert list(sub_plain.edges(keys=True, data=True)) == [
+        ("a", "b", "fast", {"weight": 1.0, "tag": "fast"})
+    ]
+
+    # Non-3-tuple custom source_edge_ids also copy original attributes cleanly when unambiguous.
+    g_custom = Graph.from_edges(
+        [("a", "b", 5.0), ("a", "b", 1.0)], source_edge_ids=["e0", "e1"]
+    )
+    sol_custom = prize_collecting_tree(g_custom, prizes={"a": 5.0, "b": 5.0})
+    sub_custom = sol_custom.to_networkx(mg_par)
+    assert list(sub_custom.edges(keys=True, data=True)) == [
+        ("a", "b", "fast", {"weight": 1.0, "tag": "fast"})
+    ]
+
+    # Unmatched weight among parallel edges raises ValueError (no silent first-edge fallback).
+    g_unmatched = Graph.from_edges([("a", "b", 2.0)])
+    sol_unmatched = prize_collecting_tree(g_unmatched, prizes={"a": 5.0, "b": 5.0})
+    with pytest.raises(ValueError, match="no parallel edge"):
+        sol_unmatched.to_networkx(mg_par)
+
+    # weight=None with parallel edges raises ValueError instead of picking arbitrarily.
+    with pytest.raises(ValueError, match="cannot disambiguate"):
+        sol_plain.to_networkx(mg_par, weight=None)
+
+    # Equal-weight parallel edges without (u, v, key) source_edge_ids raise ValueError.
+    mg_tied = nx.MultiGraph()
+    mg_tied.add_edge("a", "b", key="k1", weight=1.0, tag="one")
+    mg_tied.add_edge("a", "b", key="k2", weight=1.0, tag="two")
+    with pytest.raises(ValueError, match="ambiguous parallel edges"):
+        sol_plain.to_networkx(mg_tied)
+
+    # Boolean weight must not falsely match numeric cost 1.0.
+    mg_bool = nx.MultiGraph()
+    mg_bool.add_edge("a", "b", key="b1", weight=True)
+    mg_bool.add_edge("a", "b", key="b2", weight=2.0)
+    with pytest.raises(ValueError, match="no parallel edge"):
+        sol_plain.to_networkx(mg_bool)
+
+    # Single edge between (u, v) in MultiGraph is unambiguous even with weight=None.
+    sub_single = sol_unmatched.to_networkx(mg, weight=None)
+    assert list(sub_single.edges(keys=True, data=True)) == [
+        ("a", "b", 0, {"weight": 1.0, "tag": "ab"})
+    ]
+
+    # Identity-aware matching: NaN node object (self != self, but self is self) round-trips.
+    nan_node = float("nan")
+    mg_nan = nx.MultiGraph()
+    mg_nan.add_edge(nan_node, "b", key="k", weight=1.0, tag="nan_edge")
+    g_nan = Graph.from_networkx(mg_nan)
+    sol_nan = prize_collecting_tree(g_nan, prizes={nan_node: 5.0, "b": 5.0})
+    sub_nan = sol_nan.to_networkx(mg_nan)
+    assert len(sub_nan.edges) == 1
+    assert sub_nan.edges[nan_node, "b", "k"]["tag"] == "nan_edge"
+
+
+def test_graph_from_edges_rejects_none_vertex_labels() -> None:
+    with pytest.raises(ValueError, match="None cannot be a vertex label"):
+        Graph.from_edges([(None, "a", 10.0)])
+    with pytest.raises(ValueError, match="None cannot be a vertex label"):
+        Graph.from_edges([("a", None, 10.0)])
+    with pytest.raises(ValueError, match="None cannot be a vertex label"):
+        Graph.from_edges([], nodes=[None, "a"])
+    # Tuple labels containing None remain valid hashable non-None labels.
+    g_tup = Graph.from_edges([((None, 0), "a", 1.0)])
+    sol = prize_collecting_tree(g_tup, prizes={"a": 1.0}, required_node=(None, 0))
+    assert (None, 0) in sol.nodes
+
+
+def test_batch_solver_accepts_arbitrary_mapping_sequences() -> None:
+    from collections import UserDict, UserList
+    from collections.abc import Sequence
+    from types import MappingProxyType
+
+    class CustomSequence(Sequence):
+        def __init__(self, items):
+            self._items = tuple(items)
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+        def __len__(self):
+            return len(self._items)
+
+    g = Graph.from_edges([("a", "b", 1.0), ("b", "c", 1.5)])
+    batch = BatchSolver(g, workers=2)
+
+    # Audit reproducer: UserList of mappings (and MappingProxyType / UserDict / custom Sequence).
+    ul = UserList([{"a": 4.0, "c": 5.0}, UserDict({"a": 1.0})])
+    tree_sols = batch.prize_collecting_tree(prizes=ul)
+    assert len(tree_sols) == 2
+    assert tree_sols[0].objective == pytest.approx(2.5)
+    assert tree_sols[1].nodes == ("a",)
+
+    cs = CustomSequence([MappingProxyType({"a": 4.0, "b": 4.0, "c": 4.0})])
+    forest_sols = batch.prize_collecting_forest(prizes=cs, num_trees=2)
+    assert len(forest_sols) == 1
+    assert forest_sols[0].num_components == 2
+
+    # Empty custom Sequence returns empty batch; empty str/bytes must NOT be treated as mapping batch.
+    assert batch.prize_collecting_tree(prizes=UserList([])) == []
+    with pytest.raises(ValueError):
+        batch.prize_collecting_tree(prizes="")
+    with pytest.raises(ValueError):
+        batch.prize_collecting_tree(prizes=b"")
+
+    # 2D numeric UserList still routes to dense array conversion.
+    dense_ul = UserList([[4.0, 0.0, 5.0], [1.0, 0.0, 0.0]])
+    dense_sols = batch.prize_collecting_tree(prizes=dense_ul)
+    assert dense_sols[0].objective == pytest.approx(2.5)
+    assert dense_sols[1].nodes == ("a",)
