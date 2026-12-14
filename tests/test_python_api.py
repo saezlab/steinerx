@@ -15,8 +15,10 @@ from steinerx import (
     Graph,
     Solution,
     Solver,
+    multi_source_distances,
     prize_collecting_forest,
     prize_collecting_tree,
+    steiner_tree,
 )
 from steinerx.experimental import (
     GrowthResult,
@@ -728,3 +730,173 @@ def test_batch_solver_deterministic_lowest_index_error() -> None:
                     prizes=val_arr,
                     return_solution=False,
                 )
+
+
+def test_steiner_tree_labeled_solver_batch_and_networkx_parity() -> None:
+    nx = pytest.importorskip("networkx")
+
+    nx_g = nx.Graph()
+    nx_g.add_weighted_edges_from(
+        [
+            ("A", "X", 2.0),
+            ("B", "X", 1.0),
+            ("C", "X", 1.0),
+            ("A", "B", 5.0),
+            ("C", "D", 2.5),
+            ("B", "D", 4.0),
+        ]
+    )
+    nx_g.add_node("ISOLATED")
+
+    g = Graph.from_networkx(nx_g)
+    sol = steiner_tree(g, terminals=["A", "B", "C"])
+    assert set(sol.nodes) == {"A", "B", "C", "X"}
+    assert sol.num_components == 1
+    assert sol.objective == pytest.approx(4.0)
+
+    sub = sol.to_networkx(nx_g)
+    assert set(sub.nodes) == {"A", "B", "C", "X"}
+    assert nx.is_tree(sub)
+
+    nx_ref = nx.algorithms.approximation.steiner_tree(
+        nx_g.subgraph(["A", "B", "C", "D", "X"]),
+        ["A", "B", "C"],
+        weight="weight",
+        method="mehlhorn",
+    )
+    nx_cost = sum(d["weight"] for _, _, d in nx_ref.edges(data=True))
+    assert sol.objective == pytest.approx(nx_cost)
+
+    # Single terminal and duplicates.
+    single = steiner_tree(g, terminals=["ISOLATED", "ISOLATED"])
+    assert single.nodes == ("ISOLATED",)
+    assert single.edges == ()
+    assert single.objective == 0.0
+
+    # Reusable Solver and parallel BatchSolver match one-shot bit-for-bit.
+    queries = [["A", "B", "C"], ["A", "D"], ["C"], ["A", "B", "C", "D"]]
+    solver = Solver(g)
+    b1 = BatchSolver(g, workers=1)
+    b4 = BatchSolver(g, workers=4)
+
+    sols1 = b1.steiner_tree(terminals=queries)
+    sols4 = b4.steiner_tree(terminals=queries)
+    summary4 = b4.steiner_tree(terminals=queries, return_solution=False)
+
+    assert len(summary4) == len(queries)
+    for i, q in enumerate(queries):
+        exp = solver.steiner_tree(terminals=q)
+        for got in (sols1[i], sols4[i]):
+            assert np.array_equal(got.node_indices, exp.node_indices)
+            assert np.array_equal(got.edge_indices, exp.edge_indices)
+            assert got.objective == exp.objective
+        assert summary4.objectives[i] == exp.objective
+        assert summary4.node_counts[i] == len(exp.node_indices)
+        assert summary4.edge_counts[i] == len(exp.edge_indices)
+        assert summary4.component_counts[i] == 1
+
+    # Validation errors.
+    with pytest.raises(ValueError):
+        steiner_tree(g, terminals=[])
+    with pytest.raises(ValueError, match="connected"):
+        steiner_tree(g, terminals=["A", "ISOLATED"])
+    with pytest.raises(KeyError):
+        steiner_tree(g, terminals=["A", "UNKNOWN"])
+
+
+def test_multi_source_distances_voronoi_and_cutoff() -> None:
+    g = Graph.from_edges(
+        [("A", "B", 1.0), ("B", "C", 2.0), ("C", "D", 1.0)],
+        nodes=["A", "B", "C", "D", "Z"],
+    )
+    dists, nearest = multi_source_distances(g, sources=["A", "D"])
+    assert not dists.flags.writeable
+    assert not nearest.flags.writeable
+    assert np.allclose(dists[:4], [0.0, 1.0, 1.0, 0.0])
+    assert np.isinf(dists[4])
+    assert list(nearest) == [0, 0, 3, 3, -1]
+
+    # Reusable Solver matches and respects cutoff + targets.
+    solver = Solver(g)
+    d_cut, n_cut = solver.multi_source_distances(sources=["A"], cutoff=1.0)
+    assert np.allclose(d_cut[:2], [0.0, 1.0])
+    assert np.all(np.isinf(d_cut[2:]))
+    assert list(n_cut) == [0, 0, -1, -1, -1]
+
+    d_tgt, n_tgt = multi_source_distances(g, sources=["A", "D"], targets=["Z", "C", "B"])
+    assert np.isinf(d_tgt[0])
+    assert np.allclose(d_tgt[1:], [1.0, 1.0])
+    assert list(n_tgt) == [-1, 3, 0]
+
+    d_tgt_s, n_tgt_s = solver.multi_source_distances(
+        sources=["A"], targets=["D", "B"], cutoff=1.5
+    )
+    assert np.isinf(d_tgt_s[0])
+    assert d_tgt_s[1] == pytest.approx(1.0)
+    assert list(n_tgt_s) == [-1, 0]
+
+    # Audit regressions: irrelevant overflowing path + consistent bool rejection.
+    g_big = Graph.from_arrays(
+        [[0, 1], [0, 2], [1, 2]],
+        edge_costs=[1e308, 1.1e308, 1e308],
+        num_nodes=3,
+    )
+    d_big, n_big = multi_source_distances(g_big, sources=[0])
+    assert list(d_big) == [0.0, 1e308, 1.1e308]
+    assert list(n_big) == [0, 0, 0]
+    d_big_cut, _ = multi_source_distances(g_big, sources=[0], cutoff=1e308)
+    assert d_big_cut[0] == 0.0 and d_big_cut[1] == 1e308 and np.isinf(d_big_cut[2])
+
+    with pytest.raises(ValueError):
+        steiner_tree(g_big, terminals=[False, 1])
+    with pytest.raises(ValueError):
+        BatchSolver(g_big).steiner_tree(terminals=[[False, 1]])
+    with pytest.raises(ValueError):
+        multi_source_distances(g_big, sources=[False])
+
+    with pytest.raises(ValueError):
+        multi_source_distances(g, sources=[])
+    with pytest.raises(ValueError):
+        multi_source_distances(g, sources=["A"], cutoff=-0.5)
+    with pytest.raises(KeyError):
+        multi_source_distances(g, sources=["NOPE"])
+
+
+def test_to_networkx_preserves_reserved_attribute_names() -> None:
+    nx = pytest.importorskip("networkx")
+
+    # MultiGraph edge attribute literally named "key" (plus reserved kwarg names on nodes/edges).
+    mg = nx.MultiGraph()
+    mg.add_node("a")
+    mg.nodes["a"]["node_for_adding"] = "meta_node"
+    mg.add_edge("a", "b", weight=1.0)
+    mg.edges["a", "b", 0]["key"] = "metadata"
+    mg.edges["a", "b", 0]["u_for_edge"] = "u_meta"
+    mg.edges["a", "b", 0]["v_for_edge"] = "v_meta"
+
+    sx_mg = Graph.from_networkx(mg)
+    sol_mg = steiner_tree(sx_mg, terminals=["a", "b"])
+    sub_mg = sol_mg.to_networkx(mg)
+    assert sub_mg.nodes["a"]["node_for_adding"] == "meta_node"
+    assert sub_mg.edges["a", "b", 0]["key"] == "metadata"
+    assert sub_mg.edges["a", "b", 0]["u_for_edge"] == "u_meta"
+    assert sub_mg.edges["a", "b", 0]["v_for_edge"] == "v_meta"
+
+    # Simple Graph with reserved kwarg names on edges and nodes.
+    sg = nx.Graph()
+    sg.add_node("x")
+    sg.nodes["x"]["node_for_adding"] = 123
+    sg.add_edge("x", "y", weight=2.0)
+    sg.edges["x", "y"]["u_of_edge"] = "u_val"
+    sg.edges["x", "y"]["v_of_edge"] = "v_val"
+
+    sx_sg = Graph.from_networkx(sg)
+    sol_sg = steiner_tree(sx_sg, terminals=["x", "y"])
+    sub_sg = sol_sg.to_networkx(sg)
+    assert sub_sg.nodes["x"]["node_for_adding"] == 123
+    assert sub_sg.edges["x", "y"]["u_of_edge"] == "u_val"
+    assert sub_sg.edges["x", "y"]["v_of_edge"] == "v_val"
+
+    # Fresh Graph without reference graph using a reserved weight attribute name.
+    fresh = sol_sg.to_networkx(weight="u_of_edge")
+    assert fresh.edges["x", "y"]["u_of_edge"] == pytest.approx(2.0)

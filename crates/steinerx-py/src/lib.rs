@@ -12,8 +12,9 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use steinerx::{
     BatchError, BatchSolver, BatchSummary, Forest, ForestError, Graph, GraphError, GrowthError,
-    GrowthResult, Problem, ProblemError, PruneError, Pruning, ScoreError, Solution, SolveError,
-    Solver, SparsePrizeBatch, grow_moats, gw_prune, score, solve, strong_prune,
+    GrowthResult, Problem, ProblemError, PruneError, Pruning, ScoreError, ShortestPathError,
+    Solution, SolveError, Solver, SparsePrizeBatch, SteinerTreeError, TerminalBatch, grow_moats,
+    gw_prune, multi_source_distances, score, solve, steiner_tree, strong_prune,
 };
 
 fn map_graph_err(err: GraphError) -> PyErr {
@@ -58,12 +59,34 @@ fn map_score_err(err: ScoreError) -> PyErr {
     }
 }
 
+fn map_steiner_tree_err(err: SteinerTreeError) -> PyErr {
+    match err {
+        SteinerTreeError::CostOverflow => PyOverflowError::new_err(err.to_string()),
+        SteinerTreeError::EmptyGraph
+        | SteinerTreeError::EmptyTerminals
+        | SteinerTreeError::TerminalOutOfRange { .. }
+        | SteinerTreeError::DisconnectedTerminals => PyValueError::new_err(err.to_string()),
+    }
+}
+
+fn map_shortest_path_err(err: ShortestPathError) -> PyErr {
+    match err {
+        ShortestPathError::DistanceOverflow { .. } => PyOverflowError::new_err(err.to_string()),
+        ShortestPathError::EmptyGraph
+        | ShortestPathError::EmptySources
+        | ShortestPathError::SourceOutOfRange { .. }
+        | ShortestPathError::TargetOutOfRange { .. }
+        | ShortestPathError::InvalidCutoff { .. } => PyValueError::new_err(err.to_string()),
+    }
+}
+
 fn map_solve_err(err: SolveError) -> PyErr {
     match err {
         SolveError::Problem(e) => map_problem_err(e),
         SolveError::Growth(e) => map_growth_err(e),
         SolveError::Prune(e) => map_prune_err(e),
         SolveError::Score(e) => map_score_err(e),
+        SolveError::SteinerTree(e) => map_steiner_tree_err(e),
     }
 }
 
@@ -78,7 +101,8 @@ fn map_batch_err(err: BatchError) -> PyErr {
                     | GrowthError::NonFiniteEventTime { .. },
                 )
                 | SolveError::Prune(PruneError::PayoffOverflow(_))
-                | SolveError::Score(ScoreError::ObjectiveOverflow),
+                | SolveError::Score(ScoreError::ObjectiveOverflow)
+                | SolveError::SteinerTree(SteinerTreeError::CostOverflow),
             ..
         } => PyOverflowError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
@@ -102,6 +126,27 @@ fn readonly_i64_array<'py>(
             PyOverflowError::new_err(format!("index {v} exceeds signed 64-bit integer range"))
         })?;
         out.push(converted);
+    }
+    let array = PyArray1::from_vec(py, out);
+    let kwargs = [("write", false)].into_py_dict(py)?;
+    array.call_method("setflags", (), Some(&kwargs))?;
+    Ok(array)
+}
+
+fn readonly_optional_i64_array<'py>(
+    py: Python<'py>,
+    values: &[usize],
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let mut out = Vec::with_capacity(values.len());
+    for &v in values {
+        if v == usize::MAX {
+            out.push(-1);
+        } else {
+            let converted = i64::try_from(v).map_err(|_| {
+                PyOverflowError::new_err(format!("index {v} exceeds signed 64-bit integer range"))
+            })?;
+            out.push(converted);
+        }
     }
     let array = PyArray1::from_vec(py, out);
     let kwargs = [("write", false)].into_py_dict(py)?;
@@ -632,6 +677,49 @@ fn py_prize_collecting_forest(
     })
 }
 
+#[pyfunction]
+#[pyo3(name = "steiner_tree")]
+fn py_steiner_tree(
+    py: Python<'_>,
+    graph: &CoreGraph,
+    terminals: PyReadonlyArray1<'_, i64>,
+) -> PyResult<CoreSolution> {
+    let terms = copy_usize_vec(terminals, "terminals")?;
+    let graph_arc = Arc::clone(&graph.inner);
+    let solution = py
+        .allow_threads(move || steiner_tree(graph_arc, &terms))
+        .map_err(map_steiner_tree_err)?;
+    Ok(CoreSolution {
+        inner: Arc::new(solution),
+    })
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "multi_source_distances",
+    signature = (graph, sources, targets=None, cutoff=None)
+)]
+fn py_multi_source_distances<'py>(
+    py: Python<'py>,
+    graph: &CoreGraph,
+    sources: PyReadonlyArray1<'_, i64>,
+    targets: Option<PyReadonlyArray1<'_, i64>>,
+    cutoff: Option<f64>,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<i64>>)> {
+    let src = copy_usize_vec(sources, "sources")?;
+    let tgts = match targets {
+        Some(arr) => Some(copy_usize_vec(arr, "targets")?),
+        None => None,
+    };
+    let graph_arc = Arc::clone(&graph.inner);
+    let result = py
+        .allow_threads(move || multi_source_distances(&graph_arc, &src, tgts.as_deref(), cutoff))
+        .map_err(map_shortest_path_err)?;
+    let distances = readonly_f64_array(py, result.distances())?;
+    let nearest = readonly_optional_i64_array(py, result.nearest_sources_raw())?;
+    Ok((distances, nearest))
+}
+
 enum ExtractedPrizes {
     Dense(Vec<f64>),
     Sparse(Vec<(usize, f64)>),
@@ -788,6 +876,49 @@ impl CoreSolver {
         Ok(CoreSolution {
             inner: Arc::new(solution),
         })
+    }
+
+    fn steiner_tree(
+        &self,
+        py: Python<'_>,
+        terminals: PyReadonlyArray1<'_, i64>,
+    ) -> PyResult<CoreSolution> {
+        let terms = copy_usize_vec(terminals, "terminals")?;
+        let solver_arc = Arc::clone(&self.inner);
+        let solution = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("solver mutex poisoned");
+                guard.steiner_tree(&terms)
+            })
+            .map_err(map_steiner_tree_err)?;
+        Ok(CoreSolution {
+            inner: Arc::new(solution),
+        })
+    }
+
+    #[pyo3(signature = (sources, targets=None, cutoff=None))]
+    fn multi_source_distances<'py>(
+        &self,
+        py: Python<'py>,
+        sources: PyReadonlyArray1<'_, i64>,
+        targets: Option<PyReadonlyArray1<'_, i64>>,
+        cutoff: Option<f64>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<i64>>)> {
+        let src = copy_usize_vec(sources, "sources")?;
+        let tgts = match targets {
+            Some(arr) => Some(copy_usize_vec(arr, "targets")?),
+            None => None,
+        };
+        let solver_arc = Arc::clone(&self.inner);
+        let result = py
+            .allow_threads(move || {
+                let mut guard = solver_arc.lock().expect("solver mutex poisoned");
+                guard.multi_source_distances(&src, tgts.as_deref(), cutoff)
+            })
+            .map_err(map_shortest_path_err)?;
+        let distances = readonly_f64_array(py, result.distances())?;
+        let nearest = readonly_optional_i64_array(py, result.nearest_sources_raw())?;
+        Ok((distances, nearest))
     }
 }
 
@@ -1077,6 +1208,47 @@ impl CoreBatchSolver {
             .map_err(map_batch_err)?;
         Ok(CoreBatchSummary { inner: summary })
     }
+
+    fn steiner_trees(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        terminals: PyReadonlyArray1<'_, i64>,
+    ) -> PyResult<Vec<CoreSolution>> {
+        let off = copy_usize_vec(offsets, "offsets")?;
+        let terms = copy_usize_vec(terminals, "terminals")?;
+        let solver_arc = Arc::clone(&self.inner);
+        let sols = py
+            .allow_threads(move || {
+                let batch = TerminalBatch::new(&off, &terms)?;
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.steiner_trees(batch)
+            })
+            .map_err(map_batch_err)?;
+        Ok(sols
+            .into_iter()
+            .map(|s| CoreSolution { inner: Arc::new(s) })
+            .collect())
+    }
+
+    fn summarize_steiner_trees(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        terminals: PyReadonlyArray1<'_, i64>,
+    ) -> PyResult<CoreBatchSummary> {
+        let off = copy_usize_vec(offsets, "offsets")?;
+        let terms = copy_usize_vec(terminals, "terminals")?;
+        let solver_arc = Arc::clone(&self.inner);
+        let summary = py
+            .allow_threads(move || {
+                let batch = TerminalBatch::new(&off, &terms)?;
+                let mut guard = solver_arc.lock().expect("batch solver mutex poisoned");
+                guard.summarize_steiner_trees(batch)
+            })
+            .map_err(map_batch_err)?;
+        Ok(CoreBatchSummary { inner: summary })
+    }
 }
 
 #[pymodule]
@@ -1095,5 +1267,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_score, m)?)?;
     m.add_function(wrap_pyfunction!(py_prize_collecting_tree, m)?)?;
     m.add_function(wrap_pyfunction!(py_prize_collecting_forest, m)?)?;
+    m.add_function(wrap_pyfunction!(py_steiner_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(py_multi_source_distances, m)?)?;
     Ok(())
 }

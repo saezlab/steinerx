@@ -86,8 +86,7 @@ fn measure(name: &str, candidate: &Forest, problem: &Problem) {
     let mut times = Vec::with_capacity(SAMPLES);
     for sample in 0..WARMUPS + SAMPLES {
         let start = Instant::now();
-        let result =
-            black_box(strong_prune(black_box(candidate), black_box(problem)).unwrap());
+        let result = black_box(strong_prune(black_box(candidate), black_box(problem)).unwrap());
         let elapsed = start.elapsed().as_nanos();
         drop(result);
         if sample >= WARMUPS {

@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "steinerx"
 version = "0.1.0"
-description = "Fast prize-collecting Steiner tree and forest routines backed by Rust"
+description = "Fast Steiner tree, prize-collecting Steiner, and shortest-path routines implemented in Rust"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
@@ -33,6 +33,16 @@ python-source = "python"
 module-name = "steinerx._core"
 manifest-path = "crates/steinerx-py/Cargo.toml"
 features = ["pyo3/extension-module"]
+exclude = [
+    "AGENTS.md",
+    "pixi.toml",
+    "pixi.lock",
+    "private/**",
+    "benchmarks/**",
+    "assets/**",
+    ".github/**",
+    "**/.DS_Store",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

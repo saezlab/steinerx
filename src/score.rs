@@ -62,7 +62,10 @@ impl fmt::Display for ScoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GraphMismatch => {
-                write!(formatter, "selection does not belong to the problem's graph")
+                write!(
+                    formatter,
+                    "selection does not belong to the problem's graph"
+                )
             }
             Self::ComponentCountMismatch { expected, actual } => write!(
                 formatter,
@@ -124,7 +127,8 @@ mod tests {
             }
         );
 
-        let rooted_problem = Problem::tree(Arc::clone(&graph), vec![0.0, 1.0, 2.0], Some(1)).unwrap();
+        let rooted_problem =
+            Problem::tree(Arc::clone(&graph), vec![0.0, 1.0, 2.0], Some(1)).unwrap();
         assert_eq!(
             score(&forest, &rooted_problem).unwrap_err(),
             ScoreError::MissingRequiredNode(1)

@@ -2,6 +2,7 @@
 name = "steinerx-py"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Python bindings for SteinerX built with PyO3 and rust-numpy"
 

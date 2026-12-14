@@ -338,8 +338,7 @@ fn run_case(
     // Measure Graph::new prep time, first solve (including lazy CSR construction
     // and Solver workspace init when `--solver` is enabled), cold single-solve
     // latency, and actual end-to-end fresh batch latency when requested.
-    let (graph_prep_ns, first_solve_ns, cold_median_ns, batch_end_to_end_ns) = if cold_samples > 0
-    {
+    let (graph_prep_ns, first_solve_ns, cold_median_ns, batch_end_to_end_ns) = if cold_samples > 0 {
         let mut prep_times = Vec::with_capacity(cold_samples);
         let mut first_solve_times = Vec::with_capacity(cold_samples);
         let mut cold_times = Vec::with_capacity(cold_samples);
@@ -515,7 +514,10 @@ fn run_case(
                         pruning,
                     )
                 };
-                *slot = Some((forest.node_indices().to_vec(), forest.edge_indices().to_vec()));
+                *slot = Some((
+                    forest.node_indices().to_vec(),
+                    forest.edge_indices().to_vec(),
+                ));
                 if q == 0 && q0_result.is_none() {
                     q0_result = Some((forest, obj));
                 }

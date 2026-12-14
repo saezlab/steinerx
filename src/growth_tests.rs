@@ -164,7 +164,9 @@ impl OracleCase<'_> {
             }
         };
         OracleResult {
-            nodes: (0..self.num_nodes).filter(|&node| surviving(node)).collect(),
+            nodes: (0..self.num_nodes)
+                .filter(|&node| surviving(node))
+                .collect(),
             edges: events
                 .iter()
                 .filter_map(|&(_, event)| match event {
@@ -573,6 +575,7 @@ enum Mode {
     Strong,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_pcst_fast_case(
     edges: &[[usize; 2]],
     prizes: &[f64],
@@ -797,6 +800,7 @@ fn pcst_fast_ported_suite() {
             [5, 8],
             [6, 8],
         ];
+        #[allow(clippy::excessive_precision)]
         let prizes = vec![
             0.032052554364677466,
             0.32473378289799926,
@@ -856,15 +860,7 @@ fn pcst_fast_ported_suite() {
     }
     // Simple6TestUnRootedGWPruning
     check_pcst_fast_case(
-        &[
-            [0, 1],
-            [1, 2],
-            [2, 3],
-            [3, 4],
-            [4, 5],
-            [5, 6],
-            [6, 7],
-        ],
+        &[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7]],
         &[100.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 100.0],
         &[0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
         None,
@@ -1492,7 +1488,10 @@ fn five_vertex_simultaneous_tie_preserves_dual_invariants_and_determinism() {
         let s_obj = score(&strong, &problem).unwrap();
         let g_obj = score(&gw, &problem).unwrap();
         assert!(s_obj <= g_obj);
-        assert!(s_obj == 7.0 || s_obj == 8.0, "unexpected tied objective {s_obj}");
+        assert!(
+            s_obj == 7.0 || s_obj == 8.0,
+            "unexpected tied objective {s_obj}"
+        );
     }
     assert_eq!(auto.events(), eager.events());
     assert_eq!(
@@ -1522,7 +1521,13 @@ fn stateless_dispatch_is_identical_before_and_after_csr_initialization() {
     // 35% positive prizes (above the 25% lazy threshold): must stay eager even
     // after a subsequent sparse query initializes the graph's lazy CSR.
     let mid_prizes: Vec<f64> = (0..num_nodes)
-        .map(|i| if i % 20 < 7 { 2.0 + (i % 3) as f64 } else { 0.0 })
+        .map(|i| {
+            if i % 20 < 7 {
+                2.0 + (i % 3) as f64
+            } else {
+                0.0
+            }
+        })
         .collect();
     let mid_problem = Problem::tree(Arc::clone(&graph), mid_prizes, None).unwrap();
 

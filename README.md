@@ -1,45 +1,44 @@
 # SteinerX
 
-Fast Prize-Collecting Steiner Trees and Forests for Python, backed by Rust.
+Fast Steiner tree, prize-collecting Steiner tree/forest, and multi-source shortest-path routines for Python, implemented in Rust.
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-DEA584?logo=rust&logoColor=white)](Cargo.toml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![NumPy 1.24+ | 2.x](https://img.shields.io/badge/numpy-1.24%2B%20%7C%202.x-013243?logo=numpy&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-SteinerX is a fast, memory-efficient Rust implementation of the adaptive Goemans–Williamson algorithm (as in [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)), with ergonomic Python bindings and a standalone Rust core crate. It is developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
+![SteinerX selects six edges through four unprized nodes to connect prizes 6, 7 and 5. Omitting prize 1 brings the total cost to 7.](assets/prize-collecting-tree.svg)
 
-Compared to `pcst_fast`, SteinerX:
+*Why skip the last prize? Reaching it would cost three more edges. Leaving it out costs just one.*
 
-- Runs faster across single-shot, repeated, and sparse workloads while using **39%–42% less peak memory** on 65k-node graphs.
-- Accepts arbitrary hashable Python node labels as well as dense NumPy arrays and NetworkX graphs.
-- Builds an immutable `Graph` once and reuses it across queries via stateful `Solver` workspaces and multi-threaded, GIL-releasing `BatchSolver` workers.
-- Matches C++ `pcst_fast` identically on selected nodes, edges, and objective values across continuous-weight benchmarks.
+SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in weighted undirected graphs. Given a network with edge costs and a set of target or scored vertices, SteinerX lets you:
+
+- **Find prize-collecting Steiner trees and forests (`prize_collecting_tree`, `prize_collecting_forest`):** connect high-value vertices while automatically skipping vertices whose connection cost outweighs their prize.
+- **Connect all mandatory terminals (`steiner_tree`):** compute a fast 2-approximate Steiner tree spanning every required terminal via Mehlhorn's algorithm.
+- **Compute multi-source distances and Voronoi regions (`multi_source_distances`):** measure shortest distances and nearest sources across a graph, with optional early-stopping targets and distance cutoffs.
+- **Run thousands of repeated or parallel queries (`Solver`, `BatchSolver`):** prepare an immutable `Graph` once, reuse generation-stamped workspaces across sparse queries, and execute batches across Rust worker threads with the Python GIL released.
+
+| Benchmark | Result |
+| :--- | :--- |
+| **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5x faster** (single-threaded) · **39%–42% less peak memory** (65k nodes) · exact node/edge/objective parity |
+| **Steiner tree vs NetworkX (`mehlhorn`)** | **23x–26x faster** single-threaded (**~80x–90x** with 4 `BatchSolver` workers) · matching costs ($\le 4\times 10^{-16}$ rel. diff) |
+| **Parallel batches (`BatchSolver`)** | **3x–4.5x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, and NetworkX |
+
+Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
 
 > **Status:** Early alpha (`0.1.0`). APIs may evolve before `1.0`.
 
-## Problem Formulation
-
-Given an undirected (multi)graph `G = (V, E)` with finite non-negative edge costs `c(e) >= 0` and node prizes `p(v) >= 0`, SteinerX finds a tree (or `num_trees`-component forest) `F = (V_F, E_F)` minimizing:
-
-```text
-objective(F) = sum(c(e) for e in E_F) + sum(p(v) for v not in V_F)
-```
-
-That is, **selected edge costs plus the prizes of omitted vertices** (lower is better).
-
-- **Approximation guarantee:** SteinerX runs an `O(m log n)` primal-dual approximation algorithm (a 2-approximation for unrooted and rooted trees), not an exact ILP solver.
-- **Pruning modes:** `"strong"` (default) applies exact dynamic-programming optimal subtree pruning to the grown components and always achieves an objective less than or equal to `"gw"` (classic Goemans–Williamson reverse-delete pruning).
-
 ## Installation
 
-Prebuilt wheels are not yet published on PyPI. Building from source requires **Python 3.9+**, **NumPy 1.24+** (1.x or 2.x), and **Rust 1.85+** (Rust edition 2024).
+```bash
+pip install steinerx
+```
+
+Prebuilt `abi3` wheels are provided for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x64`) targeting Python 3.9+ and NumPy 1.24+ / 2.x.
+
+To install the latest development version from source (requires **Rust 1.88+**):
 
 ```bash
-# From a local checkout:
-pip install .
-
-# Or directly from GitHub:
 pip install git+https://github.com/saezlab/steinerx.git
 ```
 
@@ -90,7 +89,7 @@ forest = prize_collecting_forest(
 
 ### Repeated Queries with `Solver`
 
-For repeated queries on the same graph, wrap the `Graph` in a `Solver`. It retains generation-stamped scratch buffers so sparse `dict` prize queries skip per-query `O(n + m)` allocation and array zeroing:
+For repeated queries on the same graph, wrap the `Graph` in a `Solver`. It retains generation-stamped scratch buffers so sparse `dict` prize queries skip per-query $O(n + m)$ allocation and array zeroing:
 
 ```python
 import numpy as np
@@ -113,7 +112,7 @@ sol = solver.prize_collecting_tree(prizes=np.array([5.0, 0.0, 5.0, 0.0]))
 
 ### Parallel Batch Solving with `BatchSolver`
 
-Use `BatchSolver` to evaluate many independent prize vectors in parallel across Rust worker threads. It shares the immutable `Graph`, gives each worker its own reusable workspace, releases the Python GIL, and returns results in deterministic input order:
+Use `BatchSolver` to evaluate many independent prize vectors (or terminal sets) in parallel across Rust worker threads. It shares the immutable `Graph`, gives each worker its own reusable workspace, releases the Python GIL, and returns results in deterministic input order:
 
 ```python
 from steinerx import BatchSolver
@@ -133,7 +132,27 @@ summary = batch.prize_collecting_tree(prizes=queries, return_solution=False)
 print(summary.objectives, summary.node_counts, summary.edge_counts)
 ```
 
-For large sparse numeric batches, `BatchSolver.prize_collecting_tree_sparse` and `BatchSolver.prize_collecting_forest_sparse` accept CSR-encoded `(offsets, nodes, prizes)` arrays directly.
+For large sparse numeric batches, `BatchSolver.prize_collecting_tree_sparse`, `BatchSolver.prize_collecting_forest_sparse`, and `BatchSolver.steiner_tree_sparse` accept CSR-encoded arrays directly.
+
+### Mandatory-Terminal Steiner Trees & Multi-Source Distances
+
+For classical minimum-cost Steiner trees where all specified terminals must be connected (no node prizes), use `steiner_tree` (Mehlhorn's 2-approximation), which also supports reusable `Solver` and parallel `BatchSolver` workflows:
+
+```python
+from steinerx import multi_source_distances, steiner_tree
+
+# Connect all mandatory terminals approximately via Mehlhorn's algorithm
+st = steiner_tree(graph, terminals=["EGFR", "KRAS", "AKT1"])
+print(st.nodes, st.objective)
+
+# Multi-source shortest distances and Voronoi nearest-source indices
+dists, nearest = multi_source_distances(graph, sources=["EGFR", "AKT1"])
+
+# Early-stopping target-limited distances with optional cutoff
+t_dists, t_nearest = multi_source_distances(
+    graph, sources=["EGFR"], targets=["KRAS", "AKT1"], cutoff=5.0
+)
+```
 
 ### NetworkX Integration
 
@@ -180,13 +199,15 @@ vertices, edges = sol.node_indices, sol.edge_indices
 | `Graph.from_networkx(graph, *, weight="weight", default_cost=1.0)` | Convert an undirected NetworkX `Graph` or `MultiGraph`. |
 | `prize_collecting_tree(graph, *, prizes, required_node=None, pruning="strong")` | One-shot unrooted or rooted tree solve. |
 | `prize_collecting_forest(graph, *, prizes, num_trees, pruning="strong")` | One-shot `num_trees`-component forest solve. |
-| `Solver(graph)` | Reusable workspace bound to `graph` for repeated single-query solves (`prize_collecting_tree`, `prize_collecting_forest`). |
-| `BatchSolver(graph, workers=1)` | Parallel GIL-releasing batch solver with dense, mapping, and CSR sparse entry points. |
+| `steiner_tree(graph, *, terminals)` | Mandatory-terminal Steiner tree 2-approximation (Mehlhorn's algorithm). |
+| `multi_source_distances(graph, *, sources, targets=None, cutoff=None)` | Multi-source Dijkstra distances and Voronoi nearest-source indices, with optional early-stopping `targets` and distance `cutoff`. |
+| `Solver(graph)` | Reusable workspace bound to `graph` for repeated PCST/PCSF, Mehlhorn `steiner_tree`, and `multi_source_distances` queries. |
+| `BatchSolver(graph, workers=1)` | Parallel GIL-releasing batch solver for PCST/PCSF (dense, mapping, CSR sparse) and `steiner_tree` batches. |
 | `Solution` / `Forest` | Result object exposing `.objective`, `.nodes`, `.edges`, `.node_indices`, `.edge_indices`, `.num_components`, and `.to_networkx(...)`. |
 | `BatchSummary` | Compact NumPy arrays (`.objectives`, `.node_counts`, `.edge_counts`, `.component_counts`) when `return_solution=False`. |
 | `steinerx.experimental` | Composable native stages (`PrizeCollectingProblem`, `grow_moats`, `gw_prune`, `strong_prune`, `score`). |
 
-The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust API (`Graph`, `Solver`, `BatchSolver`, `prize_collecting_tree`, `prize_collecting_forest`, and stage functions in `src/lib.rs`) with zero external crate dependencies.
+The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust API (`Graph`, `Solver`, `BatchSolver`, `prize_collecting_tree`, `prize_collecting_forest`, `steiner_tree`, `multi_source_distances`, and stage functions in `src/lib.rs`) with zero external crate dependencies.
 
 ## Performance
 
@@ -195,15 +216,27 @@ Benchmarked against C++ `pcst_fast` (`25ab31a2`, `clang -O3`) on Apple M5 (Pytho
 - **Up to 5x faster** from Python (5.4x in Rust) on sparse GraphRAG queries, and **1.6x–3x faster** across standard topologies and repeated-query workloads.
 - **~40% less memory** (39%–42% lower peak RSS at 65k nodes) in a memory-safe, zero-dependency Rust core.
 - **100% matching results** — identical selected nodes, edges, and objectives across 320 continuous-weight test graphs and edge cases (with standard tie-breaking on discrete integer weights).
+- **23x–26x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 3.4x–3.6x across 4 `BatchSolver` workers.
 
 ![SteinerX vs C++ pcst_fast overview](assets/benchmark_overview.png)
+
+### Mandatory-Terminal Steiner Tree vs NetworkX (`mehlhorn`)
+
+Measured on Apple M5 via [`benchmarks/bench_mehlhorn.py`](benchmarks/bench_mehlhorn.py) (40 queries per workload, single-query median and 4-worker `BatchSolver` total):
+
+| Workload | Nodes / Edges | Terminals | NetworkX (1q) | SteinerX `Solver` (1q) | 1q Speedup | `BatchSolver` 4w (40q) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `er_2k_k10` | 2,044 / 6,144 | 10 | 7.32 ms | 0.287 ms | **25.5x** | 3.17 ms (3.62x vs 1w) |
+| `er_16k_k20` | 16,341 / 49,152 | 20 | 74.43 ms | 2.910 ms | **25.6x** | 34.12 ms (3.47x vs 1w) |
+| `ba_16k_k20` | 16,384 / 32,765 | 20 | 52.14 ms | 2.197 ms | **23.7x** | 25.34 ms (3.44x vs 1w) |
 
 ### Feature Comparison with `pcst_fast`
 
 | Capability | SteinerX | `pcst_fast` |
 | :--- | :--- | :--- |
-| Core implementation | Rust (`O(m log n)`) | C++ (`O(m log n)`) |
+| Core implementation | Rust ($O(m \log n)$) | C++ ($O(m \log n)$) |
 | Unrooted, rooted & multi-tree forests | Yes (`strong` and `gw` pruning) | Yes (`strong` and `gw` pruning) |
+| Mandatory-terminal Steiner trees | Yes (Mehlhorn 2-approx) | No |
 | Input representations | Dense NumPy arrays, labeled `(u, v, cost)` edges, NetworkX | Dense `0..n-1` integer arrays only |
 | Graph & workspace reuse | Immutable `Graph` + reusable `Solver` | Rebuilt per call |
 | Parallel batch execution | Built-in `BatchSolver` (GIL-released) | Manual in Python |
@@ -212,11 +245,36 @@ Benchmarked against C++ `pcst_fast` (`25ab31a2`, `clang -O3`) on Apple M5 (Pytho
 
 See [benchmarks/README.md](benchmarks/README.md) for full tables, large-sparse (`262k`-node) sweeps, correctness checks, and reproduction scripts.
 
-## Algorithm & Implementation
+## Problem Formulation & Algorithms
 
-SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618) for prize-collecting Steiner trees. It uses the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00). For adaptive edge splitting and growth of forests with a specified number of trees, it follows Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)).
+### Prize-Collecting Steiner Trees and Forests
 
-For repeated queries with few nonzero prizes, SteinerX builds local edge heaps on demand. `Solver` accepts sparse prizes and reuses a workspace with generation counters so it can skip clearing the entire workspace between queries. `BatchSolver` runs independent queries in parallel, sharing the graph across workers and giving each worker its own workspace.
+Given an undirected (multi)graph $G = (V, E)$ with finite non-negative edge costs $c(e) \ge 0$ and vertex prizes $p(v) \ge 0$, `prize_collecting_tree` and `prize_collecting_forest` find a tree (or $k$-component forest) $F = (V_F, E_F)$ minimizing:
+
+$$
+\operatorname{objective}(F) = \sum_{e \in E_F} c(e) + \sum_{v \in V \setminus V_F} p(v)
+$$
+
+That is, **selected edge costs plus the prizes of omitted vertices** (lower is better).
+
+- **Approximation guarantee:** Adaptive Goemans–Williamson moat growth runs in $O(m \log n)$ time and provides a 2-approximation for unrooted and rooted trees (not an exact ILP solver).
+- **Pruning modes:** `"strong"` (default) applies exact dynamic-programming optimal subtree pruning to the grown components and always achieves an objective less than or equal to `"gw"` (classic Goemans–Williamson reverse-delete pruning).
+
+### Mandatory-Terminal Steiner Trees
+
+Given a non-empty terminal set $T \subseteq V$, `steiner_tree` finds a connected acyclic subgraph $F = (V_F, E_F)$ with $T \subseteq V_F$ minimizing:
+
+$$
+\operatorname{cost}(F) = \sum_{e \in E_F} c(e)
+$$
+
+Mehlhorn's Voronoi-based algorithm achieves a $2(1 - 1/|T|)$-approximation over a shared multi-source Dijkstra traversal (`IndexedMinHeap` binary heap with inter-region boundary deduplication), running in $O((n + m) \log n + b' \log b')$ where $b' \le \min(m, \binom{|T|}{2})$ for $|T| \le 256$.
+
+### Implementation Notes
+
+SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X).
+
+For repeated sparse queries, SteinerX builds local edge heaps on demand. `Solver` lazily allocates only the generation-stamped workspaces actually used (sharing a single Dijkstra workspace between `multi_source_distances` and `steiner_tree`) so repeated queries skip clearing dense arrays. `BatchSolver` runs independent queries in parallel, sharing the immutable graph across workers and giving each worker its own workspace.
 
 ## Development
 
@@ -231,7 +289,7 @@ pixi run clippy         # cargo clippy lints
 pixi run build-wheel    # Build release wheel with maturin
 ```
 
-Without Pixi (requires Rust 1.85+, Python 3.9+, `maturin`, `numpy`, `pytest`, and `networkx` for NetworkX tests):
+Without Pixi (requires Rust 1.88+, Python 3.9+, `maturin`, `numpy`, `pytest`, and `networkx` for NetworkX tests):
 
 ```bash
 cargo test -p steinerx --lib
@@ -241,15 +299,15 @@ pytest
 
 ## Citation & License
 
-SteinerX is developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`). Its growth and pruning routines are adapted from Ludwig Schmidt’s MIT-licensed [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast), which also serves as the benchmark baseline.
+SteinerX is developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`). Its growth and pruning routines are adapted from Ludwig Schmidt's MIT-licensed [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast), which also serves as the benchmark baseline.
 
 Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for full attribution.
 
-If you use SteinerX in academic work, please cite both this repository and the original `pcst_fast` papers:
+If you use SteinerX in academic work, please cite both this repository and the relevant algorithm papers:
 
 ```bibtex
 @software{steinerx,
-  title        = {SteinerX: Fast Prize-Collecting Steiner Trees and Forests in Rust and Python},
+  title        = {SteinerX: Fast Steiner Tree and Prize-Collecting Steiner Routines in Rust and Python},
   author       = {Rodriguez-Mier, Pablo},
   organization = {EMBL-EBI},
   note         = {Open Targets NetworkCommons (OTAR3096)},
@@ -275,6 +333,17 @@ If you use SteinerX in academic work, please cite both this repository and the o
   booktitle = {Workshop of the 11th DIMACS Implementation Challenge: Steiner Tree Problems},
   year      = {2014},
   url       = {https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf}
+}
+
+@article{mehlhorn1988faster,
+  title   = {A faster approximation algorithm for the Steiner problem in graphs},
+  author  = {Mehlhorn, Kurt},
+  journal = {Information Processing Letters},
+  volume  = {27},
+  number  = {3},
+  pages   = {125--128},
+  year    = {1988},
+  doi     = {10.1016/0020-0190(88)90066-X}
 }
 ```
 

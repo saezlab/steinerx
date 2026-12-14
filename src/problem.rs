@@ -177,10 +177,9 @@ impl fmt::Display for ProblemError {
                 formatter,
                 "prize vertex {node_index} is outside the range 0..{num_nodes}"
             ),
-            Self::DuplicatePrizeNode { node_index } => write!(
-                formatter,
-                "duplicate prize entry for vertex {node_index}"
-            ),
+            Self::DuplicatePrizeNode { node_index } => {
+                write!(formatter, "duplicate prize entry for vertex {node_index}")
+            }
             Self::InvalidPrize { node_index, prize } => write!(
                 formatter,
                 "vertex {node_index} has prize {prize}, which must be finite and nonnegative"

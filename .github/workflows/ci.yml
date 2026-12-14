@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.88.0", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: ${{ matrix.toolchain == 'stable' && 'rustfmt,clippy' || '' }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy -p steinerx --all-targets -- -D warnings
+      - name: Test Rust core (debug)
+        run: cargo test -p steinerx --lib
+      - name: Test Rust core (release)
+        run: cargo test -p steinerx --lib --release
+      - name: Test zero-dependency rustc core build
+        run: |
+          mkdir -p target
+          rustc --edition 2024 --test src/lib.rs -o target/steinerx_core_test
+          ./target/steinerx_core_test
+      - name: Build Rust docs
+        if: matrix.toolchain == 'stable'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p steinerx --no-deps
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install maturin
+        run: python -m pip install "maturin>=1.9,<2.0"
+      - name: Build sdist and inspect contents
+        run: |
+          maturin sdist --out dist
+          python - <<'PY'
+          import glob, tarfile
+          tarballs = glob.glob("dist/*.tar.gz")
+          assert len(tarballs) == 1, tarballs
+          with tarfile.open(tarballs[0], "r:gz") as tf:
+              names = tf.getnames()
+          for forbidden in ("AGENTS.md", "/private/", "/benchmarks/", "/assets/", "pixi.toml", "pixi.lock"):
+              bad = [n for n in names if forbidden in n]
+              assert not bad, f"unexpected sdist entries for {forbidden}: {bad}"
+          for required in ("LICENSE", "NOTICE", "README.md", "src/steiner_tree.rs", "src/shortest_path/dijkstra.rs"):
+              assert any(n.endswith(required) for n in names), f"missing {required} in sdist"
+          print(f"sdist OK ({len(names)} entries)")
+          PY
+      - name: Build wheel from sdist and test in isolated venv
+        run: |
+          python -m venv /tmp/sdist-venv
+          /tmp/sdist-venv/bin/pip install --upgrade pip
+          /tmp/sdist-venv/bin/pip install dist/*.tar.gz pytest "networkx>=3.0"
+          cp -r tests /tmp/sdist-tests
+          (cd /tmp && /tmp/sdist-venv/bin/pytest /tmp/sdist-tests)
+
+  build-wheels:
+    name: Build wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - os: macos-15
+            target: aarch64
+            manylinux: ""
+          - os: windows-latest
+            target: x64
+            manylinux: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  test-wheels:
+    name: Test abi3 wheel (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.numpy }})
+    needs: build-wheels
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: wheels-ubuntu-latest-x86_64
+            python: "3.9"
+            numpy: "numpy>=1.24,<2"
+          - os: ubuntu-latest
+            artifact: wheels-ubuntu-latest-x86_64
+            python: "3.11"
+            numpy: "numpy>=1.26,<2"
+          - os: ubuntu-latest
+            artifact: wheels-ubuntu-latest-x86_64
+            python: "3.13"
+            numpy: "numpy>=2.0"
+          - os: ubuntu-24.04-arm
+            artifact: wheels-ubuntu-24.04-arm-aarch64
+            python: "3.11"
+            numpy: "numpy>=1.26,<2"
+          - os: ubuntu-24.04-arm
+            artifact: wheels-ubuntu-24.04-arm-aarch64
+            python: "3.13"
+            numpy: "numpy>=2.0"
+          - os: macos-15
+            artifact: wheels-macos-15-aarch64
+            python: "3.9"
+            numpy: "numpy>=1.24,<2"
+          - os: macos-15
+            artifact: wheels-macos-15-aarch64
+            python: "3.13"
+            numpy: "numpy>=2.0"
+          - os: windows-latest
+            artifact: wheels-windows-latest-x64
+            python: "3.12"
+            numpy: "numpy>=2.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Install wheel and run pytest outside repo
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "${{ matrix.numpy }}" pytest "networkx>=3.0"
+          python -m pip install --no-index --find-links dist steinerx
+          cp -r tests "$RUNNER_TEMP/installed-tests"
+          cd "$RUNNER_TEMP"
+          python -c "import steinerx as sx; g = sx.Graph.from_edges([('a','b',1.0)]); assert sx.steiner_tree(g, terminals=['a','b']).objective == 1.0"
+          pytest "$RUNNER_TEMP/installed-tests"

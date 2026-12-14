@@ -1,0 +1,240 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: "Publish target for manual runs (tags always publish to PyPI + GitHub Release)"
+        type: choice
+        default: "none"
+        options:
+          - "none"
+          - "testpypi"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    name: Verify manifest versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Cargo.toml, steinerx-py/Cargo.toml, and pyproject.toml versions
+        run: |
+          python - <<'PY'
+          import os, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              py_ver = tomllib.load(f)["project"]["version"]
+          with open("Cargo.toml", "rb") as f:
+              rust_ver = tomllib.load(f)["package"]["version"]
+          with open("crates/steinerx-py/Cargo.toml", "rb") as f:
+              py_crate_ver = tomllib.load(f)["package"]["version"]
+
+          assert py_ver == rust_ver == py_crate_ver, (
+              f"version mismatch: pyproject={py_ver}, Cargo={rust_ver}, steinerx-py={py_crate_ver}"
+          )
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              expected_tag = f"v{py_ver}"
+              assert ref_name == expected_tag, (
+                  f"tag {ref_name!r} does not match manifest version {py_ver!r} (expected {expected_tag!r})"
+              )
+          print(f"Verified version {py_ver} (ref={ref_type}:{ref_name})")
+          PY
+
+  build-sdist:
+    name: Build & verify sdist
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist
+        run: |
+          python -m pip install "maturin>=1.9,<2.0"
+          maturin sdist --out dist
+      - name: Audit sdist contents and build in isolated venv
+        run: |
+          python - <<'PY'
+          import glob, tarfile
+          tarballs = glob.glob("dist/*.tar.gz")
+          assert len(tarballs) == 1, tarballs
+          with tarfile.open(tarballs[0], "r:gz") as tf:
+              names = tf.getnames()
+          for forbidden in ("AGENTS.md", "/private/", "/benchmarks/", "/assets/", "pixi.toml", "pixi.lock"):
+              bad = [n for n in names if forbidden in n]
+              assert not bad, f"unexpected sdist entries for {forbidden}: {bad}"
+          for required in ("LICENSE", "NOTICE", "README.md", "src/steiner_tree.rs", "src/shortest_path/dijkstra.rs"):
+              assert any(n.endswith(required) for n in names), f"missing {required} in sdist"
+          PY
+          python -m venv /tmp/sdist-venv
+          /tmp/sdist-venv/bin/pip install --upgrade pip
+          /tmp/sdist-venv/bin/pip install dist/*.tar.gz pytest "networkx>=3.0"
+          cp -r tests /tmp/sdist-tests
+          (cd /tmp && /tmp/sdist-venv/bin/pytest /tmp/sdist-tests)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  build-wheels:
+    name: Build wheel (${{ matrix.target }})
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - os: macos-15
+            target: aarch64
+            manylinux: ""
+          - os: windows-latest
+            target: x64
+            manylinux: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  test-wheels:
+    name: Smoke-test wheel (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.numpy }})
+    needs: build-wheels
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: dist-wheel-ubuntu-latest-x86_64
+            python: "3.9"
+            numpy: "numpy>=1.24,<2"
+          - os: ubuntu-latest
+            artifact: dist-wheel-ubuntu-latest-x86_64
+            python: "3.13"
+            numpy: "numpy>=2.0"
+          - os: ubuntu-24.04-arm
+            artifact: dist-wheel-ubuntu-24.04-arm-aarch64
+            python: "3.11"
+            numpy: "numpy>=1.26,<2"
+          - os: ubuntu-24.04-arm
+            artifact: dist-wheel-ubuntu-24.04-arm-aarch64
+            python: "3.13"
+            numpy: "numpy>=2.0"
+          - os: macos-15
+            artifact: dist-wheel-macos-15-aarch64
+            python: "3.9"
+            numpy: "numpy>=1.24,<2"
+          - os: macos-15
+            artifact: dist-wheel-macos-15-aarch64
+            python: "3.13"
+            numpy: "numpy>=2.0"
+          - os: windows-latest
+            artifact: dist-wheel-windows-latest-x64
+            python: "3.12"
+            numpy: "numpy>=2.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Install wheel and run pytest outside repo
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "${{ matrix.numpy }}" pytest "networkx>=3.0"
+          python -m pip install --no-index --find-links dist steinerx
+          cp -r tests "$RUNNER_TEMP/installed-tests"
+          cd "$RUNNER_TEMP"
+          pytest "$RUNNER_TEMP/installed-tests"
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
+    needs: [build-sdist, test-wheels]
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build-sdist, test-wheels]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  github-release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

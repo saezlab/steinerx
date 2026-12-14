@@ -52,6 +52,52 @@ impl<'a> SparsePrizeBatch<'a> {
     }
 }
 
+/// Compact CSR-encoded batch of mandatory-terminal queries for [`BatchSolver::steiner_trees`].
+///
+/// Query `q` (for `0 <= q < num_queries()`) has terminal vertex IDs
+/// `terminals[offsets[q]..offsets[q + 1]]`.
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalBatch<'a> {
+    offsets: &'a [usize],
+    terminals: &'a [usize],
+}
+
+impl<'a> TerminalBatch<'a> {
+    /// Validates and wraps a CSR-encoded terminal batch.
+    pub fn new(offsets: &'a [usize], terminals: &'a [usize]) -> Result<Self, BatchError> {
+        if offsets.is_empty() {
+            return Err(BatchError::InvalidOffsets(
+                "offsets must contain at least one element (length num_queries + 1)",
+            ));
+        }
+        if offsets[0] != 0 {
+            return Err(BatchError::InvalidOffsets("offsets[0] must be 0"));
+        }
+        for pair in offsets.windows(2) {
+            if pair[1] < pair[0] {
+                return Err(BatchError::InvalidOffsets(
+                    "offsets must be monotonically nondecreasing",
+                ));
+            }
+        }
+        if *offsets.last().unwrap() != terminals.len() {
+            return Err(BatchError::InvalidOffsets(
+                "offsets.last() must equal terminals.len()",
+            ));
+        }
+        Ok(Self { offsets, terminals })
+    }
+
+    pub fn num_queries(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    fn query_terminals(&self, q: usize) -> &'a [usize] {
+        &self.terminals[self.offsets[q]..self.offsets[q + 1]]
+    }
+}
+
 /// Aggregated per-query statistics returned when full [`Solution`] forests are not needed.
 #[derive(Debug, PartialEq)]
 pub struct BatchSummary {
@@ -297,6 +343,35 @@ impl BatchSolver {
         })
     }
 
+    /// Solves a batch of mandatory-terminal Steiner tree problems via Mehlhorn's algorithm.
+    pub fn steiner_trees(&mut self, batch: TerminalBatch<'_>) -> Result<Vec<Solution>, BatchError> {
+        let num_queries = batch.num_queries();
+        if self.executor.workers() > 1 && num_queries > 1 {
+            let _ = self.graph.incident_parts();
+        }
+        self.run_parallel(num_queries, |solver, q| {
+            solver
+                .steiner_tree(batch.query_terminals(q))
+                .map_err(SolveError::from)
+        })
+    }
+
+    /// Solves a batch of mandatory-terminal Steiner tree problems, returning compact summaries.
+    pub fn summarize_steiner_trees(
+        &mut self,
+        batch: TerminalBatch<'_>,
+    ) -> Result<BatchSummary, BatchError> {
+        let num_queries = batch.num_queries();
+        if self.executor.workers() > 1 && num_queries > 1 {
+            let _ = self.graph.incident_parts();
+        }
+        self.run_summary(num_queries, |solver, q| {
+            solver
+                .steiner_tree(batch.query_terminals(q))
+                .map_err(SolveError::from)
+        })
+    }
+
     fn validate_dense_matrix(
         &self,
         prizes_flat: &[f64],
@@ -385,7 +460,7 @@ fn rows_to_summary(rows: Vec<(f64, usize, usize, usize)>) -> BatchSummary {
 mod tests {
     use std::sync::Arc;
 
-    use super::{BatchError, BatchSolver, SparsePrizeBatch};
+    use super::{BatchError, BatchSolver, SparsePrizeBatch, TerminalBatch};
     use crate::{Graph, Pruning, Solver};
 
     fn make_test_graph() -> Arc<Graph> {
@@ -654,6 +729,47 @@ mod tests {
                     "dense batch with workers={workers} reported {err_dn:?}, expected query_index=1"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn batch_steiner_trees_matches_single_solver_across_workers() {
+        let graph = make_test_graph();
+        let n = graph.num_nodes();
+        let mut offsets = vec![0];
+        let mut terminals = Vec::new();
+        for q in 0..24 {
+            let k = 1 + (q % 6);
+            for j in 0..k {
+                terminals.push((q * 7 + j * 13) % n);
+            }
+            offsets.push(terminals.len());
+        }
+        let batch = TerminalBatch::new(&offsets, &terminals).unwrap();
+        let mut single = Solver::new(Arc::clone(&graph));
+        let mut b1 = BatchSolver::new(Arc::clone(&graph), 1).unwrap();
+        let mut b4 = BatchSolver::new(Arc::clone(&graph), 4).unwrap();
+
+        let sols1 = b1.steiner_trees(batch).unwrap();
+        let sols4 = b4.steiner_trees(batch).unwrap();
+        let sum4 = b4.summarize_steiner_trees(batch).unwrap();
+
+        assert_eq!(sols1.len(), 24);
+        assert_eq!(sols4.len(), 24);
+        for q in 0..24 {
+            let exp = single
+                .steiner_tree(&terminals[offsets[q]..offsets[q + 1]])
+                .unwrap();
+            assert_eq!(sols1[q].node_indices(), exp.node_indices());
+            assert_eq!(sols1[q].edge_indices(), exp.edge_indices());
+            assert_eq!(sols1[q].objective().to_bits(), exp.objective().to_bits());
+            assert_eq!(sols4[q].node_indices(), exp.node_indices());
+            assert_eq!(sols4[q].edge_indices(), exp.edge_indices());
+            assert_eq!(sols4[q].objective().to_bits(), exp.objective().to_bits());
+            assert_eq!(sum4.objectives()[q].to_bits(), exp.objective().to_bits());
+            assert_eq!(sum4.node_counts()[q], exp.node_indices().len());
+            assert_eq!(sum4.edge_counts()[q], exp.edge_indices().len());
+            assert_eq!(sum4.component_counts()[q], 1);
         }
     }
 }

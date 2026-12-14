@@ -1,4 +1,4 @@
-"""SteinerX: fast prize-collecting Steiner tree and forest routines backed by Rust."""
+"""SteinerX: fast Steiner tree, prize-collecting Steiner, and shortest-path routines implemented in Rust."""
 
 from __future__ import annotations
 
@@ -20,8 +20,10 @@ __all__ = [
     "Graph",
     "Solution",
     "Solver",
+    "multi_source_distances",
     "prize_collecting_forest",
     "prize_collecting_tree",
+    "steiner_tree",
 ]
 
 _INT64_MAX = np.iinfo(np.int64).max
@@ -414,6 +416,50 @@ class Graph:
             raise KeyError(required_node)
         return idx
 
+    def _resolve_node_sequence(self, nodes: Any, name: str) -> np.ndarray:
+        label_to_index = self._label_to_index
+        if label_to_index is None:
+            if isinstance(nodes, np.ndarray):
+                return _coerce_int_1d(nodes, name)
+            resolved: list[int] = []
+            for item in nodes:
+                if isinstance(item, bool) or not isinstance(item, numbers.Integral):
+                    raise ValueError(
+                        f"{name} must contain integer vertex IDs, got {item!r}"
+                    )
+                ival = int(item)
+                if ival > _INT64_MAX:
+                    raise OverflowError(
+                        f"{name} contains values exceeding signed 64-bit integer range"
+                    )
+                resolved.append(ival)
+            if not resolved:
+                return np.empty(0, dtype=np.int64)
+            return np.asarray(resolved, dtype=np.int64)
+        resolved = [label_to_index[label] for label in nodes]
+        if not resolved:
+            return np.empty(0, dtype=np.int64)
+        return np.asarray(resolved, dtype=np.int64)
+
+    def _resolve_terminal_batch(
+        self,
+        batches: Sequence[Iterable[Any]],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        offsets: list[int] = [0]
+        chunks: list[np.ndarray] = []
+        total = 0
+        for query in batches:
+            arr = self._resolve_node_sequence(query, "terminals")
+            chunks.append(arr)
+            total += int(arr.shape[0])
+            offsets.append(total)
+        flat = (
+            np.concatenate(chunks)
+            if chunks
+            else np.empty(0, dtype=np.int64)
+        )
+        return np.asarray(offsets, dtype=np.int64), flat
+
 
 class Forest:
     """Validated acyclic selection of vertices and edges in a :class:`Graph`."""
@@ -518,7 +564,8 @@ class Forest:
                 out.add_edges_from((u, v) for u, v, _ in self.edges)
             else:
                 for u, v, cost in self.edges:
-                    out.add_edge(u, v, **{weight: cost})
+                    out.add_edge(u, v)
+                    out.edges[u, v][weight] = cost
             return out
 
         if not isinstance(graph, nx.Graph):
@@ -533,7 +580,8 @@ class Forest:
         out = graph.__class__()
         out.graph.update(graph.graph)
         for node in self.nodes:
-            out.add_node(node, **graph.nodes[node])
+            out.add_node(node)
+            out.nodes[node].update(graph.nodes[node])
 
         if graph.is_multigraph():
             src_ids = self._graph.source_edge_ids
@@ -542,14 +590,16 @@ class Forest:
                     src_id = src_ids[int(raw_idx)]
                     if isinstance(src_id, tuple) and len(src_id) == 3:
                         u, v, key = src_id
-                        out.add_edge(u, v, key=key, **graph.edges[u, v, key])
+                        out.add_edge(u, v, key=key)
+                        out.edges[u, v, key].update(graph.edges[u, v, key])
                     else:
                         u, v, cost = self._graph._core.edge_triple(int(raw_idx))
                         lu, lv = self._graph._node_label(u), self._graph._node_label(v)
                         if weight is None:
                             out.add_edge(lu, lv)
                         else:
-                            out.add_edge(lu, lv, **{weight: cost})
+                            edge_key = out.add_edge(lu, lv)
+                            out.edges[lu, lv, edge_key][weight] = cost
             else:
                 for u, v, cost in self.edges:
                     edge_dict = graph.get_edge_data(u, v)
@@ -563,10 +613,12 @@ class Forest:
                                 break
                     if matched_key is None:
                         matched_key = next(iter(edge_dict))
-                    out.add_edge(u, v, key=matched_key, **edge_dict[matched_key])
+                    out.add_edge(u, v, key=matched_key)
+                    out.edges[u, v, matched_key].update(edge_dict[matched_key])
         else:
             for u, v, _ in self.edges:
-                out.add_edge(u, v, **graph.edges[u, v])
+                out.add_edge(u, v)
+                out.edges[u, v].update(graph.edges[u, v])
 
         return out
 
@@ -696,6 +748,37 @@ class Solver:
                 prize_arr, k, pruning_mode
             )
         return Solution(self._graph, core_sol)
+
+    def steiner_tree(self, *, terminals: Iterable[Any]) -> Solution:
+        """Compute a Mehlhorn 2-approximate Steiner tree spanning ``terminals``."""
+        term_arr = self._graph._resolve_node_sequence(terminals, "terminals")
+        core_sol = self._core.steiner_tree(term_arr)
+        return Solution(self._graph, core_sol)
+
+    def multi_source_distances(
+        self,
+        *,
+        sources: Iterable[Any],
+        targets: Optional[Iterable[Any]] = None,
+        cutoff: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute shortest distances and nearest-source Voronoi indices from ``sources``.
+
+        When ``targets`` is provided, stops early once all targets settle and
+        returns arrays aligned with ``targets``.
+        """
+        src_arr = self._graph._resolve_node_sequence(sources, "sources")
+        tgt_arr = (
+            None
+            if targets is None
+            else self._graph._resolve_node_sequence(targets, "targets")
+        )
+        limit = (
+            None
+            if cutoff is None
+            else _coerce_nonneg_finite_float(cutoff, "cutoff")
+        )
+        return self._core.multi_source_distances(src_arr, tgt_arr, limit)
 
 
 class BatchSummary:
@@ -902,6 +985,36 @@ class BatchSolver:
             )
         )
 
+    def steiner_tree(
+        self,
+        *,
+        terminals: Sequence[Iterable[Any]],
+        return_solution: bool = True,
+    ) -> Union[list[Solution], BatchSummary]:
+        """Solve a batch of mandatory-terminal Steiner tree queries via Mehlhorn's algorithm."""
+        offsets, flat_terminals = self._graph._resolve_terminal_batch(terminals)
+        if return_solution:
+            sols = self._core.steiner_trees(offsets, flat_terminals)
+            return [Solution(self._graph, s) for s in sols]
+        return BatchSummary(
+            self._core.summarize_steiner_trees(offsets, flat_terminals)
+        )
+
+    def steiner_tree_sparse(
+        self,
+        *,
+        offsets: Any,
+        terminals: Any,
+        return_solution: bool = True,
+    ) -> Union[list[Solution], BatchSummary]:
+        """Solve a CSR-encoded ``(offsets, terminals)`` batch of Steiner tree queries."""
+        off_arr = _coerce_int_1d(offsets, "offsets")
+        term_arr = _coerce_int_1d(terminals, "terminals")
+        if return_solution:
+            sols = self._core.steiner_trees(off_arr, term_arr)
+            return [Solution(self._graph, s) for s in sols]
+        return BatchSummary(self._core.summarize_steiner_trees(off_arr, term_arr))
+
 
 def prize_collecting_tree(
     graph: Graph,
@@ -935,3 +1048,47 @@ def prize_collecting_forest(
     prize_arr = graph._resolve_prizes(prizes)
     core_sol = _core.prize_collecting_forest(graph._core, prize_arr, k, pruning_mode)
     return Solution(graph, core_sol)
+
+
+def steiner_tree(
+    graph: Graph,
+    *,
+    terminals: Iterable[Any],
+) -> Solution:
+    """Compute a Mehlhorn 2-approximate Steiner tree spanning ``terminals``."""
+    if not isinstance(graph, Graph):
+        raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
+    term_arr = graph._resolve_node_sequence(terminals, "terminals")
+    core_sol = _core.steiner_tree(graph._core, term_arr)
+    return Solution(graph, core_sol)
+
+
+def multi_source_distances(
+    graph: Graph,
+    *,
+    sources: Iterable[Any],
+    targets: Optional[Iterable[Any]] = None,
+    cutoff: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute shortest distances and nearest-source (Voronoi) dense indices from ``sources``.
+
+    When ``targets`` is omitted, returns read-only ``(distances, nearest_sources)``
+    NumPy arrays of length ``graph.num_nodes``. When ``targets`` is provided,
+    terminates early once all targets settle and returns arrays aligned with
+    ``targets``. Unreachable vertices have ``distances[i] == inf`` and
+    ``nearest_sources[i] == -1``.
+    """
+    if not isinstance(graph, Graph):
+        raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
+    src_arr = graph._resolve_node_sequence(sources, "sources")
+    tgt_arr = (
+        None
+        if targets is None
+        else graph._resolve_node_sequence(targets, "targets")
+    )
+    limit = (
+        None
+        if cutoff is None
+        else _coerce_nonneg_finite_float(cutoff, "cutoff")
+    )
+    return _core.multi_source_distances(graph._core, src_arr, tgt_arr, limit)

@@ -1,8 +1,10 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-    Constraint, Forest, Graph, GrowthError, Problem, ProblemError, PruneError, ScoreError,
-    grow_moats, growth::GrowthWorkspace, gw_prune, score, strong_prune,
+    Constraint, Forest, Graph, GrowthError, MultiSourceDistances, Problem, ProblemError,
+    PruneError, ScoreError, ShortestPathError, SteinerTreeError, grow_moats,
+    growth::GrowthWorkspace, gw_prune, score, shortest_path::DijkstraWorkspace,
+    steiner_tree::MehlhornScratch, strong_prune,
 };
 
 /// Pruning strategy applied after adaptive Goemans-Williamson moat growth.
@@ -54,20 +56,26 @@ impl Solution {
 
 /// Reusable solver workspace bound to a shared immutable [`Graph`].
 ///
-/// Retains generation-stamped scratch storage across repeated queries so
-/// sparse-prize solves avoid per-query O(n + m) allocation and dense array
-/// initialization, scaling with the explored region of the graph.
+/// Lazily allocates only the scratch buffers needed by the algorithms actually
+/// invoked (PCST growth, multi-source Dijkstra, Mehlhorn Steiner tree) and
+/// shares the Dijkstra workspace between distance queries and Mehlhorn solves.
 #[derive(Debug)]
 pub struct Solver {
     graph: Arc<Graph>,
-    workspace: GrowthWorkspace,
+    growth: Option<Box<GrowthWorkspace>>,
+    dijkstra: Option<Box<DijkstraWorkspace>>,
+    mehlhorn: Option<Box<MehlhornScratch>>,
 }
 
 impl Solver {
-    /// Creates a reusable solver workspace for `graph`.
+    /// Creates a reusable solver bound to `graph`.
     pub fn new(graph: Arc<Graph>) -> Self {
-        let workspace = GrowthWorkspace::new(&graph);
-        Self { graph, workspace }
+        Self {
+            graph,
+            growth: None,
+            dijkstra: None,
+            mehlhorn: None,
+        }
     }
 
     pub fn graph(&self) -> &Graph {
@@ -85,12 +93,11 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        self.workspace.solve_dense(
-            &self.graph,
-            prizes,
-            Constraint::Tree { required_node },
-            pruning,
-        )
+        let graph = &self.graph;
+        let ws = self
+            .growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        ws.solve_dense(graph, prizes, Constraint::Tree { required_node }, pruning)
     }
 
     /// Solves a prize-collecting Steiner tree problem with sparse `(node_index, prize)` entries.
@@ -103,12 +110,11 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        self.workspace.solve_sparse(
-            &self.graph,
-            prizes,
-            Constraint::Tree { required_node },
-            pruning,
-        )
+        let graph = &self.graph;
+        let ws = self
+            .growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        ws.solve_sparse(graph, prizes, Constraint::Tree { required_node }, pruning)
     }
 
     /// Solves a prize-collecting Steiner forest problem with a dense prize slice.
@@ -118,12 +124,11 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        self.workspace.solve_dense(
-            &self.graph,
-            prizes,
-            Constraint::Forest { num_trees },
-            pruning,
-        )
+        let graph = &self.graph;
+        let ws = self
+            .growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        ws.solve_dense(graph, prizes, Constraint::Forest { num_trees }, pruning)
     }
 
     /// Solves a prize-collecting Steiner forest problem with sparse `(node_index, prize)` entries.
@@ -133,12 +138,11 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        self.workspace.solve_sparse(
-            &self.graph,
-            prizes,
-            Constraint::Forest { num_trees },
-            pruning,
-        )
+        let graph = &self.graph;
+        let ws = self
+            .growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        ws.solve_sparse(graph, prizes, Constraint::Forest { num_trees }, pruning)
     }
 
     pub(crate) fn prize_collecting_tree_sparse_slices(
@@ -148,8 +152,12 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        self.workspace.solve_sparse_slices(
-            &self.graph,
+        let graph = &self.graph;
+        let ws = self
+            .growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        ws.solve_sparse_slices(
+            graph,
             nodes,
             prizes,
             Constraint::Tree { required_node },
@@ -164,8 +172,12 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        self.workspace.solve_sparse_slices(
-            &self.graph,
+        let graph = &self.graph;
+        let ws = self
+            .growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)));
+        ws.solve_sparse_slices(
+            graph,
             nodes,
             prizes,
             Constraint::Forest { num_trees },
@@ -173,9 +185,47 @@ impl Solver {
         )
     }
 
+    /// Solves a mandatory-terminal Steiner tree problem using Mehlhorn's algorithm,
+    /// sharing the lazily initialized Dijkstra workspace with [`Solver::multi_source_distances`].
+    pub fn steiner_tree(&mut self, terminals: &[usize]) -> Result<Solution, SteinerTreeError> {
+        let graph = &self.graph;
+        let dijkstra = self
+            .dijkstra
+            .get_or_insert_with(|| Box::new(DijkstraWorkspace::new(graph.num_nodes())));
+        let scratch = self
+            .mehlhorn
+            .get_or_insert_with(|| Box::new(MehlhornScratch::new(graph)));
+        scratch.solve(graph, dijkstra, terminals)
+    }
+
+    /// Computes multi-source shortest distances and Voronoi nearest-source labels
+    /// from `sources`, reusing the lazily initialized Dijkstra workspace.
+    ///
+    /// When `targets` is `Some`, terminates early once all targets settle and
+    /// returns entries aligned with `targets`.
+    pub fn multi_source_distances(
+        &mut self,
+        sources: &[usize],
+        targets: Option<&[usize]>,
+        cutoff: Option<f64>,
+    ) -> Result<MultiSourceDistances, ShortestPathError> {
+        let graph = &self.graph;
+        let dijkstra = self
+            .dijkstra
+            .get_or_insert_with(|| Box::new(DijkstraWorkspace::new(graph.num_nodes())));
+        dijkstra.search(graph, sources, targets, cutoff, false, true)?;
+        Ok(match targets {
+            Some(tgts) => dijkstra.export_for_targets(tgts),
+            None => dijkstra.export_dense(),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn force_generation_near_wrap(&mut self) {
-        self.workspace.force_generation_near_wrap();
+        let graph = &self.graph;
+        self.growth
+            .get_or_insert_with(|| Box::new(GrowthWorkspace::new(graph)))
+            .force_generation_near_wrap();
     }
 }
 
@@ -220,6 +270,7 @@ pub enum SolveError {
     Growth(GrowthError),
     Prune(PruneError),
     Score(ScoreError),
+    SteinerTree(SteinerTreeError),
 }
 
 impl From<ProblemError> for SolveError {
@@ -246,6 +297,12 @@ impl From<ScoreError> for SolveError {
     }
 }
 
+impl From<SteinerTreeError> for SolveError {
+    fn from(error: SteinerTreeError) -> Self {
+        Self::SteinerTree(error)
+    }
+}
+
 impl fmt::Display for SolveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -253,6 +310,7 @@ impl fmt::Display for SolveError {
             Self::Growth(error) => error.fmt(formatter),
             Self::Prune(error) => error.fmt(formatter),
             Self::Score(error) => error.fmt(formatter),
+            Self::SteinerTree(error) => error.fmt(formatter),
         }
     }
 }
@@ -264,6 +322,7 @@ impl std::error::Error for SolveError {
             Self::Growth(error) => Some(error),
             Self::Prune(error) => Some(error),
             Self::Score(error) => Some(error),
+            Self::SteinerTree(error) => Some(error),
         }
     }
 }

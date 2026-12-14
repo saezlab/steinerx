@@ -77,12 +77,14 @@ impl Forest {
         edge_indices: Vec<usize>,
     ) -> Self {
         debug_assert!(node_indices.windows(2).all(|pair| pair[0] < pair[1]));
-        debug_assert!(Self::new(
-            Arc::clone(&graph),
-            node_indices.clone(),
-            edge_indices.clone()
-        )
-        .is_ok());
+        debug_assert!(
+            Self::new(
+                Arc::clone(&graph),
+                node_indices.clone(),
+                edge_indices.clone()
+            )
+            .is_ok()
+        );
         Self {
             graph,
             node_indices,
