@@ -961,6 +961,22 @@ class BatchSolver:
         return BatchSummary(self._core.summarize_steiner_trees(off_arr, term_arr))
 
 
+# One-shot mapping dispatch threshold: below ~1/16 vertex density on non-trivial
+# graphs, routing through the generation-stamped sparse solver avoids dense O(n)
+# prize materialization and dense singleton initialization without regressing on
+# moderate/dense mappings where the compact one-shot dense solver is faster.
+_ONE_SHOT_SPARSE_MIN_NODES = 64
+_ONE_SHOT_SPARSE_INV_DENSITY = 16
+
+
+def _use_one_shot_sparse_mapping(graph: Graph, prizes: Any) -> bool:
+    return (
+        isinstance(prizes, Mapping)
+        and graph.num_nodes >= _ONE_SHOT_SPARSE_MIN_NODES
+        and len(prizes) * _ONE_SHOT_SPARSE_INV_DENSITY <= graph.num_nodes
+    )
+
+
 def prize_collecting_tree(
     graph: Graph,
     *,
@@ -972,9 +988,18 @@ def prize_collecting_tree(
     if not isinstance(graph, Graph):
         raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
     pruning_mode = _validate_pruning(pruning)
-    prize_arr = graph._resolve_prizes(prizes)
-    req_idx = graph._resolve_required_node(required_node)
-    core_sol = _core.prize_collecting_tree(graph._core, prize_arr, req_idx, pruning_mode)
+    if _use_one_shot_sparse_mapping(graph, prizes):
+        sparse = graph._resolve_sparse_prizes(prizes)
+        req_idx = graph._resolve_required_node(required_node)
+        core_sol = _core.prize_collecting_tree_sparse(
+            graph._core, sparse, req_idx, pruning_mode
+        )
+    else:
+        prize_arr = graph._resolve_prizes(prizes)
+        req_idx = graph._resolve_required_node(required_node)
+        core_sol = _core.prize_collecting_tree(
+            graph._core, prize_arr, req_idx, pruning_mode
+        )
     return Solution(graph, core_sol)
 
 
@@ -990,8 +1015,14 @@ def prize_collecting_forest(
         raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
     pruning_mode = _validate_pruning(pruning)
     k = _coerce_nonneg_int(num_trees, "num_trees")
-    prize_arr = graph._resolve_prizes(prizes)
-    core_sol = _core.prize_collecting_forest(graph._core, prize_arr, k, pruning_mode)
+    if _use_one_shot_sparse_mapping(graph, prizes):
+        sparse = graph._resolve_sparse_prizes(prizes)
+        core_sol = _core.prize_collecting_forest_sparse(
+            graph._core, sparse, k, pruning_mode
+        )
+    else:
+        prize_arr = graph._resolve_prizes(prizes)
+        core_sol = _core.prize_collecting_forest(graph._core, prize_arr, k, pruning_mode)
     return Solution(graph, core_sol)
 
 

@@ -1082,3 +1082,135 @@ def test_batch_solver_accepts_arbitrary_mapping_sequences() -> None:
     dense_sols = batch.prize_collecting_tree(prizes=dense_ul)
     assert dense_sols[0].objective == pytest.approx(2.5)
     assert dense_sols[1].nodes == ("a",)
+
+
+def test_one_shot_sparse_mapping_dispatch_parity_and_validation() -> None:
+    from types import MappingProxyType
+
+    # Graph large enough (>64 edges) to exercise lazy CSR growth on sparse mappings,
+    # plus dense mappings (> n / 4 entries) to exercise the dense fallback branch.
+    n = 128
+    edges = np.array(
+        [[i, (i + 1) % n] for i in range(n)] + [[i, (i + 5) % n] for i in range(n)],
+        dtype=np.int64,
+    )
+    costs = np.linspace(0.5, 3.0, len(edges), dtype=np.float64)
+    g = Graph.from_arrays(edges, edge_costs=costs, num_nodes=n)
+    solver = Solver(g)
+
+    cases = [
+        {},  # empty mapping -> fast exit (sparse)
+        {3: 0.0, 17: 0.0},  # all-zero mapping -> fast exit (sparse)
+        {4: 10.0},  # single positive prize -> fast exit for unrooted tree (sparse)
+        {2: 8.0, 3: 0.0, 7: 11.0, 12: 6.0},  # sparse localized
+        {0: 15.0, 31: 12.0, 64: 14.0, 97: 10.0},  # sparse spread
+        {i: float((i % 7) + 1) for i in range(0, n, 16)},  # boundary: len * 16 == n (sparse)
+        {i: float((i % 7) + 1) for i in range(0, n, 14)},  # above threshold: len * 16 > n (dense)
+        {i: float((i % 7) + 1) for i in range(0, n, 3)},  # dense mapping
+    ]
+
+    for mapping in cases:
+        dense = np.zeros(n, dtype=np.float64)
+        for k, v in mapping.items():
+            dense[k] = v
+
+        for pruning in ("strong", "gw"):
+            for req in (None, 0, 7):
+                exp = prize_collecting_tree(
+                    g, prizes=dense, required_node=req, pruning=pruning
+                )
+                got = prize_collecting_tree(
+                    g, prizes=mapping, required_node=req, pruning=pruning
+                )
+                got_proxy = prize_collecting_tree(
+                    g,
+                    prizes=MappingProxyType(mapping),
+                    required_node=req,
+                    pruning=pruning,
+                )
+                got_solver = solver.prize_collecting_tree(
+                    prizes=mapping, required_node=req, pruning=pruning
+                )
+                for sol in (got, got_proxy, got_solver):
+                    np.testing.assert_array_equal(sol.node_indices, exp.node_indices)
+                    np.testing.assert_array_equal(sol.edge_indices, exp.edge_indices)
+                    assert sol.num_components == exp.num_components
+                    assert sol.objective == exp.objective
+
+            for num_trees in (1, 2, 4):
+                exp_f = prize_collecting_forest(
+                    g, prizes=dense, num_trees=num_trees, pruning=pruning
+                )
+                got_f = prize_collecting_forest(
+                    g, prizes=mapping, num_trees=num_trees, pruning=pruning
+                )
+                got_f_proxy = prize_collecting_forest(
+                    g,
+                    prizes=MappingProxyType(mapping),
+                    num_trees=num_trees,
+                    pruning=pruning,
+                )
+                got_f_solver = solver.prize_collecting_forest(
+                    prizes=mapping, num_trees=num_trees, pruning=pruning
+                )
+                for sol in (got_f, got_f_proxy, got_f_solver):
+                    np.testing.assert_array_equal(sol.node_indices, exp_f.node_indices)
+                    np.testing.assert_array_equal(sol.edge_indices, exp_f.edge_indices)
+                    assert sol.num_components == exp_f.num_components
+                    assert sol.objective == exp_f.objective
+
+    # Labeled graph parity on sparse branch (num_nodes >= 64 and len(prizes) * 16 <= num_nodes).
+    labeled_edges = [(f"n{i}", f"n{(i + 1) % 64}", 1.0 + (i % 4) * 0.5) for i in range(64)]
+    gl = Graph.from_edges(labeled_edges)
+    l_prizes = {"n2": 7.0, "n5": 9.0, "n6": 0.0}
+    assert steinerx._use_one_shot_sparse_mapping(gl, l_prizes)
+    l_dense = np.zeros(gl.num_nodes, dtype=np.float64)
+    l_dense[2] = 7.0
+    l_dense[5] = 9.0
+    lt_got = prize_collecting_tree(gl, prizes=l_prizes, required_node="n4")
+    lt_exp = prize_collecting_tree(gl, prizes=l_dense, required_node="n4")
+    assert lt_got.nodes == lt_exp.nodes
+    assert lt_got.edges == lt_exp.edges
+    assert lt_got.objective == lt_exp.objective
+
+    lf_got = prize_collecting_forest(gl, prizes=l_prizes, num_trees=2, pruning="gw")
+    lf_exp = prize_collecting_forest(gl, prizes=l_dense, num_trees=2, pruning="gw")
+    assert lf_got.nodes == lf_exp.nodes
+    assert lf_got.edges == lf_exp.edges
+    assert lf_got.objective == lf_exp.objective
+
+    # Validation semantics preserved on sparse mapping path.
+    with pytest.raises(KeyError):
+        prize_collecting_tree(g, prizes={999: 0.0})
+    with pytest.raises(KeyError):
+        prize_collecting_tree(g, prizes={-1: 1.0})
+    with pytest.raises(KeyError):
+        prize_collecting_tree(g, prizes={True: 1.0})
+    with pytest.raises(KeyError):
+        prize_collecting_tree(gl, prizes={"missing": 0.0})
+    with pytest.raises(ValueError):
+        prize_collecting_tree(g, prizes={0: -0.5})
+    with pytest.raises(ValueError):
+        prize_collecting_tree(g, prizes={0: math.nan})
+    with pytest.raises(ValueError):
+        prize_collecting_tree(g, prizes={0: math.inf})
+    with pytest.raises(ValueError):
+        prize_collecting_tree(g, prizes={0: True})
+    with pytest.raises(KeyError):
+        prize_collecting_tree(g, prizes={0: 1.0}, required_node=999)
+    # Error ordering: invalid prize value is raised before invalid required_node.
+    with pytest.raises(ValueError):
+        prize_collecting_tree(g, prizes={0: -1.0}, required_node=999)
+    with pytest.raises(ValueError):
+        prize_collecting_forest(g, prizes={0: 1.0}, num_trees=0)
+    with pytest.raises(ValueError):
+        prize_collecting_forest(g, prizes={0: 1.0}, num_trees=n + 1)
+    with pytest.raises(OverflowError):
+        prize_collecting_tree(g, prizes={0: 1e308, 1: 1e308})
+
+    # Empty graph with empty mapping raises ValueError just like dense input.
+    g_empty = Graph.from_arrays([], edge_costs=[], num_nodes=0)
+    with pytest.raises(ValueError):
+        prize_collecting_tree(g_empty, prizes={})
+    with pytest.raises(ValueError):
+        prize_collecting_forest(g_empty, prizes={}, num_trees=1)

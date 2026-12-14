@@ -660,6 +660,31 @@ fn py_prize_collecting_tree(
 
 #[pyfunction]
 #[pyo3(
+    name = "prize_collecting_tree_sparse",
+    signature = (graph, prizes, required_node=None, pruning="strong")
+)]
+fn py_prize_collecting_tree_sparse(
+    py: Python<'_>,
+    graph: &CoreGraph,
+    prizes: Vec<(usize, f64)>,
+    required_node: Option<usize>,
+    pruning: &str,
+) -> PyResult<CoreSolution> {
+    let pruning = parse_pruning(pruning)?;
+    let graph_arc = Arc::clone(&graph.inner);
+    let solution = py
+        .allow_threads(move || {
+            let mut solver = Solver::new(graph_arc);
+            solver.prize_collecting_tree_sparse(&prizes, required_node, pruning)
+        })
+        .map_err(map_solve_err)?;
+    Ok(CoreSolution {
+        inner: Arc::new(solution),
+    })
+}
+
+#[pyfunction]
+#[pyo3(
     name = "prize_collecting_forest",
     signature = (graph, prizes, num_trees, pruning="strong")
 )]
@@ -677,6 +702,31 @@ fn py_prize_collecting_forest(
         .allow_threads(move || {
             let problem = Problem::forest(graph_arc, prize_vec, num_trees)?;
             solve(&problem, pruning)
+        })
+        .map_err(map_solve_err)?;
+    Ok(CoreSolution {
+        inner: Arc::new(solution),
+    })
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "prize_collecting_forest_sparse",
+    signature = (graph, prizes, num_trees, pruning="strong")
+)]
+fn py_prize_collecting_forest_sparse(
+    py: Python<'_>,
+    graph: &CoreGraph,
+    prizes: Vec<(usize, f64)>,
+    num_trees: usize,
+    pruning: &str,
+) -> PyResult<CoreSolution> {
+    let pruning = parse_pruning(pruning)?;
+    let graph_arc = Arc::clone(&graph.inner);
+    let solution = py
+        .allow_threads(move || {
+            let mut solver = Solver::new(graph_arc);
+            solver.prize_collecting_forest_sparse(&prizes, num_trees, pruning)
         })
         .map_err(map_solve_err)?;
     Ok(CoreSolution {
@@ -1273,7 +1323,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_strong_prune, m)?)?;
     m.add_function(wrap_pyfunction!(py_score, m)?)?;
     m.add_function(wrap_pyfunction!(py_prize_collecting_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(py_prize_collecting_tree_sparse, m)?)?;
     m.add_function(wrap_pyfunction!(py_prize_collecting_forest, m)?)?;
+    m.add_function(wrap_pyfunction!(py_prize_collecting_forest_sparse, m)?)?;
     m.add_function(wrap_pyfunction!(py_steiner_tree, m)?)?;
     m.add_function(wrap_pyfunction!(py_multi_source_distances, m)?)?;
     Ok(())
