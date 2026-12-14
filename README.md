@@ -26,7 +26,7 @@ SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in
 
 Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
 
-> **Status:** Early alpha (`0.1.0`). APIs may evolve before `1.0`.
+> **Status:** Early alpha (`0.1.1`). APIs may evolve before `1.0`.
 
 ## Installation
 

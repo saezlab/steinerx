@@ -233,11 +233,11 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "steinerx"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "steinerx-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "numpy",
  "pyo3",
