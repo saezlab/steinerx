@@ -109,6 +109,27 @@ impl IndexedMinHeap {
         self.sift_up(idx);
     }
 
+    /// Inserts `(value, id)` if absent, or decreases its key if `value` is
+    /// strictly smaller than the current key. Returns `true` if inserted or improved.
+    #[allow(dead_code)]
+    pub(crate) fn push_or_decrease_key(&mut self, value: f64, id: usize) -> bool {
+        debug_assert!(!value.is_nan());
+        if id < self.positions.len() {
+            let pos = self.positions[id];
+            if pos != ABSENT {
+                let idx = (pos - 1) as usize;
+                if value < self.heap[idx].0 {
+                    self.heap[idx].0 = value;
+                    self.sift_up(idx);
+                    return true;
+                }
+                return false;
+            }
+        }
+        self.insert(value, id);
+        true
+    }
+
     pub(crate) fn delete_if_present(&mut self, id: usize) {
         if self.contains(id) {
             self.delete(id);
@@ -223,5 +244,18 @@ mod tests {
             out.push(item);
         }
         assert_eq!(out, vec![(1.0, 0), (3.0, 5), (4.0, 6), (5.0, 1), (11.0, 4)]);
+    }
+
+    #[test]
+    fn push_or_decrease_key_inserts_and_only_improves() {
+        let mut heap = IndexedMinHeap::with_capacity(4);
+        assert!(heap.push_or_decrease_key(5.0, 2));
+        assert!(!heap.push_or_decrease_key(6.0, 2));
+        assert!(!heap.push_or_decrease_key(5.0, 2));
+        assert!(heap.push_or_decrease_key(1.5, 2));
+        assert!(heap.push_or_decrease_key(3.0, 0));
+        assert_eq!(heap.pop_min(), Some((1.5, 2)));
+        assert_eq!(heap.pop_min(), Some((3.0, 0)));
+        assert!(heap.is_empty());
     }
 }

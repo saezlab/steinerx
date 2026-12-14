@@ -1,7 +1,7 @@
 use std::{fmt, sync::Arc};
 
 use super::Forest;
-use crate::{GrowthResult, Problem};
+use crate::{GrowthResult, Problem, growth::InactiveMergeEvent};
 
 const NONE: usize = usize::MAX;
 
@@ -33,11 +33,7 @@ pub fn strong_prune(candidate: &Forest, problem: &Problem) -> Result<Forest, Pru
     };
 
     let prizes = problem.prizes();
-    strong_prune_validated(
-        candidate,
-        required,
-        |node| prizes[node],
-    )
+    strong_prune_validated(candidate, required, |node| prizes[node])
 }
 
 /// Shared exact optimal subtree DP for both stateless `strong_prune` and the
@@ -133,27 +129,76 @@ where
     })
 }
 
+/// Abstraction over cluster necessity tracking for Goemans-Williamson reverse-delete pruning.
+pub(crate) trait NecessaryClusters {
+    fn is_necessary(&self, cluster_index: usize) -> bool;
+    fn mark_path_necessary(&mut self, start_node: usize);
+}
+
+struct DenseNecessaryClusters<'a> {
+    merged_into: &'a [usize],
+    necessary: Vec<bool>,
+}
+
+impl NecessaryClusters for DenseNecessaryClusters<'_> {
+    #[inline]
+    fn is_necessary(&self, cluster_index: usize) -> bool {
+        self.necessary[cluster_index]
+    }
+
+    fn mark_path_necessary(&mut self, start_node: usize) {
+        let mut cur = start_node;
+        while !self.necessary[cur] {
+            self.necessary[cur] = true;
+            let next = self.merged_into[cur];
+            if next == NONE {
+                return;
+            }
+            cur = next;
+        }
+    }
+}
+
 /// Applies Goemans-Williamson reverse-delete pruning using the growth history.
 ///
 /// Allocates fresh local state on each call so `growth` can be borrowed
 /// repeatedly and combined with [`strong_prune`].
 pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
-    let candidate = growth.candidate();
-    let graph = candidate.graph();
-    let endpoints = graph.endpoints();
+    let mut necessary = DenseNecessaryClusters {
+        merged_into: &growth.merged_into,
+        necessary: vec![false; growth.merged_into.len()],
+    };
+    let mut queue = Vec::new();
+    Ok(gw_prune_validated(
+        growth.candidate(),
+        &growth.candidate_edge_inactive_merge,
+        &growth.inactive_merge_events,
+        &mut queue,
+        &mut necessary,
+    ))
+}
+
+/// Shared Goemans-Williamson reverse-delete pruning loop used by both stateless
+/// [`gw_prune`] and the reusable sparse [`crate::Solver`] workspace.
+pub(crate) fn gw_prune_validated<N: NecessaryClusters>(
+    candidate: &Forest,
+    candidate_edge_inactive_merge: &[usize],
+    inactive_merge_events: &[InactiveMergeEvent],
+    queue: &mut Vec<usize>,
+    necessary: &mut N,
+) -> Forest {
+    let endpoints = candidate.graph().endpoints();
     let cand_nodes = candidate.node_indices().len();
 
     let node_to_local = NodeToLocal::new(candidate);
     let (offsets, neighbors) = candidate_node_adjacency(candidate, &node_to_local);
-    let mut necessary = vec![false; growth.merged_into.len()];
     let mut node_deleted = vec![false; cand_nodes];
     let mut kept_edges = Vec::with_capacity(candidate.edge_indices().len());
-    let mut queue = Vec::new();
 
     for (&edge_index, &merge_event_idx) in candidate
         .edge_indices()
         .iter()
-        .zip(&growth.candidate_edge_inactive_merge)
+        .zip(candidate_edge_inactive_merge)
         .rev()
     {
         let [u, v] = endpoints[edge_index];
@@ -164,29 +209,21 @@ pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
         }
 
         if merge_event_idx == NONE {
-            mark_clusters_as_necessary(&growth.merged_into, &mut necessary, u);
-            mark_clusters_as_necessary(&growth.merged_into, &mut necessary, v);
+            necessary.mark_path_necessary(u);
+            necessary.mark_path_necessary(v);
             kept_edges.push(edge_index);
         } else {
-            let merge_event = &growth.inactive_merge_events[merge_event_idx];
-            if necessary[merge_event.inactive_cluster_index] {
+            let merge_event = &inactive_merge_events[merge_event_idx];
+            if necessary.is_necessary(merge_event.inactive_cluster_index) {
                 kept_edges.push(edge_index);
-                mark_clusters_as_necessary(
-                    &growth.merged_into,
-                    &mut necessary,
-                    merge_event.inactive_cluster_node,
-                );
-                mark_clusters_as_necessary(
-                    &growth.merged_into,
-                    &mut necessary,
-                    merge_event.active_cluster_node,
-                );
+                necessary.mark_path_necessary(merge_event.inactive_cluster_node);
+                necessary.mark_path_necessary(merge_event.active_cluster_node);
             } else {
                 mark_nodes_as_deleted(
                     &offsets,
                     &neighbors,
                     &mut node_deleted,
-                    &mut queue,
+                    queue,
                     node_to_local.map(merge_event.inactive_cluster_node),
                     node_to_local.map(merge_event.active_cluster_node),
                 );
@@ -202,26 +239,10 @@ pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
         .filter_map(|(&node, deleted)| (!deleted).then_some(node))
         .collect();
 
-    Ok(Forest {
-        graph: Arc::clone(candidate.graph_arc()),
-        node_indices: kept_nodes,
-        edge_indices: kept_edges,
-    })
+    Forest::new_unchecked(Arc::clone(candidate.graph_arc()), kept_nodes, kept_edges)
 }
 
-fn mark_clusters_as_necessary(merged_into: &[usize], necessary: &mut [bool], start: usize) {
-    let mut cur = start;
-    while !necessary[cur] {
-        necessary[cur] = true;
-        let next = merged_into[cur];
-        if next == NONE {
-            return;
-        }
-        cur = next;
-    }
-}
-
-pub(crate) fn mark_nodes_as_deleted(
+fn mark_nodes_as_deleted(
     offsets: &[usize],
     neighbors: &[usize],
     node_deleted: &mut [bool],
@@ -246,15 +267,15 @@ pub(crate) fn mark_nodes_as_deleted(
     }
 }
 
-    /// Adaptive zero-hash mapping from graph vertex IDs to local candidate indices `0..cand_nodes`.
-pub(crate) enum NodeToLocal<'a> {
+/// Adaptive zero-hash mapping from graph vertex IDs to local candidate indices `0..cand_nodes`.
+enum NodeToLocal<'a> {
     Identity,
     BinarySearch(&'a [usize]),
     Dense(Vec<usize>),
 }
 
 impl<'a> NodeToLocal<'a> {
-    pub(crate) fn new(candidate: &'a Forest) -> Self {
+    fn new(candidate: &'a Forest) -> Self {
         let num_nodes = candidate.graph.num_nodes();
         let cand_nodes = candidate.node_indices.len();
         if cand_nodes == num_nodes {
@@ -271,7 +292,7 @@ impl<'a> NodeToLocal<'a> {
     }
 
     #[inline]
-    pub(crate) fn map(&self, node: usize) -> usize {
+    fn map(&self, node: usize) -> usize {
         match self {
             Self::Identity => node,
             Self::BinarySearch(nodes) => nodes
@@ -283,7 +304,7 @@ impl<'a> NodeToLocal<'a> {
 }
 
 /// Build flat CSR adjacency over local candidate indices for the candidate edges.
-pub(crate) fn candidate_node_adjacency(
+fn candidate_node_adjacency(
     candidate: &Forest,
     node_to_local: &NodeToLocal<'_>,
 ) -> (Vec<usize>, Vec<usize>) {
@@ -495,14 +516,8 @@ mod tests {
     #[test]
     fn strong_prune_exercises_all_adaptive_node_mapper_branches() {
         // 1. Identity branch: candidate covers the full graph.
-        let full_graph = Arc::new(
-            Graph::new(
-                4,
-                vec![[0, 1], [1, 2], [2, 3]],
-                vec![2.0, 2.0, 5.0],
-            )
-            .unwrap(),
-        );
+        let full_graph =
+            Arc::new(Graph::new(4, vec![[0, 1], [1, 2], [2, 3]], vec![2.0, 2.0, 5.0]).unwrap());
         let full_cand =
             Forest::new(Arc::clone(&full_graph), vec![0, 1, 2, 3], vec![0, 1, 2]).unwrap();
         assert!(matches!(
@@ -559,12 +574,8 @@ mod tests {
             costs.push(cost);
         }
         let dense_graph = Arc::new(Graph::new(num_nodes, edges, costs).unwrap());
-        let dense_cand = Forest::new(
-            Arc::clone(&dense_graph),
-            cand_nodes,
-            (0..599).collect(),
-        )
-        .unwrap();
+        let dense_cand =
+            Forest::new(Arc::clone(&dense_graph), cand_nodes, (0..599).collect()).unwrap();
         assert!(matches!(
             NodeToLocal::new(&dense_cand),
             NodeToLocal::Dense(_)

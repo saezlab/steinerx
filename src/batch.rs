@@ -1,21 +1,16 @@
 //! Native sequential and multi-worker batch execution built on reusable [`Solver`] workspaces.
 //!
-//! Each worker thread owns one dedicated Stage B [`Solver`] workspace while
-//! sharing a single immutable [`Arc<Graph>`] (including its lazily built CSR
-//! incident-edge index). Work is dynamically distributed across workers using
-//! an atomic chunk cursor so heterogeneous query runtimes stay balanced while
-//! preserving deterministic input ordering and error reporting.
+//! Wraps the generic [`BatchExecutor`] and [`SparseBatch`] primitives for
+//! prize-collecting Steiner tree and forest batches while sharing a single
+//! immutable [`Arc<Graph>`] (including its lazily built CSR index).
 
-use std::{
-    fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    thread,
+use std::{fmt, sync::Arc};
+
+use crate::{
+    Graph, Pruning, Solution, SolveError, Solver,
+    execution::{BatchExecutor, SparseBatch, SparseBatchError},
+    growth::policy::LAZY_CSR_MIN_EDGES,
 };
-
-use crate::{Graph, Pruning, Solution, SolveError, Solver};
 
 /// Compact sparse batch of prize queries in compressed sparse row (CSR) layout.
 ///
@@ -24,9 +19,7 @@ use crate::{Graph, Pruning, Solution, SolveError, Solver};
 /// `prizes[offsets[q]..offsets[q + 1]]`.
 #[derive(Clone, Copy, Debug)]
 pub struct SparsePrizeBatch<'a> {
-    offsets: &'a [usize],
-    nodes: &'a [usize],
-    prizes: &'a [f64],
+    inner: SparseBatch<'a, f64>,
 }
 
 impl<'a> SparsePrizeBatch<'a> {
@@ -36,47 +29,26 @@ impl<'a> SparsePrizeBatch<'a> {
         nodes: &'a [usize],
         prizes: &'a [f64],
     ) -> Result<Self, BatchError> {
-        if nodes.len() != prizes.len() {
-            return Err(BatchError::SparseLengthMismatch {
-                num_nodes: nodes.len(),
-                num_prizes: prizes.len(),
-            });
-        }
-        if offsets.is_empty() {
-            return Err(BatchError::InvalidOffsets(
-                "offsets must contain at least one element (length num_queries + 1)",
-            ));
-        }
-        if offsets[0] != 0 {
-            return Err(BatchError::InvalidOffsets("offsets[0] must be 0"));
-        }
-        for pair in offsets.windows(2) {
-            if pair[1] < pair[0] {
-                return Err(BatchError::InvalidOffsets(
-                    "offsets must be monotonically nondecreasing",
-                ));
-            }
-        }
-        let expected_nnz = *offsets.last().unwrap();
-        if expected_nnz != nodes.len() {
-            return Err(BatchError::InvalidOffsets(
-                "offsets.last() must equal nodes.len()",
-            ));
-        }
-        Ok(Self {
-            offsets,
-            nodes,
-            prizes,
-        })
+        let inner = SparseBatch::new(offsets, nodes, prizes).map_err(|err| match err {
+            SparseBatchError::LengthMismatch {
+                num_indices,
+                num_values,
+            } => BatchError::SparseLengthMismatch {
+                num_nodes: num_indices,
+                num_prizes: num_values,
+            },
+            SparseBatchError::InvalidOffsets(msg) => BatchError::InvalidOffsets(msg),
+        })?;
+        Ok(Self { inner })
     }
 
     pub fn num_queries(&self) -> usize {
-        self.offsets.len() - 1
+        self.inner.num_queries()
     }
 
     #[inline]
-    fn query_range(&self, q: usize) -> (usize, usize) {
-        (self.offsets[q], self.offsets[q + 1])
+    fn query_slices(&self, q: usize) -> (&'a [usize], &'a [f64]) {
+        self.inner.query_slices(q)
     }
 }
 
@@ -128,10 +100,6 @@ pub enum BatchError {
         received: usize,
         num_nodes: usize,
     },
-    RequiredNodeCountMismatch {
-        expected: usize,
-        received: usize,
-    },
     QueryFailed {
         query_index: usize,
         source: SolveError,
@@ -157,10 +125,6 @@ impl fmt::Display for BatchError {
                 formatter,
                 "dense prize matrix length ({received}) is not a multiple of num_nodes ({num_nodes})"
             ),
-            Self::RequiredNodeCountMismatch { expected, received } => write!(
-                formatter,
-                "received {received} required_node entries for {expected} queries"
-            ),
             Self::QueryFailed {
                 query_index,
                 source,
@@ -180,26 +144,21 @@ impl std::error::Error for BatchError {
 
 /// Reusable multi-worker batch solver sharing one immutable [`Arc<Graph>`].
 ///
-/// Owns exactly `workers` reusable Stage B [`Solver`] workspaces so memory is
+/// Owns exactly `workers` reusable [`Solver`] workspaces so memory is
 /// explicitly bounded and preserved across batch calls. With `workers == 1`,
 /// batches run directly on the calling thread with zero threading overhead.
 #[derive(Debug)]
 pub struct BatchSolver {
     graph: Arc<Graph>,
-    workspaces: Vec<Solver>,
+    executor: BatchExecutor<Solver>,
 }
 
 impl BatchSolver {
     /// Creates a batch solver with `workers` reusable per-worker workspaces.
     pub fn new(graph: Arc<Graph>, workers: usize) -> Result<Self, BatchError> {
-        if workers == 0 {
-            return Err(BatchError::ZeroWorkers);
-        }
-        let mut workspaces = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            workspaces.push(Solver::new(Arc::clone(&graph)));
-        }
-        Ok(Self { graph, workspaces })
+        let executor = BatchExecutor::new(workers, || Solver::new(Arc::clone(&graph)))
+            .ok_or(BatchError::ZeroWorkers)?;
+        Ok(Self { graph, executor })
     }
 
     pub fn graph(&self) -> &Graph {
@@ -211,7 +170,7 @@ impl BatchSolver {
     }
 
     pub fn workers(&self) -> usize {
-        self.workspaces.len()
+        self.executor.workers()
     }
 
     /// Solves a sparse batch of prize-collecting Steiner tree problems, returning full solutions.
@@ -224,13 +183,8 @@ impl BatchSolver {
         let num_queries = batch.num_queries();
         self.prepare_parallel_csr(num_queries, true);
         self.run_parallel(num_queries, |solver, q| {
-            let (start, end) = batch.query_range(q);
-            solver.prize_collecting_tree_sparse_slices(
-                &batch.nodes[start..end],
-                &batch.prizes[start..end],
-                required_node,
-                pruning,
-            )
+            let (nodes, prizes) = batch.query_slices(q);
+            solver.prize_collecting_tree_sparse_slices(nodes, prizes, required_node, pruning)
         })
     }
 
@@ -243,22 +197,10 @@ impl BatchSolver {
     ) -> Result<BatchSummary, BatchError> {
         let num_queries = batch.num_queries();
         self.prepare_parallel_csr(num_queries, true);
-        let rows = self.run_parallel(num_queries, |solver, q| {
-            let (start, end) = batch.query_range(q);
-            let sol = solver.prize_collecting_tree_sparse_slices(
-                &batch.nodes[start..end],
-                &batch.prizes[start..end],
-                required_node,
-                pruning,
-            )?;
-            Ok((
-                sol.objective(),
-                sol.node_indices().len(),
-                sol.edge_indices().len(),
-                sol.num_components(),
-            ))
-        })?;
-        Ok(rows_to_summary(rows))
+        self.run_summary(num_queries, |solver, q| {
+            let (nodes, prizes) = batch.query_slices(q);
+            solver.prize_collecting_tree_sparse_slices(nodes, prizes, required_node, pruning)
+        })
     }
 
     /// Solves a dense `(num_queries, num_nodes)` row-major prize matrix of tree problems.
@@ -269,20 +211,7 @@ impl BatchSolver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Vec<Solution>, BatchError> {
-        let num_nodes = self.graph.num_nodes();
-        let expected_len =
-            num_queries
-                .checked_mul(num_nodes)
-                .ok_or(BatchError::DenseLengthMismatch {
-                    received: prizes_flat.len(),
-                    num_nodes,
-                })?;
-        if prizes_flat.len() != expected_len {
-            return Err(BatchError::DenseLengthMismatch {
-                received: prizes_flat.len(),
-                num_nodes,
-            });
-        }
+        let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
         self.prepare_parallel_csr(num_queries, false);
         self.run_parallel(num_queries, |solver, q| {
             let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
@@ -298,32 +227,12 @@ impl BatchSolver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<BatchSummary, BatchError> {
-        let num_nodes = self.graph.num_nodes();
-        let expected_len =
-            num_queries
-                .checked_mul(num_nodes)
-                .ok_or(BatchError::DenseLengthMismatch {
-                    received: prizes_flat.len(),
-                    num_nodes,
-                })?;
-        if prizes_flat.len() != expected_len {
-            return Err(BatchError::DenseLengthMismatch {
-                received: prizes_flat.len(),
-                num_nodes,
-            });
-        }
+        let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
         self.prepare_parallel_csr(num_queries, false);
-        let rows = self.run_parallel(num_queries, |solver, q| {
+        self.run_summary(num_queries, |solver, q| {
             let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
-            let sol = solver.prize_collecting_tree(row, required_node, pruning)?;
-            Ok((
-                sol.objective(),
-                sol.node_indices().len(),
-                sol.edge_indices().len(),
-                sol.num_components(),
-            ))
-        })?;
-        Ok(rows_to_summary(rows))
+            solver.prize_collecting_tree(row, required_node, pruning)
+        })
     }
 
     /// Solves a sparse batch of prize-collecting Steiner forest problems, returning full solutions.
@@ -336,13 +245,8 @@ impl BatchSolver {
         let num_queries = batch.num_queries();
         self.prepare_parallel_csr(num_queries, true);
         self.run_parallel(num_queries, |solver, q| {
-            let (start, end) = batch.query_range(q);
-            solver.prize_collecting_forest_sparse_slices(
-                &batch.nodes[start..end],
-                &batch.prizes[start..end],
-                num_trees,
-                pruning,
-            )
+            let (nodes, prizes) = batch.query_slices(q);
+            solver.prize_collecting_forest_sparse_slices(nodes, prizes, num_trees, pruning)
         })
     }
 
@@ -355,22 +259,10 @@ impl BatchSolver {
     ) -> Result<BatchSummary, BatchError> {
         let num_queries = batch.num_queries();
         self.prepare_parallel_csr(num_queries, true);
-        let rows = self.run_parallel(num_queries, |solver, q| {
-            let (start, end) = batch.query_range(q);
-            let sol = solver.prize_collecting_forest_sparse_slices(
-                &batch.nodes[start..end],
-                &batch.prizes[start..end],
-                num_trees,
-                pruning,
-            )?;
-            Ok((
-                sol.objective(),
-                sol.node_indices().len(),
-                sol.edge_indices().len(),
-                sol.num_components(),
-            ))
-        })?;
-        Ok(rows_to_summary(rows))
+        self.run_summary(num_queries, |solver, q| {
+            let (nodes, prizes) = batch.query_slices(q);
+            solver.prize_collecting_forest_sparse_slices(nodes, prizes, num_trees, pruning)
+        })
     }
 
     /// Solves a dense `(num_queries, num_nodes)` row-major prize matrix of forest problems.
@@ -381,20 +273,7 @@ impl BatchSolver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Vec<Solution>, BatchError> {
-        let num_nodes = self.graph.num_nodes();
-        let expected_len =
-            num_queries
-                .checked_mul(num_nodes)
-                .ok_or(BatchError::DenseLengthMismatch {
-                    received: prizes_flat.len(),
-                    num_nodes,
-                })?;
-        if prizes_flat.len() != expected_len {
-            return Err(BatchError::DenseLengthMismatch {
-                received: prizes_flat.len(),
-                num_nodes,
-            });
-        }
+        let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
         self.prepare_parallel_csr(num_queries, false);
         self.run_parallel(num_queries, |solver, q| {
             let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
@@ -410,6 +289,19 @@ impl BatchSolver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<BatchSummary, BatchError> {
+        let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
+        self.prepare_parallel_csr(num_queries, false);
+        self.run_summary(num_queries, |solver, q| {
+            let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
+            solver.prize_collecting_forest(row, num_trees, pruning)
+        })
+    }
+
+    fn validate_dense_matrix(
+        &self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+    ) -> Result<usize, BatchError> {
         let num_nodes = self.graph.num_nodes();
         let expected_len =
             num_queries
@@ -424,27 +316,16 @@ impl BatchSolver {
                 num_nodes,
             });
         }
-        self.prepare_parallel_csr(num_queries, false);
-        let rows = self.run_parallel(num_queries, |solver, q| {
-            let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
-            let sol = solver.prize_collecting_forest(row, num_trees, pruning)?;
-            Ok((
-                sol.objective(),
-                sol.node_indices().len(),
-                sol.edge_indices().len(),
-                sol.num_components(),
-            ))
-        })?;
-        Ok(rows_to_summary(rows))
+        Ok(num_nodes)
     }
 
     /// Pre-warm the shared CSR index once before spawning parallel workers on
     /// sparse batches so workers don't contend on `OnceLock` initialization.
     fn prepare_parallel_csr(&self, num_queries: usize, is_sparse_batch: bool) {
         if is_sparse_batch
-            && self.workspaces.len() > 1
+            && self.executor.workers() > 1
             && num_queries > 1
-            && self.graph.num_edges() >= 64
+            && self.graph.num_edges() >= LAZY_CSR_MIN_EDGES
         {
             let _ = self.graph.incident_parts();
         }
@@ -455,107 +336,28 @@ impl BatchSolver {
         T: Send,
         F: Fn(&mut Solver, usize) -> Result<T, SolveError> + Sync,
     {
-        if num_queries == 0 {
-            return Ok(Vec::new());
-        }
-
-        let active_workers = self.workspaces.len().min(num_queries);
-        if active_workers == 1 {
-            let solver = &mut self.workspaces[0];
-            let mut out = Vec::with_capacity(num_queries);
-            for q in 0..num_queries {
-                let item = f(solver, q).map_err(|source| BatchError::QueryFailed {
-                    query_index: q,
-                    source,
-                })?;
-                out.push(item);
-            }
-            return Ok(out);
-        }
-
-        // Dynamic chunking: small chunks balance heterogeneous query runtimes
-        // while keeping atomic contention negligible on microsecond queries.
-        // Track the lowest failing query index so workers skip queries >=
-        // `first_failure` while guaranteeing that every query < `first_failure`
-        // is still evaluated for deterministic error reporting.
-        let chunk = (num_queries / (active_workers * 16)).clamp(1, 16);
-        let next_idx = AtomicUsize::new(0);
-        let first_failure = AtomicUsize::new(num_queries);
-        let f_ref = &f;
-
-        type WorkerOutcome<T> = Result<Vec<(usize, T)>, (usize, SolveError)>;
-        let worker_results: Vec<WorkerOutcome<T>> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(active_workers);
-            for solver in &mut self.workspaces[..active_workers] {
-                let next_ref = &next_idx;
-                let first_failure_ref = &first_failure;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        if next_ref.load(Ordering::Relaxed)
-                            >= first_failure_ref.load(Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        let start = next_ref.fetch_add(chunk, Ordering::Relaxed);
-                        if start >= first_failure_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let end = (start + chunk).min(num_queries);
-                        for q in start..end {
-                            if q >= first_failure_ref.load(Ordering::Relaxed) {
-                                return Ok(local);
-                            }
-                            match f_ref(solver, q) {
-                                Ok(item) => local.push((q, item)),
-                                Err(err) => {
-                                    first_failure_ref.fetch_min(q, Ordering::Relaxed);
-                                    return Err((q, err));
-                                }
-                            }
-                        }
-                    }
-                    Ok(local)
-                }));
-            }
-
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("batch solver worker panicked"))
-                .collect()
-        });
-
-        // Deterministic error selection: lowest failing query index wins.
-        let mut first_err: Option<(usize, SolveError)> = None;
-        let mut slots: Vec<Option<T>> = Vec::with_capacity(num_queries);
-        slots.resize_with(num_queries, || None);
-
-        for res in worker_results {
-            match res {
-                Ok(items) => {
-                    for (q, item) in items {
-                        slots[q] = Some(item);
-                    }
-                }
-                Err((q, err)) => {
-                    if first_err.as_ref().is_none_or(|(best_q, _)| q < *best_q) {
-                        first_err = Some((q, err));
-                    }
-                }
-            }
-        }
-
-        if let Some((query_index, source)) = first_err {
-            return Err(BatchError::QueryFailed {
+        self.executor
+            .run(num_queries, f)
+            .map_err(|(query_index, source)| BatchError::QueryFailed {
                 query_index,
                 source,
-            });
-        }
+            })
+    }
 
-        Ok(slots
-            .into_iter()
-            .map(|slot| slot.expect("every query slot must be populated"))
-            .collect())
+    fn run_summary<F>(&mut self, num_queries: usize, f: F) -> Result<BatchSummary, BatchError>
+    where
+        F: Fn(&mut Solver, usize) -> Result<Solution, SolveError> + Sync,
+    {
+        let rows = self.run_parallel(num_queries, |solver, q| {
+            let sol = f(solver, q)?;
+            Ok((
+                sol.objective(),
+                sol.node_indices().len(),
+                sol.edge_indices().len(),
+                sol.num_components(),
+            ))
+        })?;
+        Ok(rows_to_summary(rows))
     }
 }
 

@@ -1,6 +1,83 @@
 use std::{fmt, sync::OnceLock};
 
-/// Compressed sparse row index of incident edge-part IDs (`2 * edge_index + side`),
+trait CsrInt: Copy {
+    const ZERO: Self;
+    fn from_usize(v: usize) -> Self;
+    fn to_usize(self) -> usize;
+    fn add_one(self) -> Self;
+    fn wrapping_add(self, rhs: Self) -> Self;
+}
+
+impl CsrInt for u32 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn from_usize(v: usize) -> Self {
+        v as u32
+    }
+    #[inline(always)]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+    #[inline(always)]
+    fn add_one(self) -> Self {
+        self + 1
+    }
+    #[inline(always)]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+}
+
+impl CsrInt for usize {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn from_usize(v: usize) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn to_usize(self) -> usize {
+        self
+    }
+    #[inline(always)]
+    fn add_one(self) -> Self {
+        self + 1
+    }
+    #[inline(always)]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+}
+
+fn build_csr_parts<T: CsrInt>(num_nodes: usize, endpoints: &[[usize; 2]]) -> (Vec<T>, Vec<T>) {
+    let mut offsets = vec![T::ZERO; num_nodes + 1];
+    for &[u, v] in endpoints {
+        if u != v {
+            offsets[u + 1] = offsets[u + 1].add_one();
+            offsets[v + 1] = offsets[v + 1].add_one();
+        }
+    }
+    for i in 1..offsets.len() {
+        offsets[i] = offsets[i].wrapping_add(offsets[i - 1]);
+    }
+    let total = offsets[num_nodes].to_usize();
+    let mut parts = vec![T::ZERO; total];
+    let mut next = offsets[..num_nodes].to_vec();
+    for (edge_index, &[u, v]) in endpoints.iter().enumerate() {
+        if u != v {
+            let u_part = T::from_usize(2 * edge_index);
+            let u_slot = next[u].to_usize();
+            parts[u_slot] = u_part;
+            next[u] = next[u].add_one();
+
+            let v_slot = next[v].to_usize();
+            parts[v_slot] = u_part.add_one();
+            next[v] = next[v].add_one();
+        }
+    }
+    (offsets, parts)
+}
+
+/// Compressed sparse row index of incident half-edge IDs (`2 * edge_index + side`),
 /// skipping self-loops and preserving original input edge order per vertex.
 #[derive(Debug)]
 pub(crate) enum IncidentParts {
@@ -21,68 +98,12 @@ impl IncidentParts {
             .checked_mul(2)
             .is_some_and(|n| n <= u32::MAX as usize)
         {
-            Self::build_u32(num_nodes, endpoints)
+            let (offsets, parts) = build_csr_parts::<u32>(num_nodes, endpoints);
+            Self::U32 { offsets, parts }
         } else {
-            Self::build_usize(num_nodes, endpoints)
+            let (offsets, parts) = build_csr_parts::<usize>(num_nodes, endpoints);
+            Self::Usize { offsets, parts }
         }
-    }
-
-    fn build_u32(num_nodes: usize, endpoints: &[[usize; 2]]) -> Self {
-        let mut offsets = vec![0u32; num_nodes + 1];
-        for &[u, v] in endpoints {
-            if u != v {
-                offsets[u + 1] += 1;
-                offsets[v + 1] += 1;
-            }
-        }
-        for i in 1..offsets.len() {
-            offsets[i] += offsets[i - 1];
-        }
-        let total = offsets[num_nodes] as usize;
-        let mut parts = vec![0u32; total];
-        let mut next = offsets[..num_nodes].to_vec();
-        for (edge_index, &[u, v]) in endpoints.iter().enumerate() {
-            if u != v {
-                let u_part = (2 * edge_index) as u32;
-                let u_slot = next[u] as usize;
-                parts[u_slot] = u_part;
-                next[u] += 1;
-
-                let v_slot = next[v] as usize;
-                parts[v_slot] = u_part + 1;
-                next[v] += 1;
-            }
-        }
-        Self::U32 { offsets, parts }
-    }
-
-    fn build_usize(num_nodes: usize, endpoints: &[[usize; 2]]) -> Self {
-        let mut offsets = vec![0usize; num_nodes + 1];
-        for &[u, v] in endpoints {
-            if u != v {
-                offsets[u + 1] += 1;
-                offsets[v + 1] += 1;
-            }
-        }
-        for i in 1..offsets.len() {
-            offsets[i] += offsets[i - 1];
-        }
-        let total = offsets[num_nodes];
-        let mut parts = vec![0usize; total];
-        let mut next = offsets[..num_nodes].to_vec();
-        for (edge_index, &[u, v]) in endpoints.iter().enumerate() {
-            if u != v {
-                let u_part = 2 * edge_index;
-                let u_slot = next[u];
-                parts[u_slot] = u_part;
-                next[u] += 1;
-
-                let v_slot = next[v];
-                parts[v_slot] = u_part + 1;
-                next[v] += 1;
-            }
-        }
-        Self::Usize { offsets, parts }
     }
 
     #[inline]
@@ -105,7 +126,6 @@ impl IncidentParts {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn degree(&self, node: usize) -> usize {
         match self {
@@ -184,6 +204,39 @@ impl Graph {
 
     pub fn edge_costs(&self) -> &[f64] {
         &self.edge_costs
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn edge_endpoints(&self, edge: usize) -> [usize; 2] {
+        self.endpoints[edge]
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn edge_cost(&self, edge: usize) -> f64 {
+        self.edge_costs[edge]
+    }
+
+    /// Returns the number of non-self-loop edges incident to `node` using the
+    /// lazily built CSR incidence index.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn degree(&self, node: usize) -> usize {
+        self.incident_parts().degree(node)
+    }
+
+    /// Visits every non-self-loop edge incident to `node` in input order as
+    /// `(edge_index, neighbor_node)`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn for_each_incident(&self, node: usize, mut f: impl FnMut(usize, usize)) {
+        let endpoints = &self.endpoints;
+        self.incident_parts().for_each_part(node, |part| {
+            let edge_index = part >> 1;
+            let neighbor = endpoints[edge_index][(part ^ 1) & 1];
+            f(edge_index, neighbor);
+        });
     }
 
     /// Lazily constructs and returns the CSR incident edge-part index for this graph.
@@ -318,5 +371,18 @@ mod tests {
         assert_eq!(collect(1), vec![0, 4]);
         assert_eq!(collect(2), Vec::<usize>::new());
         assert_eq!(collect(3), vec![7]);
+
+        let collect_incident = |node| {
+            let mut out = Vec::new();
+            graph.for_each_incident(node, |edge, neighbor| out.push((edge, neighbor)));
+            assert_eq!(out.len(), graph.degree(node));
+            out
+        };
+        assert_eq!(collect_incident(0), vec![(0, 1), (2, 1), (3, 3)]);
+        assert_eq!(collect_incident(1), vec![(0, 0), (2, 0)]);
+        assert_eq!(collect_incident(2), Vec::<(usize, usize)>::new());
+        assert_eq!(collect_incident(3), vec![(3, 0)]);
+        assert_eq!(graph.edge_endpoints(3), [0, 3]);
+        assert_eq!(graph.edge_cost(3), 4.0);
     }
 }
