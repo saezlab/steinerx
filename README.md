@@ -22,7 +22,7 @@ SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in
 | :--- | :--- |
 | **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5x faster** (single-threaded) · **39%–42% less peak memory** (65k nodes) · exact node/edge/objective parity |
 | **Steiner tree vs NetworkX (`mehlhorn`)** | **23x–26x faster** single-threaded (**~80x–90x** with 4 `BatchSolver` workers) · matching costs ($\le 4\times 10^{-16}$ rel. diff) |
-| **Parallel batches (`BatchSolver`)** | **3x–4.5x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, and NetworkX |
+| **Parallel batches (`BatchSolver`)** | **3x–4.5x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, NetworkX, and rustworkx |
 
 Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
 
@@ -42,7 +42,7 @@ To install the latest development version from source (requires **Rust 1.88+**):
 pip install git+https://github.com/saezlab/steinerx.git
 ```
 
-`networkx` is optional and only required when calling `Graph.from_networkx` or `Solution.to_networkx`.
+`networkx` and `rustworkx` are optional (installable via `pip install "steinerx[networkx]"` or `pip install "steinerx[rustworkx]"`) and are only required when calling `Graph.from_networkx` / `Solution.to_networkx` or `Graph.from_rustworkx` / `Solution.to_rustworkx`.
 
 ## Quick Start
 
@@ -178,6 +178,39 @@ sub = sol.to_networkx(G)  # subgraph of G with original attributes
 
 For a full visual walkthrough with NetworkX and [`easydot`](https://pypi.org/project/easydot/) (plotting trees, forests, Mehlhorn Steiner trees, and Voronoi regions), see [`examples/quickstart.ipynb`](examples/quickstart.ipynb).
 
+### rustworkx Integration
+
+SteinerX also converts to and from undirected [`rustworkx`](https://github.com/Qiskit/rustworkx) `PyGraph` objects (without requiring `rustworkx` as a runtime dependency). Convert once to an immutable `Graph` snapshot and reuse `Solver` or `BatchSolver` across repeated experiments:
+
+```python
+import rustworkx as rx
+import steinerx as sx
+
+G = rx.PyGraph()
+a, b, c = G.add_nodes_from(["A", "B", "C"])
+G.add_edge(a, b, {"cost": 1.2})
+G.add_edge(b, c, {"cost": 0.8})
+G.add_edge(a, c, {"cost": 4.0})
+
+graph = sx.Graph.from_rustworkx(G, weight_fn=lambda d: d["cost"])
+solver = sx.Solver(graph)
+
+sol = solver.prize_collecting_tree(prizes={a: 4.0, c: 5.0})
+sub, node_map = sol.to_rustworkx(G, return_node_map=True)  # node_map: {new_idx: orig_idx}
+```
+
+When nodes have been deleted from `G`, surviving `rustworkx` indices can be non-contiguous (e.g., `[0, 2, 5]`), while SteinerX stores them internally as dense indices `[0, 1, 2]`:
+
+| API | Index space |
+| :--- | :--- |
+| `prizes={5: 10.0}` | Original `rustworkx` node index |
+| `terminals=[0, 5]`, `required_node=5`, `sources` / `targets` | Original `rustworkx` node index |
+| `solution.nodes` | Original `rustworkx` node index |
+| `solution.node_indices` | Internal dense index (`0..num_nodes-1`) |
+| NumPy prize arrays, CSR sparse batch nodes, dense distance arrays | Internal dense index (`0..num_nodes-1`) |
+
+`Graph.from_rustworkx` takes an immutable snapshot of `G`. Because `rustworkx` can reuse node and edge indices after deletions, payload recovery in `solution.to_rustworkx(G)` requires `G` to remain unchanged after conversion (selected edge endpoints are validated on export). Following `rustworkx`'s `subgraph_with_nodemap()` convention, `return_node_map=True` returns `{new_idx: orig_idx}`, and exported node payloads, edge payloads, and `attrs` are shared references.
+
 ### Migrating from `pcst_fast`
 
 ```python
@@ -199,13 +232,14 @@ vertices, edges = sol.node_indices, sol.edge_indices
 | `Graph.from_edges(edges, *, nodes=None, source_edge_ids=None)` | Build an immutable graph from `(u, v, cost)` triples with non-`None` hashable node labels. |
 | `Graph.from_arrays(edges, *, edge_costs, num_nodes, source_edge_ids=None)` | Build directly from `(m, 2)` integer edge and `(m,)` float64 cost arrays. |
 | `Graph.from_networkx(graph, *, weight="weight", default_cost=1.0)` | Convert an undirected NetworkX `Graph` or `MultiGraph`. |
+| `Graph.from_rustworkx(graph, *, weight_fn=None, default_cost=1.0)` | Convert an undirected `rustworkx` `PyGraph` snapshot. |
 | `prize_collecting_tree(graph, *, prizes, required_node=None, pruning="strong")` | One-shot unrooted or rooted tree solve. |
 | `prize_collecting_forest(graph, *, prizes, num_trees, pruning="strong")` | One-shot `num_trees`-component forest solve. |
 | `steiner_tree(graph, *, terminals)` | Mandatory-terminal Steiner tree 2-approximation (Mehlhorn's algorithm). |
 | `multi_source_distances(graph, *, sources, targets=None, cutoff=None)` | Multi-source Dijkstra distances and Voronoi nearest-source indices, with optional early-stopping `targets` and distance `cutoff`. |
 | `Solver(graph)` | Reusable workspace bound to `graph` for repeated PCST/PCSF, Mehlhorn `steiner_tree`, and `multi_source_distances` queries. |
 | `BatchSolver(graph, workers=1)` | Parallel GIL-releasing batch solver for PCST/PCSF (dense, mapping, CSR sparse) and `steiner_tree` batches. |
-| `Solution` / `Forest` | Result object exposing `.objective`, `.nodes`, `.edges`, `.node_indices`, `.edge_indices`, `.num_components`, and `.to_networkx(...)`. |
+| `Solution` / `Forest` | Result object exposing `.objective`, `.nodes`, `.edges`, `.node_indices`, `.edge_indices`, `.num_components`, `.to_networkx(...)`, and `.to_rustworkx(...)`. |
 | `BatchSummary` | Compact NumPy arrays (`.objectives`, `.node_counts`, `.edge_counts`, `.component_counts`) when `return_solution=False`. |
 | `steinerx.experimental` | Composable native stages (`PrizeCollectingProblem`, `grow_moats`, `gw_prune`, `strong_prune`, `score`). |
 
@@ -239,7 +273,7 @@ Measured on Apple M5 via [`benchmarks/bench_mehlhorn.py`](benchmarks/bench_mehlh
 | Core implementation | Rust ($O(m \log n)$) | C++ ($O(m \log n)$) |
 | Unrooted, rooted & multi-tree forests | Yes (`strong` and `gw` pruning) | Yes (`strong` and `gw` pruning) |
 | Mandatory-terminal Steiner trees | Yes (Mehlhorn 2-approx) | No |
-| Input representations | Dense NumPy arrays, labeled `(u, v, cost)` edges, NetworkX | Dense `0..n-1` integer arrays only |
+| Input representations | Dense NumPy arrays, labeled `(u, v, cost)` edges, NetworkX, rustworkx | Dense `0..n-1` integer arrays only |
 | Graph & workspace reuse | Immutable `Graph` + reusable `Solver` | Rebuilt per call |
 | Parallel batch execution | Built-in `BatchSolver` (GIL-released) | Manual in Python |
 | Peak RSS at 65k nodes | 36–47 MB (-39% to -42%) | 63–81 MB (baseline) |
@@ -292,7 +326,7 @@ pixi run build-wheel    # Build release wheel with maturin
 pixi run -e examples lab  # Launch JupyterLab for examples/quickstart.ipynb
 ```
 
-Without Pixi (requires Rust 1.88+, Python 3.11+, `maturin`, `numpy`, `pytest`, and `networkx` for NetworkX tests):
+Without Pixi (requires Rust 1.88+, Python 3.11+, `maturin`, `numpy`, `pytest`, and optional `networkx` / `rustworkx` for adapter tests):
 
 ```bash
 cargo test -p steinerx --lib

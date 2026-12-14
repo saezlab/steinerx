@@ -82,9 +82,13 @@ jobs:
         run: |
           python -m venv /tmp/sdist-venv
           /tmp/sdist-venv/bin/pip install --upgrade pip
-          /tmp/sdist-venv/bin/pip install dist/*.tar.gz pytest "networkx>=3.0"
+          /tmp/sdist-venv/bin/pip install dist/*.tar.gz pytest "networkx>=3.0" "rustworkx>=0.15"
           cp -r tests /tmp/sdist-tests
           (cd /tmp && /tmp/sdist-venv/bin/pytest /tmp/sdist-tests)
+      - name: Test minimum supported rustworkx version (0.15.x)
+        run: |
+          /tmp/sdist-venv/bin/pip install --force-reinstall "rustworkx==0.15.*"
+          (cd /tmp && /tmp/sdist-venv/bin/pytest /tmp/sdist-tests/test_rustworkx.py)
 
   build-wheels:
     name: Build & test wheel (${{ matrix.os }}, ${{ matrix.target }})
@@ -149,7 +153,7 @@ jobs:
         run: |
           DIST_DIR="$PWD/dist"
           python -m pip install --upgrade pip
-          python -m pip install "${{ matrix.test_numpy_1 }}" pytest "networkx>=3.0"
+          python -m pip install "${{ matrix.test_numpy_1 }}" pytest "networkx>=3.0" "rustworkx>=0.15"
           python -m pip install --no-index --find-links "$DIST_DIR" steinerx
           cd "$RUNNER_TEMP"
           python -c "import steinerx as sx; g = sx.Graph.from_edges([('a','b',1.0)]); assert sx.steiner_tree(g, terminals=['a','b']).objective == 1.0"
@@ -162,7 +166,7 @@ jobs:
         run: |
           DIST_DIR="$PWD/dist"
           python -m pip install --upgrade pip
-          python -m pip install "${{ matrix.test_numpy_2 }}" pytest "networkx>=3.0"
+          python -m pip install "${{ matrix.test_numpy_2 }}" pytest "networkx>=3.0" "rustworkx>=0.15"
           python -m pip install --no-index --find-links "$DIST_DIR" steinerx
           cd "$RUNNER_TEMP"
           python -c "import steinerx as sx; g = sx.Graph.from_edges([('a','b',1.0)]); assert sx.steiner_tree(g, terminals=['a','b']).objective == 1.0"
@@ -177,7 +181,7 @@ jobs:
         run: |
           DIST_DIR="$PWD/dist"
           python -m pip install --upgrade pip
-          python -m pip install "${{ matrix.test_numpy_3 }}" pytest "networkx>=3.0"
+          python -m pip install "${{ matrix.test_numpy_3 }}" pytest "networkx>=3.0" "rustworkx>=0.15"
           python -m pip install --no-index --find-links "$DIST_DIR" steinerx
           cd "$RUNNER_TEMP"
           python -c "import steinerx as sx; g = sx.Graph.from_edges([('a','b',1.0)]); assert sx.steiner_tree(g, terminals=['a','b']).objective == 1.0"

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal, Optional, Tuple, Union
 
 import numpy as np
 
-from steinerx import _core
+from steinerx import _core, _networkx, _rustworkx
+from steinerx._validation import (
+    coerce_nonneg_finite_float as _coerce_nonneg_finite_float,
+)
 
 PruningMethod = Literal["strong", "gw"]
 
@@ -27,17 +30,6 @@ __all__ = [
 ]
 
 _INT64_MAX = np.iinfo(np.int64).max
-_MISSING = object()
-
-
-def _import_networkx() -> Any:
-    try:
-        import networkx as nx
-    except ImportError as exc:
-        raise ImportError(
-            "networkx is required for NetworkX conversion; install it with `pip install networkx`"
-        ) from exc
-    return nx
 
 
 def _coerce_nonneg_int(value: Any, name: str) -> int:
@@ -105,19 +97,6 @@ def _coerce_float_1d(values: Any, name: str) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
-def _coerce_nonneg_finite_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
-        raise ValueError(f"{name} must be a real number, got {value!r}")
-    fval = float(value)
-    if not math.isfinite(fval) or fval < 0.0:
-        raise ValueError(f"{name} must be finite and nonnegative, got {fval}")
-    return fval
-
-
-def _same_node_label(a: Any, b: Any) -> bool:
-    return a is b or bool(a == b)
-
-
 def _validate_source_edge_ids(
     source_edge_ids: Optional[Iterable[Any]],
     num_edges: int,
@@ -135,7 +114,13 @@ def _validate_source_edge_ids(
 class Graph:
     """Immutable weighted undirected multigraph backed by native Rust storage."""
 
-    __slots__ = ("_core", "_node_labels", "_label_to_index", "_source_edge_ids")
+    __slots__ = (
+        "_core",
+        "_node_labels",
+        "_label_to_index",
+        "_source_edge_ids",
+        "_strict_int_labels",
+    )
 
     def __init__(
         self,
@@ -144,11 +129,13 @@ class Graph:
         node_labels: Optional[Tuple[Any, ...]] = None,
         label_to_index: Optional[dict[Any, int]] = None,
         source_edge_ids: Optional[Tuple[Any, ...]] = None,
+        strict_int_labels: bool = False,
     ) -> None:
         self._core = core_graph
         self._node_labels = node_labels
         self._label_to_index = label_to_index
         self._source_edge_ids = source_edge_ids
+        self._strict_int_labels = strict_int_labels
 
     @classmethod
     def from_arrays(
@@ -208,61 +195,48 @@ class Graph:
         ``source_edge_ids`` stores ``(u, v)`` for ``Graph`` and ``(u, v, key)``
         for ``MultiGraph``.
         """
-        nx = _import_networkx()
-        if not isinstance(graph, nx.Graph):
-            raise TypeError(
-                f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
-            )
-        if graph.is_directed():
-            raise TypeError(
-                "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
-            )
-        if weight is None and default_cost is None:
-            raise ValueError("default_cost cannot be None when weight is None")
-        fallback_cost = (
-            None
-            if default_cost is None
-            else _coerce_nonneg_finite_float(default_cost, "default_cost")
+        return _networkx.from_networkx(
+            cls,
+            graph,
+            weight=weight,
+            default_cost=default_cost,
         )
 
-        edge_triples: list[Tuple[Any, Any, Any]] = []
-        source_ids: list[Tuple[Any, ...]] = []
+    @classmethod
+    def from_rustworkx(
+        cls,
+        graph: Any,
+        *,
+        weight_fn: Optional[Callable[[Any], Any]] = None,
+        default_cost: Optional[float] = 1.0,
+    ) -> Graph:
+        """Build an immutable graph snapshot from an undirected rustworkx ``PyGraph``.
 
-        if graph.is_multigraph():
-            for u, v, key, data in graph.edges(keys=True, data=True):
-                edge_id = (u, v, key)
-                if weight is None:
-                    cost = fallback_cost
-                else:
-                    cost = data.get(weight, _MISSING)
-                    if cost is _MISSING:
-                        if fallback_cost is None:
-                            raise KeyError(
-                                f"edge {edge_id!r} is missing weight attribute {weight!r}"
-                            )
-                        cost = fallback_cost
-                edge_triples.append((u, v, cost))
-                source_ids.append(edge_id)
-        else:
-            for u, v, data in graph.edges(data=True):
-                edge_id = (u, v)
-                if weight is None:
-                    cost = fallback_cost
-                else:
-                    cost = data.get(weight, _MISSING)
-                    if cost is _MISSING:
-                        if fallback_cost is None:
-                            raise KeyError(
-                                f"edge {edge_id!r} is missing weight attribute {weight!r}"
-                            )
-                        cost = fallback_cost
-                edge_triples.append((u, v, cost))
-                source_ids.append(edge_id)
+        Original ``rustworkx`` integer node indices (including isolated nodes
+        and any non-contiguous surviving indices after node deletions) are
+        preserved as SteinerX node labels. ``source_edge_ids`` stores the
+        original ``rustworkx`` integer edge indices for exact parallel-edge
+        recovery in :meth:`Forest.to_rustworkx` / :meth:`Solution.to_rustworkx`.
 
-        return cls.from_edges(
-            edge_triples,
-            nodes=graph.nodes,
-            source_edge_ids=source_ids,
+        When surviving node indices are contiguous ``0..num_nodes-1``, the
+        graph is constructed via the dense array fast path without label
+        mapping overhead. When holes exist (e.g. ``[0, 2, 5]``), label-based
+        inputs (``prizes`` dicts, ``terminals``, ``required_node``,
+        ``sources``/``targets``, ``solution.nodes``) use the original
+        ``rustworkx`` node indices, while positional numeric inputs and outputs
+        (NumPy prize arrays, CSR sparse batch node arrays,
+        ``solution.node_indices``, dense distance arrays) use SteinerX's
+        internal dense ``0..num_nodes-1`` indices.
+
+        Conversion is a point-in-time snapshot; mutating the source
+        ``PyGraph`` afterward can invalidate payload recovery in
+        ``to_rustworkx(graph)``.
+        """
+        return _rustworkx.from_rustworkx(
+            cls,
+            graph,
+            weight_fn=weight_fn,
+            default_cost=default_cost,
         )
 
     @property
@@ -293,6 +267,7 @@ class Graph:
         prizes: Mapping[Any, Any],
     ) -> Iterable[Tuple[int, float]]:
         label_to_index = self._label_to_index
+        strict_int_labels = self._strict_int_labels
         num_nodes = self.num_nodes
         isfinite = math.isfinite
         for label, raw_value in prizes.items():
@@ -302,6 +277,10 @@ class Graph:
                 idx = int(label)
                 if idx < 0 or idx >= num_nodes:
                     raise KeyError(label)
+            elif strict_int_labels:
+                if isinstance(label, bool) or not isinstance(label, numbers.Integral):
+                    raise KeyError(label)
+                idx = label_to_index[int(label)]
             else:
                 idx = label_to_index[label]
             val_type = type(raw_value)
@@ -368,6 +347,12 @@ class Graph:
         if required_node is None:
             return None
         if self._label_to_index is not None:
+            if self._strict_int_labels:
+                if isinstance(required_node, bool) or not isinstance(
+                    required_node, numbers.Integral
+                ):
+                    raise KeyError(required_node)
+                return self._label_to_index[int(required_node)]
             return self._label_to_index[required_node]
         if isinstance(required_node, bool) or not isinstance(
             required_node, numbers.Integral
@@ -395,6 +380,25 @@ class Graph:
                         f"{name} contains values exceeding signed 64-bit integer range"
                     )
                 resolved.append(ival)
+            if not resolved:
+                return np.empty(0, dtype=np.int64)
+            return np.asarray(resolved, dtype=np.int64)
+        if self._strict_int_labels:
+            if isinstance(nodes, np.ndarray):
+                arr = _coerce_int_1d(nodes, name)
+                if arr.shape[0] == 0:
+                    return arr
+                return np.asarray(
+                    [label_to_index[int(item)] for item in arr],
+                    dtype=np.int64,
+                )
+            resolved = []
+            for item in nodes:
+                if isinstance(item, bool) or not isinstance(item, numbers.Integral):
+                    raise ValueError(
+                        f"{name} must contain integer vertex IDs, got {item!r}"
+                    )
+                resolved.append(label_to_index[int(item)])
             if not resolved:
                 return np.empty(0, dtype=np.int64)
             return np.asarray(resolved, dtype=np.int64)
@@ -518,101 +522,41 @@ class Forest:
         nodes). When ``graph`` is omitted, builds a fresh ``nx.Graph`` from
         :attr:`nodes` and :attr:`edges`.
         """
-        nx = _import_networkx()
-        if graph is None:
-            out = nx.Graph()
-            out.add_nodes_from(self.nodes)
-            if weight is None:
-                out.add_edges_from((u, v) for u, v, _ in self.edges)
-            else:
-                for u, v, cost in self.edges:
-                    out.add_edge(u, v)
-                    out.edges[u, v][weight] = cost
-            return out
+        return _networkx.to_networkx(self, graph, weight=weight)
 
-        if not isinstance(graph, nx.Graph):
-            raise TypeError(
-                f"graph must be a NetworkX Graph or MultiGraph, got {type(graph).__name__}"
-            )
-        if graph.is_directed():
-            raise TypeError(
-                "directed NetworkX graphs are not supported; pass an undirected Graph or MultiGraph"
-            )
+    def to_rustworkx(
+        self,
+        graph: Any = None,
+        *,
+        return_node_map: bool = False,
+    ) -> Any:
+        """Convert this forest to a rustworkx ``PyGraph``.
 
-        out = graph.__class__()
-        out.graph.update(graph.graph)
-        for node in self.nodes:
-            node_data = graph.nodes[node]
-            out.add_node(node)
-            out.nodes[node].update(node_data)
+        When ``graph`` is omitted, builds a fresh ``rx.PyGraph`` whose node
+        payloads are :attr:`nodes` (original SteinerX node labels) and whose
+        edge payloads are numeric edge costs.
 
-        if graph.is_multigraph():
-            src_ids = self._graph.source_edge_ids
-            for raw_idx in self.edge_indices:
-                idx = int(raw_idx)
-                u_idx, v_idx, cost = self._graph._core.edge_triple(idx)
-                lu = self._graph._node_label(u_idx)
-                lv = self._graph._node_label(v_idx)
+        When ``graph`` is provided, builds a new ``rx.PyGraph`` preserving
+        ``graph.multigraph``, ``graph.attrs``, isolated selected nodes, and
+        the original node and edge payloads from ``graph``. Exported node
+        payloads, edge payloads, and ``attrs`` are shared references (not deep
+        copies), matching ``rustworkx`` subgraph semantics. Payload recovery
+        assumes ``graph`` has not been mutated since :meth:`Graph.from_rustworkx`;
+        selected edge endpoints are validated against ``graph`` when recovering
+        by ``source_edge_ids``.
 
-                if src_ids is not None:
-                    src_id = src_ids[idx]
-                    if isinstance(src_id, tuple) and len(src_id) == 3:
-                        su, sv, key = src_id
-                        if not (
-                            (_same_node_label(su, lu) and _same_node_label(sv, lv))
-                            or (_same_node_label(su, lv) and _same_node_label(sv, lu))
-                        ):
-                            raise ValueError(
-                                f"source_edge_ids[{idx}]={src_id!r} does not match "
-                                f"selected edge endpoints ({lu!r}, {lv!r})"
-                            )
-                        if not graph.has_edge(lu, lv, key=key):
-                            raise KeyError(src_id)
-                        out.add_edge(lu, lv, key=key)
-                        out.edges[lu, lv, key].update(graph.edges[lu, lv, key])
-                        continue
-
-                edge_dict = graph.get_edge_data(lu, lv)
-                if edge_dict is None:
-                    raise KeyError((lu, lv))
-                if len(edge_dict) == 1:
-                    matched_key = next(iter(edge_dict))
-                else:
-                    if weight is None:
-                        raise ValueError(
-                            f"cannot disambiguate {len(edge_dict)} parallel edges between "
-                            f"({lu!r}, {lv!r}) when weight is None; construct the graph with "
-                            "Graph.from_networkx() or (u, v, key) source_edge_ids"
-                        )
-                    matches = [
-                        key
-                        for key, data in edge_dict.items()
-                        if (val := data.get(weight, _MISSING)) is not _MISSING
-                        and not isinstance(val, bool)
-                        and isinstance(val, numbers.Real)
-                        and val == cost
-                    ]
-                    if len(matches) != 1:
-                        if not matches:
-                            raise ValueError(
-                                f"no parallel edge between ({lu!r}, {lv!r}) matches "
-                                f"weight {weight!r}={cost!r}"
-                            )
-                        raise ValueError(
-                            f"ambiguous parallel edges between ({lu!r}, {lv!r}) matching "
-                            f"weight {weight!r}={cost!r}; construct the graph with "
-                            "Graph.from_networkx() or (u, v, key) source_edge_ids"
-                        )
-                    matched_key = matches[0]
-                out.add_edge(lu, lv, key=matched_key)
-                out.edges[lu, lv, matched_key].update(edge_dict[matched_key])
-        else:
-            for u, v, _ in self.edges:
-                edge_data = graph.edges[u, v]
-                out.add_edge(u, v)
-                out.edges[u, v].update(edge_data)
-
-        return out
+        The returned ``PyGraph`` has dense node indices ``0..k-1`` aligned
+        positionally with :attr:`nodes`. Set ``return_node_map=True`` to return
+        ``(pygraph, node_map)`` where ``node_map`` maps each new index in the
+        returned ``PyGraph`` to its original source node label/index
+        (``{new_index: source_node}``, matching ``rustworkx``'s
+        ``subgraph_with_nodemap()`` convention).
+        """
+        return _rustworkx.to_rustworkx(
+            self,
+            graph,
+            return_node_map=return_node_map,
+        )
 
 
 class Solution:
@@ -667,6 +611,15 @@ class Solution:
     ) -> Any:
         """Convert this solution to a NetworkX graph (or subgraph of ``graph``)."""
         return self.forest.to_networkx(graph, weight=weight)
+
+    def to_rustworkx(
+        self,
+        graph: Any = None,
+        *,
+        return_node_map: bool = False,
+    ) -> Any:
+        """Convert this solution to a rustworkx ``PyGraph`` (or subgraph of ``graph``)."""
+        return self.forest.to_rustworkx(graph, return_node_map=return_node_map)
 
 
 def _validate_pruning(pruning: Any) -> str:
