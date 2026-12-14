@@ -775,3 +775,78 @@ class TestWave2SourceTieAndSharedPrefixProbes:
             )
             np.testing.assert_array_equal(ds_rep, np.full(4, expected))
             np.testing.assert_array_equal(ns_rep, np.zeros(4, dtype=np.int64))
+
+
+class TestFinalAuditNearMaxF64Overflow:
+    """Regression tests for uncertain overflow recovery near f64::MAX across all 24 permutations."""
+
+    def test_four_edge_near_max_f64_all_permutations_match_fraction_oracle(
+        self,
+    ) -> None:
+        maximum = sys.float_info.max
+        x = 2.0**968
+        y = math.nextafter(x, 0.0)
+        weights = (maximum, x, y, 2.0 * x)
+
+        exact = sum(map(Fraction, weights))
+        assert exact == Fraction(maximum) + 2**970 - 2**915
+        assert float(exact) == maximum
+
+        for perm in itertools.permutations(weights):
+            g = Graph.from_edges([(i, i + 1, c) for i, c in enumerate(perm)])
+
+            forest = Forest.from_indices(g, node_indices=range(5), edge_indices=range(4))
+            assert exp.score(forest, problem=exp.PrizeCollectingProblem.tree(g, prizes={})) == maximum
+
+            for src, tgt in ((0, 4), (4, 0)):
+                d_unb, n_unb = multi_source_distances(g, sources=[src], targets=[tgt])
+                assert float(d_unb[0]) == maximum
+                assert int(n_unb[0]) == src
+
+                d_cut, n_cut = multi_source_distances(
+                    g, sources=[src], targets=[tgt], cutoff=maximum
+                )
+                assert float(d_cut[0]) == maximum
+                assert int(n_cut[0]) == src
+
+            assert steiner_tree(g, terminals=[0, 4]).objective == maximum
+            assert steiner_tree(g, terminals=[0, 2, 4]).objective == maximum
+            assert Solver(g).steiner_tree(terminals=[0, 4]).objective == maximum
+            summary = BatchSolver(g, workers=2).steiner_tree(
+                terminals=[[0, 4], [4, 0]], return_solution=False
+            )
+            assert list(summary.objectives) == [maximum, maximum]
+
+    def test_four_edge_exact_overflow_boundary_and_five_edge_extensions(self) -> None:
+        maximum = sys.float_info.max
+        x = 2.0**968
+        y = math.nextafter(x, 0.0)
+
+        # Exact boundary: M + 2^970 rounds to +inf across all 24 permutations.
+        at_boundary = (maximum, x, x, 2.0 * x)
+        assert sum(map(Fraction, at_boundary)) == Fraction(maximum) + 2**970
+        for perm in itertools.permutations(at_boundary):
+            g = Graph.from_edges([(i, i + 1, c) for i, c in enumerate(perm)])
+            with pytest.raises(OverflowError):
+                multi_source_distances(g, sources=[0], targets=[4])
+            with pytest.raises(OverflowError):
+                steiner_tree(g, terminals=[0, 4])
+            with pytest.raises(OverflowError):
+                steiner_tree(g, terminals=[0, 2, 4])
+            d_cut, n_cut = multi_source_distances(g, sources=[0], targets=[4], cutoff=maximum)
+            assert math.isinf(float(d_cut[0]))
+            assert int(n_cut[0]) == -1
+
+        # 5-edge extensions: +2^914 remains strictly below overflow; +2^915 overflows.
+        below_5 = (maximum, x, y, 2.0 * x, 2.0**914)
+        at_5 = (maximum, x, y, 2.0 * x, 2.0**915)
+        for seq in (below_5, tuple(reversed(below_5))):
+            g_ok = Graph.from_edges([(i, i + 1, c) for i, c in enumerate(seq)])
+            assert float(multi_source_distances(g_ok, sources=[0], targets=[5])[0][0]) == maximum
+            assert steiner_tree(g_ok, terminals=[0, 5]).objective == maximum
+        for seq in (at_5, tuple(reversed(at_5))):
+            g_ov = Graph.from_edges([(i, i + 1, c) for i, c in enumerate(seq)])
+            with pytest.raises(OverflowError):
+                multi_source_distances(g_ov, sources=[0], targets=[5])
+            with pytest.raises(OverflowError):
+                steiner_tree(g_ov, terminals=[0, 5])

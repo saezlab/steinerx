@@ -23,6 +23,19 @@ pub(crate) struct Dist {
     err: f64,
 }
 
+/// Outcome of adding finite nonnegative terms to a [`Dist`] with rigorous error bounds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DistAdd {
+    /// Nominal sum stayed within `f64::MAX` (if [`Dist::may_overflow`] holds,
+    /// the caller must still verify via exact path reconstruction).
+    Finite(Dist),
+    /// Nominal sum crossed `f64::MAX + 0.5 ULP`, but accumulated error bounds do
+    /// not rule out an exact mathematical sum that rounds to `f64::MAX`.
+    UncertainOverflow,
+    /// Exact mathematical sum provably exceeds the finite `f64` rounding threshold.
+    CertifiedOverflow,
+}
+
 impl Dist {
     pub(crate) const ZERO: Self = Self {
         hi: 0.0,
@@ -40,9 +53,29 @@ impl Dist {
         }
     }
 
+    /// Constructs a [`Dist`] directly from an exact [`NonnegExactSum`],
+    /// returning `None` iff the exact sum exceeds the finite `f64` threshold.
+    #[inline]
+    pub(crate) fn from_exact_sum(sum: &NonnegExactSum) -> Option<Self> {
+        let (hi, lo, err) = sum.top_two_rounded_and_error()?;
+        Some(Self { hi, lo, err })
+    }
+
     #[inline]
     pub(crate) fn is_positive(self) -> bool {
         self.hi > 0.0 || self.lo > 0.0
+    }
+
+    /// Returns `true` if `self`'s rigorous upper bound `hi + lo + err` can reach
+    /// or exceed the finite `f64` overflow threshold (`f64::MAX + 0.5 ULP`).
+    #[inline]
+    pub(crate) fn may_overflow(self) -> bool {
+        const FAST_SAFE_LIMIT: f64 = 0.25 * f64::MAX;
+        if self.err == 0.0 || (self.hi < FAST_SAFE_LIMIT && self.err < FAST_SAFE_LIMIT) {
+            return false;
+        }
+        let upper_margin = next_up_f64(self.lo + self.err);
+        !upper_margin.is_finite() || !(self.hi + upper_margin).is_finite()
     }
 
     /// Returns `true` when `self` is provably strictly less than `limit`,
@@ -52,10 +85,10 @@ impl Dist {
         if self.err == 0.0 {
             self.hi < limit || (self.hi == limit && self.lo < 0.0)
         } else {
-            let Some(upper) = self.add_f64(self.err) else {
-                return false;
-            };
-            upper.hi < limit || (upper.hi == limit && upper.lo < 0.0)
+            match self.add_f64_checked(self.err) {
+                DistAdd::Finite(upper) => upper.hi < limit || (upper.hi == limit && upper.lo < 0.0),
+                DistAdd::UncertainOverflow | DistAdd::CertifiedOverflow => false,
+            }
         }
     }
 
@@ -118,16 +151,16 @@ impl Dist {
         if gap > err_sum { Some(ord) } else { None }
     }
 
-    /// Computes `self + w`, returning `None` iff the exact sum exceeds the
-    /// finite `f64` rounding threshold.
+    /// Computes `self + w`, distinguishing certified overflow from uncertain
+    /// overflow caused by accumulated double-double error bounds.
     #[inline]
-    pub(crate) fn add_f64(self, w: f64) -> Option<Self> {
+    pub(crate) fn add_f64_checked(self, w: f64) -> DistAdd {
         debug_assert!(w.is_finite() && w >= 0.0);
         if w == 0.0 {
-            return Some(self);
+            return DistAdd::Finite(self);
         }
         if self.hi == 0.0 && self.lo == 0.0 && self.err == 0.0 {
-            return Some(Self::from_f64(w));
+            return DistAdd::Finite(Self::from_f64(w));
         }
         let (s, e) = two_sum(self.hi, w);
         if s.is_finite() {
@@ -135,21 +168,21 @@ impl Dist {
             let (hi, lo) = two_sum(s, lo_sum);
             if hi.is_finite() {
                 let err = combine_err(self.err, lo_err.abs());
-                return Some(Self { hi, lo, err });
+                return DistAdd::Finite(Self { hi, lo, err });
             }
         }
-        Self::add_scaled_terms(&[self.hi, self.lo, w], self.err)
+        Self::add_scaled_terms_checked(&[self.hi, self.lo, w], self.err)
     }
 
-    /// Computes `self + other`, returning `None` iff the exact sum exceeds the
-    /// finite `f64` rounding threshold.
+    /// Computes `self + other`, distinguishing certified overflow from uncertain
+    /// overflow caused by accumulated double-double error bounds.
     #[inline]
-    pub(crate) fn add_dist(self, other: Self) -> Option<Self> {
+    pub(crate) fn add_dist_checked(self, other: Self) -> DistAdd {
         if other.hi == 0.0 && other.lo == 0.0 && other.err == 0.0 {
-            return Some(self);
+            return DistAdd::Finite(self);
         }
         if self.hi == 0.0 && self.lo == 0.0 && self.err == 0.0 {
-            return Some(other);
+            return DistAdd::Finite(other);
         }
         let (s, e) = two_sum(self.hi, other.hi);
         if s.is_finite() {
@@ -161,10 +194,10 @@ impl Dist {
                     combine_err(self.err, other.err),
                     combine_err(le1.abs(), le2.abs()),
                 );
-                return Some(Self { hi, lo, err });
+                return DistAdd::Finite(Self { hi, lo, err });
             }
         }
-        Self::add_scaled_terms(
+        Self::add_scaled_terms_checked(
             &[self.hi, self.lo, other.hi, other.lo],
             combine_err(self.err, other.err),
         )
@@ -185,7 +218,7 @@ impl Dist {
 
     #[cold]
     #[inline(never)]
-    fn add_scaled_terms(terms: &[f64], base_err: f64) -> Option<Self> {
+    fn add_scaled_terms_checked(terms: &[f64], base_err: f64) -> DistAdd {
         let mut half = ExactPayoff::from_nonneg_f64(0.0);
         let mut odd_lsb_count = 0i128;
         for &t in terms {
@@ -195,7 +228,11 @@ impl Dist {
             let (h, bit) = signed_halve(t);
             odd_lsb_count += bit;
             if half.add_f64(h).is_err() {
-                return None;
+                return if base_err == 0.0 {
+                    DistAdd::CertifiedOverflow
+                } else {
+                    DistAdd::UncertainOverflow
+                };
             }
         }
         let carry_units = odd_lsb_count / 2;
@@ -204,14 +241,49 @@ impl Dist {
             let term = f64::from_bits(carry_units.unsigned_abs() as u64)
                 * if carry_units < 0 { -1.0 } else { 1.0 };
             if half.add_f64(term).is_err() {
-                return None;
+                return if base_err == 0.0 {
+                    DistAdd::CertifiedOverflow
+                } else {
+                    DistAdd::UncertainOverflow
+                };
             }
         }
 
         let half_rounded = half.to_rounded_nonneg_f64_with_tiny_sign(rem_bit);
         let hi = half_rounded * 2.0;
         if !hi.is_finite() {
-            return None;
+            if base_err == 0.0 {
+                return DistAdd::CertifiedOverflow;
+            }
+            if !base_err.is_finite() {
+                return DistAdd::UncertainOverflow;
+            }
+            // Check whether the rigorous lower bound `nominal - base_err` still
+            // overflows `f64::MAX`; if not, exact path reconstruction is needed.
+            let (eb_h, eb_bit) = signed_halve(-base_err);
+            let mut lower_half = half;
+            if lower_half.add_f64(eb_h).is_err() {
+                return DistAdd::UncertainOverflow;
+            }
+            let lower_bits = i128::from(rem_bit) + eb_bit;
+            let lower_carry = lower_bits / 2;
+            let lower_rem = (lower_bits % 2) as i8;
+            if lower_carry != 0 {
+                let term = f64::from_bits(lower_carry.unsigned_abs() as u64)
+                    * if lower_carry < 0 { -1.0 } else { 1.0 };
+                if lower_half.add_f64(term).is_err() {
+                    return DistAdd::UncertainOverflow;
+                }
+            }
+            if lower_half.leading_limb() <= 0.0 {
+                return DistAdd::UncertainOverflow;
+            }
+            let lower_rounded = lower_half.to_rounded_nonneg_f64_with_tiny_sign(lower_rem);
+            return if !(lower_rounded * 2.0).is_finite() {
+                DistAdd::CertifiedOverflow
+            } else {
+                DistAdd::UncertainOverflow
+            };
         }
         let (half_hi, half_lo, tail_err) = half.top_two_and_error();
         let adj_half_lo = if half_hi != half_rounded {
@@ -231,7 +303,7 @@ impl Dist {
             }
         };
         let err = combine_err(base_err, extra_err);
-        Some(Self { hi, lo, err })
+        DistAdd::Finite(Self { hi, lo, err })
     }
 }
 
@@ -871,6 +943,22 @@ impl TwoTerminalState {
     }
 }
 
+/// Result of evaluating a candidate relaxation `u --edge_index--> v` against
+/// `v`'s current tentative distance and optional cutoff.
+#[derive(Clone, Copy, Debug)]
+enum CandidateEval {
+    /// `v` had no finite tentative path yet; insert `cand`.
+    New(Dist),
+    /// `cand` strictly improves `v`'s exact tentative distance.
+    Improved(Dist),
+    /// `cand` equals `v`'s exact tentative distance (with `cur_hi`).
+    Tied { cur_hi: f64 },
+    /// Candidate is strictly worse than `v`'s current path or exceeds `cutoff`.
+    Worse,
+    /// Candidate path exact length exceeds the finite `f64` rounding threshold.
+    Overflow,
+}
+
 /// Reusable generation-stamped workspace for repeated multi-source Dijkstra queries.
 ///
 /// Preserves OS `calloc` zero-pages for untouched vertices so bounded or
@@ -1042,20 +1130,117 @@ impl DijkstraWorkspace {
     }
 
     #[inline]
-    fn compute_bridge_weight(
+    pub(crate) fn compute_bridge_weight(
         &self,
+        graph: &Graph,
         u: usize,
         dist_u: Dist,
         v: usize,
-        edge_cost: f64,
+        edge_index: usize,
     ) -> Option<Dist> {
+        let edge_cost = graph.edge_costs()[edge_index];
         let dist_v = self.get_dist(v);
         let (d_lo, d_hi) = if u < v {
             (dist_u, dist_v)
         } else {
             (dist_v, dist_u)
         };
-        d_lo.add_f64(edge_cost)?.add_dist(d_hi)
+        match d_lo.add_f64_checked(edge_cost) {
+            DistAdd::Finite(mid) => match mid.add_dist_checked(d_hi) {
+                DistAdd::Finite(total) if !total.may_overflow() => Some(total),
+                DistAdd::Finite(_) | DistAdd::UncertainOverflow => {
+                    self.exact_bridge_dist(graph, edge_index)
+                }
+                DistAdd::CertifiedOverflow => None,
+            },
+            DistAdd::UncertainOverflow => self.exact_bridge_dist(graph, edge_index),
+            DistAdd::CertifiedOverflow => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exact_bridge_dist(&self, graph: &Graph, bridge_edge: usize) -> Option<Dist> {
+        let sum = self.exact_bridge_sum(graph, bridge_edge);
+        Dist::from_exact_sum(&sum)
+    }
+
+    /// Evaluates `dist_u + costs[edge_index]`, falling back to exact path
+    /// reconstruction whenever error bounds leave finiteness near `f64::MAX`
+    /// uncertain (in either direction).
+    #[inline]
+    fn eval_candidate_dist(
+        &mut self,
+        costs: &[f64],
+        u: usize,
+        dist_u: Dist,
+        edge_index: usize,
+    ) -> Option<Dist> {
+        match dist_u.add_f64_checked(costs[edge_index]) {
+            DistAdd::Finite(cand) if !cand.may_overflow() => Some(cand),
+            DistAdd::Finite(_) | DistAdd::UncertainOverflow => {
+                self.exact_candidate_dist(costs, u, edge_index)
+            }
+            DistAdd::CertifiedOverflow => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exact_candidate_dist(&mut self, costs: &[f64], u: usize, edge_index: usize) -> Option<Dist> {
+        let mut sum = self.exact_path_sum(costs, u);
+        sum.add(costs[edge_index]);
+        Dist::from_exact_sum(&sum)
+    }
+
+    /// Shared candidate relaxation decision for `u --edge_index--> v` across
+    /// `search`, `relax_voronoi_early_settled`, and `relax_two_terminal_settled`.
+    #[inline(always)]
+    fn evaluate_relaxation(
+        &mut self,
+        costs: &[f64],
+        u: usize,
+        dist_u: Dist,
+        v: usize,
+        edge_index: usize,
+        cutoff: Option<f64>,
+    ) -> CandidateEval {
+        let w = costs[edge_index];
+        let existing_v_hi = self.dist_hi.get(v).copied();
+        if let Some(v_hi) = existing_v_hi {
+            if !self.has_large_err {
+                let approx = dist_u.hi + w;
+                if approx.is_finite() && approx.to_bits() > v_hi.to_bits().saturating_add(3) {
+                    return CandidateEval::Worse;
+                }
+            }
+        }
+
+        let Some(cand) = self.eval_candidate_dist(costs, u, dist_u, edge_index) else {
+            return CandidateEval::Overflow;
+        };
+        if let Some(limit) = cutoff {
+            if self.rounded_cand_exceeds_cutoff(costs, u, edge_index, cand, limit) {
+                return CandidateEval::Worse;
+            }
+        }
+
+        match existing_v_hi {
+            None => CandidateEval::New(cand),
+            Some(v_hi) => {
+                let v_aux = self.dist_aux[v];
+                let cur_dist = Dist {
+                    hi: v_hi,
+                    lo: v_aux.lo,
+                    err: v_aux.err,
+                };
+                match self.compare_candidate_dist(costs, u, edge_index, cand, v, cur_dist) {
+                    Ordering::Less => CandidateEval::Improved(cand),
+                    Ordering::Equal => CandidateEval::Tied { cur_hi: v_hi },
+                    Ordering::Greater => CandidateEval::Worse,
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1165,16 +1350,6 @@ impl DijkstraWorkspace {
         sum.finish().is_none_or(|rounded| rounded > limit)
     }
 
-    /// Verifies that a candidate path with `cand.hi == f64::MAX` and uncertain
-    /// rounding does not actually overflow `f64::MAX`.
-    #[cold]
-    #[inline(never)]
-    fn cand_exact_overflows(&mut self, costs: &[f64], u: usize, edge_index: usize) -> bool {
-        let mut sum = self.exact_path_sum(costs, u);
-        sum.add(costs[edge_index]);
-        sum.finish().is_none()
-    }
-
     #[cold]
     #[inline(never)]
     fn exact_bridge_sum(&self, graph: &Graph, bridge_edge: usize) -> NonnegExactSum {
@@ -1222,19 +1397,14 @@ impl DijkstraWorkspace {
         best_w: Dist,
         best_e: usize,
     ) -> bool {
-        match dist_u.add_dist(dist_u) {
-            Some(doubled) => match doubled.cmp_certified(&best_w) {
+        match dist_u.add_dist_checked(dist_u) {
+            DistAdd::Finite(doubled) => match doubled.cmp_certified(&best_w) {
                 Some(Ordering::Greater | Ordering::Equal) => true,
                 Some(Ordering::Less) => false,
                 None => self.double_exact_ge_bridge(graph, u, best_e),
             },
-            None => {
-                if !is_large_err(dist_u.hi, dist_u.err) && !is_large_err(best_w.hi, best_w.err) {
-                    true
-                } else {
-                    self.double_exact_ge_bridge(graph, u, best_e)
-                }
-            }
+            DistAdd::CertifiedOverflow => true,
+            DistAdd::UncertainOverflow => self.double_exact_ge_bridge(graph, u, best_e),
         }
     }
 
@@ -1335,86 +1505,51 @@ impl DijkstraWorkspace {
                 if self.settled.contains(v) {
                     return;
                 }
-                let w = costs[edge_index];
-                let existing_v_hi = self.dist_hi.get(v).copied();
-                if let Some(v_hi) = existing_v_hi {
-                    if !self.has_large_err {
-                        let approx = dist_u.hi + w;
-                        if approx.is_finite() && approx.to_bits() > v_hi.to_bits().saturating_add(3)
+                match self.evaluate_relaxation(costs, u, dist_u, v, edge_index, cutoff) {
+                    CandidateEval::New(cand) => {
+                        self.set_dist(v, cand);
+                        self.nearest_source.set(v, prop_src_u);
+                        self.prop_source[v] = prop_src_u32;
+                        self.predecessor.set(v, (u, edge_index));
+                        self.queue_insert(cand.hi, heap_src_u32, v, costs);
+                    }
+                    CandidateEval::Improved(cand) => {
+                        self.set_dist(v, cand);
+                        self.nearest_source.set(v, prop_src_u);
+                        self.prop_source[v] = prop_src_u32;
+                        self.predecessor.set(v, (u, edge_index));
+                        self.queue_decrease_key(cand.hi, heap_src_u32, v, costs);
+                    }
+                    CandidateEval::Tied { cur_hi } => {
+                        let cur_prop = self.prop_source[v] as usize;
+                        let cur_nearest = self.nearest_source.get_or_default(v);
+                        let is_original_source = cur_nearest == v;
+                        if prop_src_u < cur_prop
+                            && (!is_original_source || fail_on_unsettled_overflow)
                         {
-                            return;
+                            self.prop_source[v] = prop_src_u32;
+                            if !is_original_source {
+                                self.nearest_source.set(v, prop_src_u);
+                                self.predecessor.set(v, (u, edge_index));
+                            }
+                            if heap_src_mask != 0 {
+                                self.queue_decrease_key(cur_hi, heap_src_u32, v, costs);
+                            }
+                        } else if prop_src_u == cur_prop
+                            && !is_original_source
+                            && edge_index < self.predecessor.get_or_default(v).1
+                        {
+                            self.predecessor.set(v, (u, edge_index));
                         }
                     }
-                }
-
-                let cand = match dist_u.add_f64(w) {
-                    Some(c)
-                        if !(c.hi == f64::MAX
-                            && c.may_cross_rounding_midpoint()
-                            && self.cand_exact_overflows(costs, u, edge_index)) =>
-                    {
-                        c
-                    }
-                    _ => {
+                    CandidateEval::Overflow => {
                         // An overflowing path always exceeds any finite cutoff; when unbounded,
                         // defer reporting unless `v` (or a downstream target) has no finite path.
                         if cutoff.is_none() && self.overflow_reached.insert(v) {
                             self.overflow_nodes.push((v, edge_index));
                         }
-                        return;
                     }
-                };
-                if let Some(limit) = cutoff {
-                    if self.rounded_cand_exceeds_cutoff(costs, u, edge_index, cand, limit) {
-                        return;
-                    }
-                }
-
-                if let Some(v_hi) = existing_v_hi {
-                    let v_aux = self.dist_aux[v];
-                    let cur_dist = Dist {
-                        hi: v_hi,
-                        lo: v_aux.lo,
-                        err: v_aux.err,
-                    };
-                    match self.compare_candidate_dist(costs, u, edge_index, cand, v, cur_dist) {
-                        Ordering::Less => {
-                            self.set_dist(v, cand);
-                            self.nearest_source.set(v, prop_src_u);
-                            self.prop_source[v] = prop_src_u32;
-                            self.predecessor.set(v, (u, edge_index));
-                            self.queue_decrease_key(cand.hi, heap_src_u32, v, costs);
-                        }
-                        Ordering::Equal => {
-                            let cur_prop = self.prop_source[v] as usize;
-                            let cur_nearest = self.nearest_source.get_or_default(v);
-                            let is_original_source = cur_nearest == v;
-                            if prop_src_u < cur_prop
-                                && (!is_original_source || fail_on_unsettled_overflow)
-                            {
-                                self.prop_source[v] = prop_src_u32;
-                                if !is_original_source {
-                                    self.nearest_source.set(v, prop_src_u);
-                                    self.predecessor.set(v, (u, edge_index));
-                                }
-                                if heap_src_mask != 0 {
-                                    self.queue_decrease_key(v_hi, heap_src_u32, v, costs);
-                                }
-                            } else if prop_src_u == cur_prop
-                                && !is_original_source
-                                && edge_index < self.predecessor.get_or_default(v).1
-                            {
-                                self.predecessor.set(v, (u, edge_index));
-                            }
-                        }
-                        Ordering::Greater => {}
-                    }
-                } else {
-                    self.set_dist(v, cand);
-                    self.nearest_source.set(v, prop_src_u);
-                    self.prop_source[v] = prop_src_u32;
-                    self.predecessor.set(v, (u, edge_index));
-                    self.queue_insert(cand.hi, heap_src_u32, v, costs);
+                    CandidateEval::Worse => {}
                 }
             });
         }
@@ -1610,7 +1745,7 @@ impl DijkstraWorkspace {
                     if is_initial_source && u >= v {
                         return;
                     }
-                    let Some(weight) = self.compute_bridge_weight(u, dist_u, v, costs[edge_index])
+                    let Some(weight) = self.compute_bridge_weight(graph, u, dist_u, v, edge_index)
                     else {
                         *saw_overflow = true;
                         return;
@@ -1620,59 +1755,30 @@ impl DijkstraWorkspace {
                 return;
             }
 
-            let w = costs[edge_index];
-            let existing_v_hi = self.dist_hi.get(v).copied();
-            if let Some(v_hi) = existing_v_hi {
-                if !self.has_large_err {
-                    let approx = dist_u.hi + w;
-                    if approx.is_finite() && approx.to_bits() > v_hi.to_bits().saturating_add(3) {
-                        return;
-                    }
+            match self.evaluate_relaxation(costs, u, dist_u, v, edge_index, None) {
+                CandidateEval::New(cand) => {
+                    self.set_dist(v, cand);
+                    self.nearest_source.set(v, src_u);
+                    self.predecessor.set(v, (u, edge_index));
+                    self.queue_insert(cand.hi, 0, v, costs);
                 }
-            }
-
-            let cand = match dist_u.add_f64(w) {
-                Some(c)
-                    if !(c.hi == f64::MAX
-                        && c.may_cross_rounding_midpoint()
-                        && self.cand_exact_overflows(costs, u, edge_index)) =>
-                {
-                    c
+                CandidateEval::Improved(cand) => {
+                    self.set_dist(v, cand);
+                    self.nearest_source.set(v, src_u);
+                    self.predecessor.set(v, (u, edge_index));
+                    self.queue_decrease_key(cand.hi, 0, v, costs);
                 }
-                _ => {
-                    *saw_overflow = true;
-                    return;
-                }
-            };
-
-            if let Some(v_hi) = existing_v_hi {
-                let v_aux = self.dist_aux[v];
-                let cur_dist = Dist {
-                    hi: v_hi,
-                    lo: v_aux.lo,
-                    err: v_aux.err,
-                };
-                match self.compare_candidate_dist(costs, u, edge_index, cand, v, cur_dist) {
-                    Ordering::Less => {
-                        self.set_dist(v, cand);
+                CandidateEval::Tied { .. } => {
+                    let cur_src = self.nearest_source.get_or_default(v);
+                    if self.is_better_tie(v, src_u, cur_src, edge_index) {
                         self.nearest_source.set(v, src_u);
                         self.predecessor.set(v, (u, edge_index));
-                        self.queue_decrease_key(cand.hi, 0, v, costs);
                     }
-                    Ordering::Equal => {
-                        let cur_src = self.nearest_source.get_or_default(v);
-                        if self.is_better_tie(v, src_u, cur_src, edge_index) {
-                            self.nearest_source.set(v, src_u);
-                            self.predecessor.set(v, (u, edge_index));
-                        }
-                    }
-                    Ordering::Greater => {}
                 }
-            } else {
-                self.set_dist(v, cand);
-                self.nearest_source.set(v, src_u);
-                self.predecessor.set(v, (u, edge_index));
-                self.queue_insert(cand.hi, 0, v, costs);
+                CandidateEval::Overflow => {
+                    *saw_overflow = true;
+                }
+                CandidateEval::Worse => {}
             }
         });
     }
@@ -1693,7 +1799,7 @@ impl DijkstraWorkspace {
             if self.settled.contains(v) {
                 let src_v = self.nearest_source.get_or_default(v);
                 if src_v != src_u {
-                    let Some(weight) = self.compute_bridge_weight(u, dist_u, v, costs[edge_index])
+                    let Some(weight) = self.compute_bridge_weight(graph, u, dist_u, v, edge_index)
                     else {
                         state.saw_overflow = true;
                         return;
@@ -1711,48 +1817,36 @@ impl DijkstraWorkspace {
                 return;
             }
 
-            let w = costs[edge_index];
-            let existing_v_hi = self.dist_hi.get(v).copied();
-            if let Some(v_hi) = existing_v_hi {
-                if !state.saw_cross_frontier && self.nearest_source.get_or_default(v) != src_u {
-                    state.saw_cross_frontier = true;
-                }
-                if !self.has_large_err {
-                    let approx = dist_u.hi + w;
-                    if approx.is_finite() && approx.to_bits() > v_hi.to_bits().saturating_add(3) {
-                        return;
-                    }
-                }
+            if !state.saw_cross_frontier
+                && self.dist_hi.get(v).is_some()
+                && self.nearest_source.get_or_default(v) != src_u
+            {
+                state.saw_cross_frontier = true;
             }
 
-            let cand = match dist_u.add_f64(w) {
-                Some(c)
-                    if !(c.hi == f64::MAX
-                        && c.may_cross_rounding_midpoint()
-                        && self.cand_exact_overflows(costs, u, edge_index)) =>
-                {
-                    c
+            match self.evaluate_relaxation(costs, u, dist_u, v, edge_index, None) {
+                CandidateEval::New(cand) => {
+                    self.set_dist(v, cand);
+                    self.nearest_source.set(v, src_u);
+                    self.predecessor.set(v, (u, edge_index));
+                    self.queue_insert(cand.hi, 0, v, costs);
+                    state.in_queue[side_u] += 1;
                 }
-                _ => {
-                    state.saw_overflow = true;
-                    return;
+                CandidateEval::Improved(cand) => {
+                    let cur_src = self.nearest_source.get_or_default(v);
+                    self.set_dist(v, cand);
+                    if cur_src != src_u {
+                        let old_side = usize::from(cur_src == state.b);
+                        state.in_queue[old_side] -= 1;
+                        state.in_queue[side_u] += 1;
+                        self.nearest_source.set(v, src_u);
+                    }
+                    self.predecessor.set(v, (u, edge_index));
+                    self.queue_decrease_key(cand.hi, 0, v, costs);
                 }
-            };
-
-            if let Some(v_hi) = existing_v_hi {
-                let cur_src = self.nearest_source.get_or_default(v);
-                if cur_src != src_u {
-                    state.saw_cross_frontier = true;
-                }
-                let v_aux = self.dist_aux[v];
-                let cur_dist = Dist {
-                    hi: v_hi,
-                    lo: v_aux.lo,
-                    err: v_aux.err,
-                };
-                match self.compare_candidate_dist(costs, u, edge_index, cand, v, cur_dist) {
-                    Ordering::Less => {
-                        self.set_dist(v, cand);
+                CandidateEval::Tied { .. } => {
+                    let cur_src = self.nearest_source.get_or_default(v);
+                    if self.is_better_tie(v, src_u, cur_src, edge_index) {
                         if cur_src != src_u {
                             let old_side = usize::from(cur_src == state.b);
                             state.in_queue[old_side] -= 1;
@@ -1760,27 +1854,12 @@ impl DijkstraWorkspace {
                             self.nearest_source.set(v, src_u);
                         }
                         self.predecessor.set(v, (u, edge_index));
-                        self.queue_decrease_key(cand.hi, 0, v, costs);
                     }
-                    Ordering::Equal => {
-                        if self.is_better_tie(v, src_u, cur_src, edge_index) {
-                            if cur_src != src_u {
-                                let old_side = usize::from(cur_src == state.b);
-                                state.in_queue[old_side] -= 1;
-                                state.in_queue[side_u] += 1;
-                                self.nearest_source.set(v, src_u);
-                            }
-                            self.predecessor.set(v, (u, edge_index));
-                        }
-                    }
-                    Ordering::Greater => {}
                 }
-            } else {
-                self.set_dist(v, cand);
-                self.nearest_source.set(v, src_u);
-                self.predecessor.set(v, (u, edge_index));
-                self.queue_insert(cand.hi, 0, v, costs);
-                state.in_queue[side_u] += 1;
+                CandidateEval::Overflow => {
+                    state.saw_overflow = true;
+                }
+                CandidateEval::Worse => {}
             }
         });
     }
@@ -2507,5 +2586,199 @@ mod tests {
             n2,
             ws2.exact_predecessor_steps()
         );
+    }
+
+    #[test]
+    fn four_edge_near_f64_max_chain_all_permutations_extensions_and_boundary() {
+        use std::sync::Arc;
+
+        use crate::{
+            BatchSolver, Forest, Problem, Solver, SteinerTreeError, TerminalBatch,
+            forest::next_down_f64, score, steiner_tree,
+        };
+
+        fn all_4_perms(w: [f64; 4]) -> Vec<[f64; 4]> {
+            let mut out = Vec::with_capacity(24);
+            for a in 0..4 {
+                for b in 0..4 {
+                    if b == a {
+                        continue;
+                    }
+                    for c in 0..4 {
+                        if c == a || c == b {
+                            continue;
+                        }
+                        let d = 6 - a - b - c;
+                        out.push([w[a], w[b], w[c], w[d]]);
+                    }
+                }
+            }
+            out
+        }
+
+        let x = 2.0_f64.powi(968);
+        let y = next_down_f64(x); // x - 2^915
+        // Exact sum: f64::MAX + 2^970 - 2^915 < f64::MAX + 2^970 => rounds to f64::MAX.
+        let finite_w = [f64::MAX, x, y, 2.0 * x];
+        let chain_edges = vec![[0, 1], [1, 2], [2, 3], [3, 4]];
+
+        for perm in all_4_perms(finite_w) {
+            let g = Arc::new(Graph::new(5, chain_edges.clone(), perm.to_vec()).unwrap());
+
+            // Independent exact forest scoring cross-check.
+            let forest =
+                Forest::new(Arc::clone(&g), vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3]).unwrap();
+            let problem = Problem::tree(Arc::clone(&g), vec![0.0; 5], None).unwrap();
+            assert_eq!(score(&forest, &problem).unwrap(), f64::MAX);
+
+            // Unbounded & cutoff = f64::MAX shortest paths in both directions.
+            for (src, tgt) in [(0usize, 4usize), (4, 0)] {
+                let unb = multi_source_distances(&g, &[src], Some(&[tgt]), None).unwrap();
+                assert_eq!(unb.distances(), &[f64::MAX]);
+                assert_eq!(unb.nearest_source(0), Some(src));
+
+                let dense = multi_source_distances(&g, &[src], None, None).unwrap();
+                assert_eq!(dense.distances()[tgt], f64::MAX);
+
+                let cut = multi_source_distances(&g, &[src], Some(&[tgt]), Some(f64::MAX)).unwrap();
+                assert_eq!(cut.distances(), &[f64::MAX]);
+                assert_eq!(cut.nearest_source(0), Some(src));
+            }
+
+            // Two-terminal Steiner tree, reusable Solver, parallel BatchSolver, and k=3 Mehlhorn.
+            assert_eq!(
+                steiner_tree(Arc::clone(&g), &[0, 4]).unwrap().objective(),
+                f64::MAX
+            );
+            assert_eq!(
+                steiner_tree(Arc::clone(&g), &[0, 2, 4])
+                    .unwrap()
+                    .objective(),
+                f64::MAX
+            );
+
+            let mut solver = Solver::new(Arc::clone(&g));
+            assert_eq!(solver.steiner_tree(&[0, 4]).unwrap().objective(), f64::MAX);
+            assert_eq!(
+                solver
+                    .multi_source_distances(&[0], Some(&[4]), Some(f64::MAX))
+                    .unwrap()
+                    .distances(),
+                &[f64::MAX]
+            );
+
+            let mut batch_solver = BatchSolver::new(Arc::clone(&g), 2).unwrap();
+            let tbatch = TerminalBatch::new(&[0, 2, 4], &[0, 4, 4, 0]).unwrap();
+            let summary = batch_solver.summarize_steiner_trees(tbatch).unwrap();
+            assert_eq!(summary.objectives(), &[f64::MAX, f64::MAX]);
+        }
+
+        // Exact overflow boundary: f64::MAX + 2^970 rounds to +inf across all 24 permutations.
+        let boundary_w = [f64::MAX, x, x, 2.0 * x];
+        for perm in all_4_perms(boundary_w) {
+            let g = Arc::new(Graph::new(5, chain_edges.clone(), perm.to_vec()).unwrap());
+            assert!(matches!(
+                multi_source_distances(&g, &[0], Some(&[4]), None),
+                Err(ShortestPathError::DistanceOverflow { node: 4, .. })
+            ));
+            let cut = multi_source_distances(&g, &[0], Some(&[4]), Some(f64::MAX)).unwrap();
+            assert_eq!(cut.distances(), &[f64::INFINITY]);
+            assert_eq!(cut.nearest_source(0), None);
+            assert_eq!(
+                steiner_tree(Arc::clone(&g), &[0, 4]).unwrap_err(),
+                SteinerTreeError::CostOverflow
+            );
+            assert_eq!(
+                steiner_tree(Arc::clone(&g), &[0, 2, 4]).unwrap_err(),
+                SteinerTreeError::CostOverflow
+            );
+        }
+
+        // 5-edge continuation after an uncertain-overflow recovery:
+        // adding 2^914 stays strictly below f64::MAX + 2^970; adding 2^915 hits the boundary.
+        let ext_edges = vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]];
+        for order in [
+            [f64::MAX, x, y, 2.0 * x, 2.0_f64.powi(914)],
+            [2.0_f64.powi(914), 2.0 * x, y, x, f64::MAX],
+            [x, y, 2.0 * x, f64::MAX, 2.0_f64.powi(914)],
+        ] {
+            let g_ok = Arc::new(Graph::new(6, ext_edges.clone(), order.to_vec()).unwrap());
+            assert_eq!(
+                multi_source_distances(&g_ok, &[0], Some(&[5]), None)
+                    .unwrap()
+                    .distances(),
+                &[f64::MAX]
+            );
+            assert_eq!(
+                steiner_tree(Arc::clone(&g_ok), &[0, 5])
+                    .unwrap()
+                    .objective(),
+                f64::MAX
+            );
+        }
+        for order in [
+            [f64::MAX, x, y, 2.0 * x, 2.0_f64.powi(915)],
+            [2.0_f64.powi(915), 2.0 * x, y, x, f64::MAX],
+        ] {
+            let g_ov = Arc::new(Graph::new(6, ext_edges.clone(), order.to_vec()).unwrap());
+            assert!(matches!(
+                multi_source_distances(&g_ov, &[0], Some(&[5]), None),
+                Err(ShortestPathError::DistanceOverflow { node: 5, .. })
+            ));
+            assert_eq!(
+                steiner_tree(Arc::clone(&g_ov), &[0, 5]).unwrap_err(),
+                SteinerTreeError::CostOverflow
+            );
+        }
+
+        // Competing paths near f64::MAX: source 1's path (M + 2^970 - 2*2^915) is strictly
+        // shorter than source 0's path (M + 2^970 - 2^915), even though both round to f64::MAX.
+        let y2 = next_down_f64(y);
+        let race = Graph::new(
+            9,
+            vec![
+                // Source 0 -> 2 -> 3 -> 4 -> 8: [M, x, y, 2x]
+                [0, 2],
+                [2, 3],
+                [3, 4],
+                [4, 8],
+                // Source 1 -> 5 -> 6 -> 7 -> 8: [M, x, y2, 2x]
+                [1, 5],
+                [5, 6],
+                [6, 7],
+                [7, 8],
+            ],
+            vec![f64::MAX, x, y, 2.0 * x, f64::MAX, x, y2, 2.0 * x],
+        )
+        .unwrap();
+        let race_res = multi_source_distances(&race, &[0, 1], Some(&[8]), None).unwrap();
+        assert_eq!(race_res.distances(), &[f64::MAX]);
+        assert_eq!(race_res.nearest_source(0), Some(1));
+
+        // Overflowing alternative path alongside a representable near-f64::MAX path must not fail.
+        let alt = Arc::new(
+            Graph::new(
+                8,
+                vec![
+                    [0, 1],
+                    [1, 2],
+                    [2, 3],
+                    [3, 7], // overflows: [M, x, x, 2x]
+                    [0, 4],
+                    [4, 5],
+                    [5, 6],
+                    [6, 7], // finite: [M, x, y, 2x]
+                ],
+                vec![f64::MAX, x, x, 2.0 * x, f64::MAX, x, y, 2.0 * x],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            multi_source_distances(&alt, &[0], Some(&[7]), None)
+                .unwrap()
+                .distances(),
+            &[f64::MAX]
+        );
+        assert_eq!(steiner_tree(alt, &[0, 7]).unwrap().objective(), f64::MAX);
     }
 }

@@ -787,7 +787,6 @@ fn for_each_voronoi_boundary_edge(
     terminal_local: &EpochArray<usize>,
     mut on_edge: impl FnMut(Dist, usize, usize, usize),
 ) -> bool {
-    let costs = graph.edge_costs();
     let mut saw_overflow_boundary = false;
     for &u in dijkstra.settled_nodes() {
         let su = dijkstra
@@ -805,10 +804,7 @@ fn for_each_voronoi_boundary_edge(
             if su == sv {
                 return;
             }
-            let dv = dijkstra
-                .dist(v)
-                .expect("settled neighbor must have distance");
-            let Some(weight) = du.add_f64(costs[edge_index]).and_then(|w| w.add_dist(dv)) else {
+            let Some(weight) = dijkstra.compute_bridge_weight(graph, u, du, v, edge_index) else {
                 saw_overflow_boundary = true;
                 return;
             };

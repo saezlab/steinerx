@@ -107,6 +107,36 @@ jobs:
           /tmp/sdist-venv/bin/pip install --force-reinstall "rustworkx==0.15.*"
           (cd /tmp && /tmp/sdist-venv/bin/pytest /tmp/sdist-tests/test_rustworkx.py)
 
+  msrv-macos-wheel:
+    name: MSRV release wheel import (macos-latest, Rust 1.85.0)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          command: build
+          args: --release --out dist
+      - name: Install & test MSRV release wheel outside repository
+        shell: bash
+        run: |
+          DIST_DIR="$PWD/dist"
+          rm -rf "$RUNNER_TEMP/msrv-wheel-tests"
+          cp -r tests "$RUNNER_TEMP/msrv-wheel-tests"
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=2.0" pytest "networkx>=3.0" "rustworkx>=0.15"
+          python -m pip install --no-index --find-links "$DIST_DIR" steinerx
+          cd "$RUNNER_TEMP"
+          python -c "import steinerx as sx; g = sx.Graph.from_edges([('a','b',1.0)]); assert sx.steiner_tree(g, terminals=['a','b']).objective == 1.0"
+          python -m pytest "$RUNNER_TEMP/msrv-wheel-tests"
+
   build-wheels:
     name: Build & test wheel (${{ matrix.os }}, ${{ matrix.target }})
     runs-on: ${{ matrix.os }}

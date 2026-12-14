@@ -262,7 +262,7 @@ impl ExactPayoff {
 
     /// Returns the leading (largest-magnitude) limb of the expansion.
     #[inline]
-    fn leading_limb(&self) -> f64 {
+    pub(crate) fn leading_limb(&self) -> f64 {
         match self {
             Self::One(a) => *a,
             Self::Two(_, hi) => *hi,
@@ -504,15 +504,19 @@ impl NonnegExactSum {
             (SumState::Overflowed, SumState::Overflowed) => Ordering::Equal,
             (SumState::Overflowed, _) => Ordering::Greater,
             (_, SumState::Overflowed) => Ordering::Less,
-            _ => {
-                let (ha, ra) = self.to_normalized_scaled();
-                let (hb, rb) = other.to_normalized_scaled();
-                ha.cmp_exact(&hb).then_with(|| ra.cmp(&rb))
-            }
+            _ => match (
+                self.try_to_normalized_scaled(),
+                other.try_to_normalized_scaled(),
+            ) {
+                (Some((ha, ra)), Some((hb, rb))) => ha.cmp_exact(&hb).then_with(|| ra.cmp(&rb)),
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+            },
         }
     }
 
-    fn to_normalized_scaled(&self) -> (ExactPayoff, i8) {
+    fn try_to_normalized_scaled(&self) -> Option<(ExactPayoff, i8)> {
         let (mut half, odd_lsb_count) = match &self.state {
             SumState::Unscaled(acc) => {
                 let mut half = ExactPayoff::One(0.0);
@@ -541,7 +545,7 @@ impl NonnegExactSum {
                 half,
                 odd_lsb_count,
             } => (half.clone(), *odd_lsb_count),
-            SumState::Overflowed => unreachable!(),
+            SumState::Overflowed => return None,
         };
         let carry_units = odd_lsb_count / 2;
         let rem_bit = (odd_lsb_count % 2) as i8;
@@ -550,46 +554,77 @@ impl NonnegExactSum {
             let sign = if carry_units < 0 { -1.0 } else { 1.0 };
             let lo_bits = (mag & ((1u128 << 52) - 1)) as u64;
             if lo_bits != 0 {
-                let _ = half.add_f64(f64::from_bits(lo_bits) * sign);
+                let term = f64::from_bits(lo_bits) * sign;
+                if half.add_f64(term).is_err() {
+                    return None;
+                }
             }
             let hi_bits = mag >> 52;
             if hi_bits != 0 {
-                let _ = half.add_f64((hi_bits as f64) * f64::MIN_POSITIVE * sign);
+                let term = (hi_bits as f64) * f64::MIN_POSITIVE * sign;
+                if half.add_f64(term).is_err() {
+                    return None;
+                }
             }
         }
-        (half, rem_bit)
+        Some((half, rem_bit))
+    }
+
+    /// Returns `(hi, lo, err)` where `hi` is the exact IEEE-754
+    /// round-to-nearest-even `f64` sum, `|lo| <= 0.5 * ulp(hi)`, and
+    /// `err >= |exact - (hi + lo)|`, or `None` iff the exact sum overflows `f64`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn top_two_rounded_and_error(&self) -> Option<(f64, f64, f64)> {
+        match &self.state {
+            SumState::Unscaled(acc) => {
+                let hi = acc.to_rounded_nonneg_f64();
+                let (top_hi, top_lo, tail_err) = acc.top_two_and_error();
+                let lo = if top_hi != hi {
+                    (top_hi - hi) + top_lo
+                } else {
+                    top_lo
+                };
+                Some((hi, lo, tail_err))
+            }
+            SumState::Scaled { .. } => {
+                let (half, rem_bit) = self.try_to_normalized_scaled()?;
+                let half_rounded = half.to_rounded_nonneg_f64_with_tiny_sign(rem_bit);
+                let hi = half_rounded * 2.0;
+                if !hi.is_finite() {
+                    return None;
+                }
+                let (half_hi, half_lo, tail_err) = half.top_two_and_error();
+                let adj_half_lo = if half_hi != half_rounded {
+                    (half_hi - half_rounded) + half_lo
+                } else {
+                    half_lo
+                };
+                let lo = adj_half_lo * 2.0;
+                let err = if tail_err == 0.0 && rem_bit == 0 {
+                    0.0
+                } else {
+                    let scaled_tail = next_up_f64(tail_err * 2.0);
+                    if rem_bit != 0 {
+                        next_up_f64(scaled_tail + f64::from_bits(1))
+                    } else {
+                        scaled_tail
+                    }
+                };
+                Some((hi, lo, err))
+            }
+            SumState::Overflowed => None,
+        }
     }
 
     /// Finalizes the sum to its exact IEEE-754 round-to-nearest-even `f64`,
     /// returning `None` iff the exact mathematical sum rounds to `+inf`.
     #[inline]
     pub(crate) fn finish(self) -> Option<f64> {
-        match self.state {
+        match &self.state {
             SumState::Unscaled(acc) => Some(acc.to_rounded_nonneg_f64()),
-            SumState::Scaled {
-                mut half,
-                odd_lsb_count,
-            } => {
-                let carry_units = odd_lsb_count / 2;
-                let rem_bit = (odd_lsb_count % 2) as i8;
-                if carry_units != 0 {
-                    let mag = carry_units.unsigned_abs();
-                    let sign = if carry_units < 0 { -1.0 } else { 1.0 };
-                    let lo_bits = (mag & ((1u128 << 52) - 1)) as u64;
-                    if lo_bits != 0 {
-                        let term = f64::from_bits(lo_bits) * sign;
-                        if half.add_f64(term).is_err() {
-                            return None;
-                        }
-                    }
-                    let hi_bits = mag >> 52;
-                    if hi_bits != 0 {
-                        let term = (hi_bits as f64) * f64::MIN_POSITIVE * sign;
-                        if half.add_f64(term).is_err() {
-                            return None;
-                        }
-                    }
-                }
+            SumState::Scaled { .. } => {
+                let (half, rem_bit) = self.try_to_normalized_scaled()?;
                 let half_rounded = half.to_rounded_nonneg_f64_with_tiny_sign(rem_bit);
                 let total = half_rounded * 2.0;
                 total.is_finite().then_some(total)

@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "steinerx"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -46,3 +46,9 @@ name = "localized_mehlhorn"
 harness = false
 test = false
 required-features = ["bench-internals"]
+
+[profile.release]
+# Disable Cargo's default debuginfo stripping on release artifacts to prevent
+# Mach-O LINKEDIT string-pool misalignment when building cdylib wheels with
+# Rust 1.85 on Apple Silicon macOS.
+strip = "none"

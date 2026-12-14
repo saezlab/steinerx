@@ -84,7 +84,7 @@ jobs:
           PY
           python -m venv /tmp/sdist-venv
           /tmp/sdist-venv/bin/pip install --upgrade pip
-          /tmp/sdist-venv/bin/pip install dist/*.tar.gz pytest "networkx>=3.0"
+          /tmp/sdist-venv/bin/pip install dist/*.tar.gz pytest "networkx>=3.0" "rustworkx>=0.15"
           cp -r tests /tmp/sdist-tests
           (cd /tmp && /tmp/sdist-venv/bin/pytest /tmp/sdist-tests)
       - uses: actions/upload-artifact@v4
@@ -154,7 +154,7 @@ jobs:
         run: |
           DIST_DIR="$PWD/dist"
           python -m pip install --upgrade pip
-          python -m pip install "${{ matrix.test_numpy_1 }}" pytest "networkx>=3.0"
+          python -m pip install "${{ matrix.test_numpy_1 }}" pytest "networkx>=3.0" "rustworkx>=0.15"
           python -m pip install --no-index --find-links "$DIST_DIR" steinerx
           cd "$RUNNER_TEMP"
           python -m pytest "$RUNNER_TEMP/installed-tests"
@@ -166,7 +166,7 @@ jobs:
         run: |
           DIST_DIR="$PWD/dist"
           python -m pip install --upgrade pip
-          python -m pip install "${{ matrix.test_numpy_2 }}" pytest "networkx>=3.0"
+          python -m pip install "${{ matrix.test_numpy_2 }}" pytest "networkx>=3.0" "rustworkx>=0.15"
           python -m pip install --no-index --find-links "$DIST_DIR" steinerx
           cd "$RUNNER_TEMP"
           python -m pytest "$RUNNER_TEMP/installed-tests"

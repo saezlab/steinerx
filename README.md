@@ -26,7 +26,7 @@ SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in
 
 Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
 
-> **Status:** Early alpha (`0.1.1`). APIs may evolve before `1.0`.
+> **Status:** Early alpha (`0.1.2`). APIs may evolve before `1.0`.
 
 ## Installation
 
@@ -294,7 +294,7 @@ Benchmarked against C++ `pcst_fast` (`25ab31a2`, `clang -O3`) on Apple M5 (Pytho
 
 - **Up to 5x faster** from Python (5.4x in Rust) on sparse GraphRAG queries, and **1.6x–3x faster** across standard topologies and repeated-query workloads.
 - **~40% less memory** (39%–42% lower peak RSS at 65k nodes) in a memory-safe, zero-dependency Rust core.
-- **Verified against `pcst_fast`** — produces identical subgraphs across 320 continuous-weight test graphs and matching solution quality on 120 tied integer-weight graphs (see [benchmarks/README.md](benchmarks/README.md)).
+- **Verified against `pcst_fast`** — produces identical subgraphs within $10^{-9}\max(1, |\text{reference}|)$ objective tolerance across 320 continuous-weight comparisons (160 graphs × 2 pruning modes) and matching solution quality on 120 tied integer-weight comparisons (see [benchmarks/README.md](benchmarks/README.md)).
 - **65x–180x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 3.0x–3.3x across 4 `BatchSolver` workers, with localized queries remaining sub-microsecond to tens of microseconds even at 65k–102k vertices.
 
 ![SteinerX vs C++ pcst_fast overview](assets/benchmark_overview.png)
