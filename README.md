@@ -396,4 +396,4 @@ If you use SteinerX in academic work, please cite SteinerX alongside `pcst_fast`
 
 ---
 
-*Developed with assistance from Gemini 4 (accessed via Google's Gemini for Science program) and ChatGPT Astra 6.3.*
+*Developed with Gemini 4 (accessed via Google's Gemini for Science program) and ChatGPT Astra 6.3.*
