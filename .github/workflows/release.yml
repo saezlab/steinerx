@@ -114,7 +114,7 @@ jobs:
             test_numpy_1: "numpy>=1.26,<2"
             test_python_2: "3.13"
             test_numpy_2: "numpy>=2.0"
-          - os: macos-15
+          - os: macos-latest
             target: aarch64
             manylinux: ""
             test_python_1: "3.11"
@@ -135,6 +135,8 @@ jobs:
         with:
           python-version: "3.12"
       - uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         with:
           command: build
           args: --release --out dist
