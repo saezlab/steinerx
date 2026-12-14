@@ -1,9 +1,9 @@
 """Render the 3-panel mandatory-terminal Steiner tree benchmark figure.
 
 Runs ``benchmarks/bench_mehlhorn.py --json`` and
-``cargo bench --bench localized_mehlhorn -- --bench --json`` (or loads saved
-JSON files via ``--nx-json`` / ``--local-json``) and renders a publication-grade
-figure matching ``assets/benchmark_overview.png``.
+``cargo bench --bench localized_mehlhorn --features bench-internals -- --bench --json``
+(or loads saved JSON files via ``--nx-json`` / ``--local-json``) and renders a
+publication-grade figure matching ``assets/benchmark_overview.png``.
 
 Usage:
     pixi run -e bench plot-mehlhorn
@@ -107,6 +107,8 @@ def _run_local_bench() -> list[dict[str, Any]]:
             "bench",
             "--bench",
             "localized_mehlhorn",
+            "--features",
+            "bench-internals",
             "--",
             "--bench",
             "--json",
@@ -457,7 +459,7 @@ def main() -> None:
         "--local-json",
         type=Path,
         default=None,
-        help="Optional pre-recorded NDJSON from localized_mehlhorn -- --bench --json.",
+        help="Optional pre-recorded NDJSON from localized_mehlhorn --features bench-internals -- --bench --json.",
     )
     args = parser.parse_args()
 

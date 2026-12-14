@@ -709,3 +709,69 @@ class TestWave1RationalOracleProbes:
         check_runner(lambda **kw: multi_source_distances(g, **kw))
         solver = Solver(g)
         check_runner(solver.multi_source_distances)
+
+
+class TestWave2SourceTieAndSharedPrefixProbes:
+    """Regression tests ported from wave2_probes.py (zero-cost source ties & shared midpoint prefixes)."""
+
+    def test_four_node_zero_cost_edge_selects_smaller_source_id(self) -> None:
+        graph = Graph.from_edges([(0, 3, 1.0), (3, 1, 0.0), (2, 1, 1.0)], nodes=range(4))
+        solver = Solver(graph)
+        for sources in ([0, 2], [2, 0]):
+            for runner in (
+                lambda **kw: multi_source_distances(graph, **kw),
+                solver.multi_source_distances,
+            ):
+                d_all, n_all = runner(sources=sources, targets=None)
+                assert float(d_all[1]) == 1.0
+                assert int(n_all[1]) == 0
+                assert int(n_all[0]) == 0
+                assert int(n_all[2]) == 2
+
+                d_tgt, n_tgt = runner(sources=sources, targets=[1])
+                assert float(d_tgt[0]) == 1.0
+                assert int(n_tgt[0]) == 0
+
+    def test_zero_cost_component_with_multiple_sources_preserves_self_ownership(
+        self,
+    ) -> None:
+        # 0 --0-- 4 --0-- 2 --0-- 5 --1.5-- 3 with sources [4, 2, 0]
+        graph = Graph.from_edges(
+            [(0, 4, 0.0), (4, 2, 0.0), (2, 5, 0.0), (5, 3, 1.5)],
+            nodes=range(6),
+        )
+        for sources in ([0, 2, 4], [4, 2, 0]):
+            d_all, n_all = multi_source_distances(graph, sources=sources)
+            assert int(n_all[0]) == 0
+            assert int(n_all[2]) == 2
+            assert int(n_all[4]) == 4
+            assert int(n_all[5]) == 0
+            assert int(n_all[3]) == 0
+            assert float(d_all[3]) == 1.5
+
+            for target in (5, 3):
+                _, n_tgt = multi_source_distances(
+                    graph, sources=sources, targets=[target]
+                )
+                assert int(n_tgt[0]) == 0
+
+    def test_shared_midpoint_prefix_chain_4000_nodes_exact_rounding(self) -> None:
+        a = 2.0**-53
+        for tiny, expected in ((0.0, 1.0), (2.0**-110, 1.0000000000000002)):
+            n = 4000
+            edges = [(0, 1, 1.0), (1, 2, a), (2, 3, tiny)]
+            edges.extend((i, i + 1, 0.0) for i in range(3, n - 1))
+            graph = Graph.from_edges(edges, nodes=range(n))
+            solver = Solver(graph)
+
+            ds, ns = solver.multi_source_distances(sources=[0])
+            assert float(ds[3]) == expected
+            assert float(ds[-1]) == expected
+            np.testing.assert_array_equal(ds[3:], np.full(n - 3, expected))
+            np.testing.assert_array_equal(ns, np.zeros(n, dtype=np.int64))
+
+            ds_rep, ns_rep = solver.multi_source_distances(
+                sources=[0], targets=[n - 1, n - 1, n // 2, 3]
+            )
+            np.testing.assert_array_equal(ds_rep, np.full(4, expected))
+            np.testing.assert_array_equal(ns_rep, np.zeros(4, dtype=np.int64))

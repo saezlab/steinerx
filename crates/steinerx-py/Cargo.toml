@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 publish = false
+repository = "https://github.com/saezlab/steinerx"
 description = "Python bindings for SteinerX built with PyO3 and rust-numpy"
 
 [lib]

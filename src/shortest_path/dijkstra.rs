@@ -272,48 +272,199 @@ struct DistAux {
     err: f64,
 }
 
-/// Compact 16-byte heap entry keeping the hot IEEE-754 `hi` bit pattern and
-/// `u32` vertex ID L1-resident.
+/// Compact 16-byte heap entry keeping the hot IEEE-754 `hi` bit pattern,
+/// tie-breaking propagated source ID, and `u32` vertex ID L1-resident.
 #[derive(Clone, Copy, Debug)]
 struct HeapEntry {
     hi_bits: u64,
+    src: u32,
     node: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<HeapEntry>() == 16);
+
+#[derive(Debug)]
+struct CachedExactEntry {
+    sum: NonnegExactSum,
+    /// Memoized `sum.finish()` (`Some(Some(val))` when finite, `Some(None)` on overflow).
+    rounded: Option<Option<f64>>,
+}
+
+/// Lazily allocated prefix memoization table for settled `NonnegExactSum` paths.
+///
+/// Allocates nothing on ordinary queries where `Dist` error bounds do not cross
+/// rounding midpoints or overlap competing distances. When the exact fallback is
+/// needed, caches every settled ancestor once in root-to-leaf order (sharing slots
+/// across zero-cost extensions without cloning) so shared prefixes and dense exports
+/// run in `O(n)` total work rather than `O(n^2)`.
+#[derive(Debug, Default)]
+struct ExactPrefixCache {
+    slots: Option<EpochArray<u32>>,
+    pool: Vec<CachedExactEntry>,
+    walk_stack: Vec<(usize, f64)>,
+    #[cfg(test)]
+    predecessor_steps: usize,
+}
+
+impl ExactPrefixCache {
+    #[inline(always)]
+    fn reset(&mut self) {
+        if !self.pool.is_empty() {
+            if let Some(slots) = &mut self.slots {
+                slots.reset();
+            }
+            self.pool.clear();
+        }
+        #[cfg(test)]
+        {
+            self.predecessor_steps = 0;
+        }
+    }
+
+    #[inline]
+    fn push_entry(&mut self, sum: NonnegExactSum, rounded: Option<Option<f64>>) -> u32 {
+        let idx = self.pool.len();
+        debug_assert!(idx <= u32::MAX as usize);
+        self.pool.push(CachedExactEntry { sum, rounded });
+        idx as u32
+    }
+
+    fn ensure_settled_slot(
+        &mut self,
+        num_nodes: usize,
+        predecessor: &EpochArray<(usize, usize)>,
+        settled: &EpochSet,
+        costs: &[f64],
+        settled_node: usize,
+    ) -> u32 {
+        debug_assert!(settled.contains(settled_node));
+        if self.slots.is_none() {
+            self.slots = Some(EpochArray::new(num_nodes));
+        }
+        if let Some(&slot) = self.slots.as_ref().unwrap().get(settled_node) {
+            return slot;
+        }
+
+        self.walk_stack.clear();
+        let mut cur = settled_node;
+        let base_slot = loop {
+            if let Some(&slot) = self.slots.as_ref().unwrap().get(cur) {
+                break slot;
+            }
+            match predecessor.get(cur) {
+                Some(&(parent, pred_edge)) => {
+                    debug_assert!(settled.contains(parent));
+                    #[cfg(test)]
+                    {
+                        self.predecessor_steps += 1;
+                    }
+                    self.walk_stack.push((cur, costs[pred_edge]));
+                    cur = parent;
+                }
+                None => {
+                    let zero_slot = self.push_entry(NonnegExactSum::new(), Some(Some(0.0)));
+                    self.slots.as_mut().unwrap().set(cur, zero_slot);
+                    break zero_slot;
+                }
+            }
+        };
+
+        let mut cur_slot = base_slot;
+        while let Some((v, w)) = self.walk_stack.pop() {
+            if w != 0.0 {
+                let mut next_sum = self.pool[cur_slot as usize].sum.clone();
+                next_sum.add(w);
+                cur_slot = self.push_entry(next_sum, None);
+            }
+            self.slots.as_mut().unwrap().set(v, cur_slot);
+        }
+        cur_slot
+    }
+
+    fn settled_rounded(
+        &mut self,
+        num_nodes: usize,
+        predecessor: &EpochArray<(usize, usize)>,
+        settled: &EpochSet,
+        costs: &[f64],
+        settled_node: usize,
+    ) -> Option<f64> {
+        let slot = self.ensure_settled_slot(num_nodes, predecessor, settled, costs, settled_node);
+        let entry = &mut self.pool[slot as usize];
+        match entry.rounded {
+            Some(res) => res,
+            None => {
+                let res = entry.sum.clone().finish();
+                entry.rounded = Some(res);
+                res
+            }
+        }
+    }
+
+    fn exact_sum_for_node(
+        &mut self,
+        num_nodes: usize,
+        predecessor: &EpochArray<(usize, usize)>,
+        settled: &EpochSet,
+        costs: &[f64],
+        node: usize,
+    ) -> NonnegExactSum {
+        if settled.contains(node) {
+            let slot = self.ensure_settled_slot(num_nodes, predecessor, settled, costs, node);
+            return self.pool[slot as usize].sum.clone();
+        }
+        match predecessor.get(node) {
+            None => NonnegExactSum::new(),
+            Some(&(parent, pred_edge)) => {
+                #[cfg(test)]
+                {
+                    self.predecessor_steps += 1;
+                }
+                let p_slot =
+                    self.ensure_settled_slot(num_nodes, predecessor, settled, costs, parent);
+                let mut sum = self.pool[p_slot as usize].sum.clone();
+                sum.add(costs[pred_edge]);
+                sum
+            }
+        }
+    }
+
+    fn cmp_nodes_exact(
+        &mut self,
+        num_nodes: usize,
+        predecessor: &EpochArray<(usize, usize)>,
+        settled: &EpochSet,
+        costs: &[f64],
+        node_a: usize,
+        node_b: usize,
+    ) -> Ordering {
+        let sum_a = self.exact_sum_for_node(num_nodes, predecessor, settled, costs, node_a);
+        let sum_b = self.exact_sum_for_node(num_nodes, predecessor, settled, costs, node_b);
+        sum_a.cmp_exact(&sum_b)
+    }
+}
+
 /// Borrowed workspace context for resolving heap comparisons within 1 ULP (or
-/// when `has_large_err` is set) via certified bounds and exact predecessor sums.
-#[derive(Clone, Copy)]
+/// when `has_large_err` is set) via certified bounds and memoized exact sums.
 struct HeapCmpCtx<'a> {
+    num_nodes: usize,
     has_large_err: bool,
     dist_aux: &'a [DistAux],
     predecessor: &'a EpochArray<(usize, usize)>,
+    settled: &'a EpochSet,
     costs: &'a [f64],
-}
-
-#[cold]
-#[inline(never)]
-fn exact_path_sum_from(
-    predecessor: &EpochArray<(usize, usize)>,
-    costs: &[f64],
-    mut node: usize,
-) -> NonnegExactSum {
-    let mut sum = NonnegExactSum::new();
-    while let Some(&(parent, pred_edge)) = predecessor.get(node) {
-        sum.add(costs[pred_edge]);
-        node = parent;
-    }
-    sum
+    exact_cache: &'a mut ExactPrefixCache,
 }
 
 /// Compact indexed binary min-heap keyed by exact path distance with
-/// deterministic `(ExactPathCost(node), node)` total ordering.
+/// deterministic `(ExactPathCost(node), src, node)` total ordering.
 ///
 /// Uses `0` as the absent sentinel in `positions` (`idx + 1` when present) so
 /// untouched pages remain OS zero-pages and `clear` is `O(|heap|)`.
 const HEAP_ABSENT: u32 = 0;
 
 #[inline(always)]
-fn heap_entry_less(a: HeapEntry, b: HeapEntry, ctx: HeapCmpCtx<'_>) -> bool {
+fn heap_entry_less(a: HeapEntry, b: HeapEntry, ctx: &mut HeapCmpCtx<'_>) -> bool {
     if !ctx.has_large_err && a.hi_bits.abs_diff(b.hi_bits) >= 2 {
         return a.hi_bits < b.hi_bits;
     }
@@ -322,7 +473,7 @@ fn heap_entry_less(a: HeapEntry, b: HeapEntry, ctx: HeapCmpCtx<'_>) -> bool {
 
 #[cold]
 #[inline(never)]
-fn heap_entry_less_slow(a: HeapEntry, b: HeapEntry, ctx: HeapCmpCtx<'_>) -> bool {
+fn heap_entry_less_slow(a: HeapEntry, b: HeapEntry, ctx: &mut HeapCmpCtx<'_>) -> bool {
     let aux_a = ctx.dist_aux[a.node as usize];
     let aux_b = ctx.dist_aux[b.node as usize];
     let dist_a = Dist {
@@ -337,16 +488,19 @@ fn heap_entry_less_slow(a: HeapEntry, b: HeapEntry, ctx: HeapCmpCtx<'_>) -> bool
     };
     let ord = match dist_a.cmp_certified(&dist_b) {
         Some(ord) => ord,
-        None => {
-            let sum_a = exact_path_sum_from(ctx.predecessor, ctx.costs, a.node as usize);
-            let sum_b = exact_path_sum_from(ctx.predecessor, ctx.costs, b.node as usize);
-            sum_a.cmp_exact(&sum_b)
-        }
+        None => ctx.exact_cache.cmp_nodes_exact(
+            ctx.num_nodes,
+            ctx.predecessor,
+            ctx.settled,
+            ctx.costs,
+            a.node as usize,
+            b.node as usize,
+        ),
     };
     match ord {
         Ordering::Less => true,
         Ordering::Greater => false,
-        Ordering::Equal => a.node < b.node,
+        Ordering::Equal => (a.src, a.node) < (b.src, b.node),
     }
 }
 
@@ -382,7 +536,7 @@ impl DistMinHeap {
     }
 
     #[inline]
-    fn pop_min(&mut self, ctx: HeapCmpCtx<'_>) -> Option<(f64, usize)> {
+    fn pop_min(&mut self, ctx: &mut HeapCmpCtx<'_>) -> Option<(f64, usize)> {
         let min = self.heap.first().copied()?;
         self.positions[min.node as usize] = HEAP_ABSENT;
         let last = self.heap.pop().unwrap();
@@ -395,7 +549,7 @@ impl DistMinHeap {
     }
 
     #[inline]
-    fn insert(&mut self, hi: f64, id: usize, ctx: HeapCmpCtx<'_>) {
+    fn insert(&mut self, hi: f64, src: u32, id: usize, ctx: &mut HeapCmpCtx<'_>) {
         debug_assert!(id < self.positions.len(), "id {id} out of bounds");
         debug_assert!(id < Self::MAX_LEN, "id {id} exceeds u32 heap limit");
         debug_assert_eq!(self.positions[id], HEAP_ABSENT, "id {id} already in heap");
@@ -403,6 +557,7 @@ impl DistMinHeap {
         debug_assert!(idx < Self::MAX_LEN, "heap length exceeds u32 limit");
         let entry = HeapEntry {
             hi_bits: hi.to_bits(),
+            src,
             node: id as u32,
         };
         self.heap.push(entry);
@@ -410,19 +565,21 @@ impl DistMinHeap {
         self.sift_up(idx, ctx);
     }
 
-    /// Decreases the key of `id` (whose `dist_aux` and `predecessor` must
-    /// already be updated to the strictly smaller path) and restores the heap.
+    /// Decreases the key of `id` (whose `dist_aux`, `src`, and/or `predecessor`
+    /// must already reflect a strictly smaller `(ExactPathCost, src, node)` key)
+    /// and restores the heap.
     #[inline]
-    fn decrease_key(&mut self, new_hi: f64, id: usize, ctx: HeapCmpCtx<'_>) {
+    fn decrease_key(&mut self, new_hi: f64, new_src: u32, id: usize, ctx: &mut HeapCmpCtx<'_>) {
         let pos = self.positions[id];
         debug_assert_ne!(pos, HEAP_ABSENT, "id {id} not in heap");
         let idx = (pos - 1) as usize;
         self.heap[idx].hi_bits = new_hi.to_bits();
+        self.heap[idx].src = new_src;
         self.sift_up(idx, ctx);
     }
 
     #[inline]
-    fn sift_up(&mut self, mut idx: usize, ctx: HeapCmpCtx<'_>) {
+    fn sift_up(&mut self, mut idx: usize, ctx: &mut HeapCmpCtx<'_>) {
         let entry = self.heap[idx];
         while idx > 0 {
             let parent = (idx - 1) >> 1;
@@ -440,7 +597,7 @@ impl DistMinHeap {
     }
 
     #[inline]
-    fn sift_down(&mut self, mut idx: usize, ctx: HeapCmpCtx<'_>) {
+    fn sift_down(&mut self, mut idx: usize, ctx: &mut HeapCmpCtx<'_>) {
         let len = self.heap.len();
         let entry = self.heap[idx];
         loop {
@@ -723,6 +880,7 @@ pub(crate) struct DijkstraWorkspace {
     num_nodes: usize,
     dist_hi: EpochArray<f64>,
     dist_aux: Vec<DistAux>,
+    prop_source: Vec<u32>,
     has_large_err: bool,
     nearest_source: EpochArray<usize>,
     predecessor: EpochArray<(usize, usize)>,
@@ -734,6 +892,7 @@ pub(crate) struct DijkstraWorkspace {
     overflow_queue: Vec<(usize, usize)>,
     queue: DistMinHeap,
     settled_nodes: Vec<usize>,
+    exact_cache: ExactPrefixCache,
 }
 
 impl DijkstraWorkspace {
@@ -743,6 +902,7 @@ impl DijkstraWorkspace {
             num_nodes,
             dist_hi: EpochArray::new(num_nodes),
             dist_aux: vec![DistAux::default(); num_nodes],
+            prop_source: vec![0; num_nodes],
             has_large_err: false,
             nearest_source: EpochArray::new(num_nodes),
             predecessor: EpochArray::new(num_nodes),
@@ -754,6 +914,7 @@ impl DijkstraWorkspace {
             overflow_queue: Vec::new(),
             queue: DistMinHeap::with_capacities(0, num_nodes),
             settled_nodes: Vec::new(),
+            exact_cache: ExactPrefixCache::default(),
         })
     }
 
@@ -771,6 +932,7 @@ impl DijkstraWorkspace {
         self.settled.reset();
         self.queue.clear();
         self.settled_nodes.clear();
+        self.exact_cache.reset();
     }
 
     #[inline(always)]
@@ -798,13 +960,16 @@ impl DijkstraWorkspace {
 
     #[inline(always)]
     fn queue_pop_min(&mut self, costs: &[f64]) -> Option<(Dist, usize)> {
-        let ctx = HeapCmpCtx {
+        let mut ctx = HeapCmpCtx {
+            num_nodes: self.num_nodes,
             has_large_err: self.has_large_err,
             dist_aux: &self.dist_aux,
             predecessor: &self.predecessor,
+            settled: &self.settled,
             costs,
+            exact_cache: &mut self.exact_cache,
         };
-        let (hi, node) = self.queue.pop_min(ctx)?;
+        let (hi, node) = self.queue.pop_min(&mut ctx)?;
         let aux = self.dist_aux[node];
         Some((
             Dist {
@@ -817,25 +982,31 @@ impl DijkstraWorkspace {
     }
 
     #[inline(always)]
-    fn queue_insert(&mut self, hi: f64, node: usize, costs: &[f64]) {
-        let ctx = HeapCmpCtx {
+    fn queue_insert(&mut self, hi: f64, src: u32, node: usize, costs: &[f64]) {
+        let mut ctx = HeapCmpCtx {
+            num_nodes: self.num_nodes,
             has_large_err: self.has_large_err,
             dist_aux: &self.dist_aux,
             predecessor: &self.predecessor,
+            settled: &self.settled,
             costs,
+            exact_cache: &mut self.exact_cache,
         };
-        self.queue.insert(hi, node, ctx);
+        self.queue.insert(hi, src, node, &mut ctx);
     }
 
     #[inline(always)]
-    fn queue_decrease_key(&mut self, new_hi: f64, node: usize, costs: &[f64]) {
-        let ctx = HeapCmpCtx {
+    fn queue_decrease_key(&mut self, new_hi: f64, new_src: u32, node: usize, costs: &[f64]) {
+        let mut ctx = HeapCmpCtx {
+            num_nodes: self.num_nodes,
             has_large_err: self.has_large_err,
             dist_aux: &self.dist_aux,
             predecessor: &self.predecessor,
+            settled: &self.settled,
             costs,
+            exact_cache: &mut self.exact_cache,
         };
-        self.queue.decrease_key(new_hi, node, ctx);
+        self.queue.decrease_key(new_hi, new_src, node, &mut ctx);
     }
 
     fn validate_search_inputs(
@@ -888,17 +1059,7 @@ impl DijkstraWorkspace {
     }
 
     #[inline]
-    fn is_better_tie(
-        &self,
-        v: usize,
-        src_u: usize,
-        cur_src: usize,
-        edge_index: usize,
-        preserve_original_source: bool,
-    ) -> bool {
-        if preserve_original_source && cur_src == v {
-            return false;
-        }
+    fn is_better_tie(&self, v: usize, src_u: usize, cur_src: usize, edge_index: usize) -> bool {
         if src_u != cur_src {
             src_u < cur_src
         } else {
@@ -908,7 +1069,7 @@ impl DijkstraWorkspace {
 
     #[inline]
     fn compare_candidate_dist(
-        &self,
+        &mut self,
         costs: &[f64],
         u: usize,
         edge_index: usize,
@@ -925,7 +1086,7 @@ impl DijkstraWorkspace {
     #[cold]
     #[inline(never)]
     fn compare_candidate_exact(
-        &self,
+        &mut self,
         costs: &[f64],
         u: usize,
         edge_index: usize,
@@ -939,15 +1100,21 @@ impl DijkstraWorkspace {
 
     #[cold]
     #[inline(never)]
-    fn exact_path_sum(&self, costs: &[f64], node: usize) -> NonnegExactSum {
-        exact_path_sum_from(&self.predecessor, costs, node)
+    fn exact_path_sum(&mut self, costs: &[f64], node: usize) -> NonnegExactSum {
+        self.exact_cache.exact_sum_for_node(
+            self.num_nodes,
+            &self.predecessor,
+            &self.settled,
+            costs,
+            node,
+        )
     }
 
     /// Evaluates whether the correctly rounded `f64` distance of settled/popped
     /// vertex `u` strictly exceeds `limit`.
     #[inline]
     fn rounded_dist_exceeds_cutoff(
-        &self,
+        &mut self,
         costs: &[f64],
         u: usize,
         dist_u: Dist,
@@ -961,7 +1128,7 @@ impl DijkstraWorkspace {
 
     #[cold]
     #[inline(never)]
-    fn rounded_dist_exceeds_cutoff_exact(&self, costs: &[f64], u: usize, limit: f64) -> bool {
+    fn rounded_dist_exceeds_cutoff_exact(&mut self, costs: &[f64], u: usize, limit: f64) -> bool {
         self.exact_path_sum(costs, u)
             .finish()
             .is_none_or(|rounded| rounded > limit)
@@ -971,7 +1138,7 @@ impl DijkstraWorkspace {
     /// `u --edge_index--> v` strictly exceeds `limit`.
     #[inline]
     fn rounded_cand_exceeds_cutoff(
-        &self,
+        &mut self,
         costs: &[f64],
         u: usize,
         edge_index: usize,
@@ -987,7 +1154,7 @@ impl DijkstraWorkspace {
     #[cold]
     #[inline(never)]
     fn rounded_cand_exceeds_cutoff_exact(
-        &self,
+        &mut self,
         costs: &[f64],
         u: usize,
         edge_index: usize,
@@ -1002,7 +1169,7 @@ impl DijkstraWorkspace {
     /// rounding does not actually overflow `f64::MAX`.
     #[cold]
     #[inline(never)]
-    fn cand_exact_overflows(&self, costs: &[f64], u: usize, edge_index: usize) -> bool {
+    fn cand_exact_overflows(&mut self, costs: &[f64], u: usize, edge_index: usize) -> bool {
         let mut sum = self.exact_path_sum(costs, u);
         sum.add(costs[edge_index]);
         sum.finish().is_none()
@@ -1130,11 +1297,18 @@ impl DijkstraWorkspace {
 
         let costs = graph.edge_costs();
 
+        let heap_src_mask = if fail_on_unsettled_overflow {
+            u32::MAX
+        } else {
+            0
+        };
+
         for &s in sources {
             if self.dist_hi.try_insert(s, 0.0) {
                 self.dist_aux[s] = DistAux::default();
                 self.nearest_source.set(s, s);
-                self.queue_insert(0.0, s, costs);
+                self.prop_source[s] = s as u32;
+                self.queue_insert(0.0, (s as u32) & heap_src_mask, s, costs);
             }
         }
 
@@ -1154,7 +1328,9 @@ impl DijkstraWorkspace {
                 }
             }
 
-            let src_u = self.nearest_source.get_or_default(u);
+            let prop_src_u = self.prop_source[u] as usize;
+            let prop_src_u32 = prop_src_u as u32;
+            let heap_src_u32 = prop_src_u32 & heap_src_mask;
             graph.for_each_incident(u, |edge_index, v| {
                 if self.settled.contains(v) {
                     return;
@@ -1204,14 +1380,30 @@ impl DijkstraWorkspace {
                     match self.compare_candidate_dist(costs, u, edge_index, cand, v, cur_dist) {
                         Ordering::Less => {
                             self.set_dist(v, cand);
-                            self.nearest_source.set(v, src_u);
+                            self.nearest_source.set(v, prop_src_u);
+                            self.prop_source[v] = prop_src_u32;
                             self.predecessor.set(v, (u, edge_index));
-                            self.queue_decrease_key(cand.hi, v, costs);
+                            self.queue_decrease_key(cand.hi, heap_src_u32, v, costs);
                         }
                         Ordering::Equal => {
-                            let cur_src = self.nearest_source.get_or_default(v);
-                            if self.is_better_tie(v, src_u, cur_src, edge_index, true) {
-                                self.nearest_source.set(v, src_u);
+                            let cur_prop = self.prop_source[v] as usize;
+                            let cur_nearest = self.nearest_source.get_or_default(v);
+                            let is_original_source = cur_nearest == v;
+                            if prop_src_u < cur_prop
+                                && (!is_original_source || fail_on_unsettled_overflow)
+                            {
+                                self.prop_source[v] = prop_src_u32;
+                                if !is_original_source {
+                                    self.nearest_source.set(v, prop_src_u);
+                                    self.predecessor.set(v, (u, edge_index));
+                                }
+                                if heap_src_mask != 0 {
+                                    self.queue_decrease_key(v_hi, heap_src_u32, v, costs);
+                                }
+                            } else if prop_src_u == cur_prop
+                                && !is_original_source
+                                && edge_index < self.predecessor.get_or_default(v).1
+                            {
                                 self.predecessor.set(v, (u, edge_index));
                             }
                         }
@@ -1219,9 +1411,10 @@ impl DijkstraWorkspace {
                     }
                 } else {
                     self.set_dist(v, cand);
-                    self.nearest_source.set(v, src_u);
+                    self.nearest_source.set(v, prop_src_u);
+                    self.prop_source[v] = prop_src_u32;
                     self.predecessor.set(v, (u, edge_index));
-                    self.queue_insert(cand.hi, v, costs);
+                    self.queue_insert(cand.hi, heap_src_u32, v, costs);
                 }
             });
         }
@@ -1464,11 +1657,11 @@ impl DijkstraWorkspace {
                         self.set_dist(v, cand);
                         self.nearest_source.set(v, src_u);
                         self.predecessor.set(v, (u, edge_index));
-                        self.queue_decrease_key(cand.hi, v, costs);
+                        self.queue_decrease_key(cand.hi, 0, v, costs);
                     }
                     Ordering::Equal => {
                         let cur_src = self.nearest_source.get_or_default(v);
-                        if self.is_better_tie(v, src_u, cur_src, edge_index, false) {
+                        if self.is_better_tie(v, src_u, cur_src, edge_index) {
                             self.nearest_source.set(v, src_u);
                             self.predecessor.set(v, (u, edge_index));
                         }
@@ -1479,7 +1672,7 @@ impl DijkstraWorkspace {
                 self.set_dist(v, cand);
                 self.nearest_source.set(v, src_u);
                 self.predecessor.set(v, (u, edge_index));
-                self.queue_insert(cand.hi, v, costs);
+                self.queue_insert(cand.hi, 0, v, costs);
             }
         });
     }
@@ -1567,10 +1760,10 @@ impl DijkstraWorkspace {
                             self.nearest_source.set(v, src_u);
                         }
                         self.predecessor.set(v, (u, edge_index));
-                        self.queue_decrease_key(cand.hi, v, costs);
+                        self.queue_decrease_key(cand.hi, 0, v, costs);
                     }
                     Ordering::Equal => {
-                        if self.is_better_tie(v, src_u, cur_src, edge_index, false) {
+                        if self.is_better_tie(v, src_u, cur_src, edge_index) {
                             if cur_src != src_u {
                                 let old_side = usize::from(cur_src == state.b);
                                 state.in_queue[old_side] -= 1;
@@ -1586,7 +1779,7 @@ impl DijkstraWorkspace {
                 self.set_dist(v, cand);
                 self.nearest_source.set(v, src_u);
                 self.predecessor.set(v, (u, edge_index));
-                self.queue_insert(cand.hi, v, costs);
+                self.queue_insert(cand.hi, 0, v, costs);
                 state.in_queue[side_u] += 1;
             }
         });
@@ -1684,11 +1877,17 @@ impl DijkstraWorkspace {
         self.predecessor.get(node).copied()
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn exact_predecessor_steps(&self) -> usize {
+        self.exact_cache.predecessor_steps
+    }
+
     /// Returns the exact IEEE-754 round-to-nearest-even `f64` shortest-path
-    /// distance for a settled vertex `node`, falling back to predecessor-chain
+    /// distance for a settled vertex `node`, falling back to memoized prefix
     /// exact summation only when `(lo, err)` can reach a rounding midpoint.
     #[inline]
-    fn export_node_distance(&self, costs: &[f64], node: usize) -> f64 {
+    fn export_node_distance(&mut self, costs: &[f64], node: usize) -> f64 {
         let dist = self.get_dist(node);
         if !dist.may_cross_rounding_midpoint() {
             return dist.hi;
@@ -1698,17 +1897,24 @@ impl DijkstraWorkspace {
 
     #[cold]
     #[inline(never)]
-    fn export_node_distance_exact(&self, costs: &[f64], node: usize) -> f64 {
-        self.exact_path_sum(costs, node)
-            .finish()
+    fn export_node_distance_exact(&mut self, costs: &[f64], node: usize) -> f64 {
+        self.exact_cache
+            .settled_rounded(
+                self.num_nodes,
+                &self.predecessor,
+                &self.settled,
+                costs,
+                node,
+            )
             .unwrap_or(f64::INFINITY)
     }
 
     /// Materializes dense `distances` and `nearest_sources` arrays for all `0..num_nodes`.
-    pub(crate) fn export_dense(&self, costs: &[f64]) -> MultiSourceDistances {
+    pub(crate) fn export_dense(&mut self, costs: &[f64]) -> MultiSourceDistances {
         let mut distances = vec![f64::INFINITY; self.num_nodes];
         let mut nearest_sources = vec![NONE; self.num_nodes];
-        for &node in &self.settled_nodes {
+        for i in 0..self.settled_nodes.len() {
+            let node = self.settled_nodes[i];
             distances[node] = self.export_node_distance(costs, node);
             nearest_sources[node] = self.nearest_source.get_or_default(node);
         }
@@ -1720,7 +1926,7 @@ impl DijkstraWorkspace {
 
     /// Materializes sparse `distances` and `nearest_sources` aligned with `targets`.
     pub(crate) fn export_for_targets(
-        &self,
+        &mut self,
         targets: &[usize],
         costs: &[f64],
     ) -> MultiSourceDistances {
@@ -1795,12 +2001,14 @@ mod tests {
         assert_eq!(ws.distance(1), Some(1.0));
         assert!(!ws.is_settled(3));
 
-        // Zero-cost tie between two sources preserves each source's own Voronoi ownership.
+        // Zero-cost tie between two sources preserves each source's own Voronoi ownership,
+        // while propagating the smaller source ID (0) across the zero-cost component to non-sources.
         let zero_graph = Graph::new(3, vec![[0, 1], [1, 2]], vec![0.0, 1.0]).unwrap();
         let mut ws2 = DijkstraWorkspace::new(3);
         ws2.search(&zero_graph, &[0, 1], None, None, true).unwrap();
         assert_eq!(ws2.nearest_source(0), Some(0));
         assert_eq!(ws2.nearest_source(1), Some(1));
+        assert_eq!(ws2.nearest_source(2), Some(0));
         assert_eq!(ws2.predecessor(1), None);
     }
 
@@ -2105,5 +2313,199 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn wave2_zero_cost_source_tie_and_multi_source_zero_component() {
+        // Wave-2 audit reproducer: 0 --1-- 3 --0-- 1 --1-- 2, sources [0, 2].
+        // Vertex 1 is at exact distance 1.0 from both 0 and 2; smaller source 0 must win
+        // in both dense and targeted queries regardless of input source ordering.
+        let g = Graph::new(4, vec![[0, 3], [3, 1], [2, 1]], vec![1.0, 0.0, 1.0]).unwrap();
+        for sources in [&[0, 2][..], &[2, 0][..]] {
+            let dense = multi_source_distances(&g, sources, None, None).unwrap();
+            assert_eq!(dense.distances(), &[0.0, 1.0, 0.0, 1.0]);
+            assert_eq!(dense.nearest_source(0), Some(0));
+            assert_eq!(dense.nearest_source(1), Some(0));
+            assert_eq!(dense.nearest_source(2), Some(2));
+            assert_eq!(dense.nearest_source(3), Some(0));
+
+            let targeted = multi_source_distances(&g, sources, Some(&[1]), None).unwrap();
+            assert_eq!(targeted.distances(), &[1.0]);
+            assert_eq!(targeted.nearest_source(0), Some(0));
+        }
+
+        // Zero-cost component containing multiple sources: 0 --0-- 4 --0-- 2 --0-- 5 --2-- 3
+        // with sources [4, 2, 0]. Original sources keep self-ownership; non-sources 5 and 3
+        // inherit smallest source 0.
+        let z = Graph::new(
+            6,
+            vec![[0, 4], [4, 2], [2, 5], [5, 3]],
+            vec![0.0, 0.0, 0.0, 2.0],
+        )
+        .unwrap();
+        for sources in [&[0, 2, 4][..], &[4, 2, 0][..]] {
+            let dense = multi_source_distances(&z, sources, None, None).unwrap();
+            assert_eq!(dense.nearest_source(0), Some(0));
+            assert_eq!(dense.nearest_source(2), Some(2));
+            assert_eq!(dense.nearest_source(4), Some(4));
+            assert_eq!(dense.nearest_source(5), Some(0));
+            assert_eq!(dense.nearest_source(3), Some(0));
+
+            for tgt in [5usize, 3usize] {
+                let targeted = multi_source_distances(&z, sources, Some(&[tgt]), None).unwrap();
+                assert_eq!(targeted.nearest_source(0), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn wave2_randomized_1000_subnormal_multigraphs_match_global_smallest_source_oracle() {
+        let unit = f64::from_bits(1);
+        let mut state = 0x5EED_2026_1214_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let n = 8usize;
+        for _ in 0..1000 {
+            let m = 6 + (next_u64() as usize % 15);
+            let mut endpoints = Vec::with_capacity(m);
+            let mut int_weights = Vec::with_capacity(m);
+            let mut costs = Vec::with_capacity(m);
+            for _ in 0..m {
+                let u = next_u64() as usize % n;
+                let v = next_u64() as usize % n;
+                // Skew toward 0 and small integers to heavily exercise zero-cost components & ties.
+                let raw = next_u64() % 10;
+                let w_int: u64 = if raw < 3 { 0 } else { raw - 2 };
+                endpoints.push([u, v]);
+                int_weights.push(w_int);
+                costs.push((w_int as f64) * unit);
+            }
+            let s0 = next_u64() as usize % n;
+            let mut s1 = next_u64() as usize % (n - 1);
+            if s1 >= s0 {
+                s1 += 1;
+            }
+            let sources = [s0, s1];
+
+            // Exact integer all-pairs shortest paths via Floyd-Warshall.
+            let mut dist_mat = [[u64::MAX; 8]; 8];
+            for (i, row) in dist_mat.iter_mut().enumerate() {
+                row[i] = 0;
+            }
+            for (&[u, v], &w) in endpoints.iter().zip(&int_weights) {
+                if w < dist_mat[u][v] {
+                    dist_mat[u][v] = w;
+                    dist_mat[v][u] = w;
+                }
+            }
+            for k in 0..n {
+                for i in 0..n {
+                    if dist_mat[i][k] == u64::MAX {
+                        continue;
+                    }
+                    for j in 0..n {
+                        if dist_mat[k][j] == u64::MAX {
+                            continue;
+                        }
+                        let cand = dist_mat[i][k] + dist_mat[k][j];
+                        if cand < dist_mat[i][j] {
+                            dist_mat[i][j] = cand;
+                        }
+                    }
+                }
+            }
+
+            let graph = Graph::new(n, endpoints, costs).unwrap();
+            let dense = multi_source_distances(&graph, &sources, None, None).unwrap();
+
+            for v in 0..n {
+                let d0 = dist_mat[s0][v];
+                let d1 = dist_mat[s1][v];
+                let min_d = d0.min(d1);
+                let (exp_dist, exp_src) = if min_d == u64::MAX {
+                    (f64::INFINITY, None)
+                } else if v == s0 || v == s1 {
+                    (0.0, Some(v))
+                } else {
+                    let best_s = match d0.cmp(&d1) {
+                        std::cmp::Ordering::Less => s0,
+                        std::cmp::Ordering::Greater => s1,
+                        std::cmp::Ordering::Equal => s0.min(s1),
+                    };
+                    ((min_d as f64) * unit, Some(best_s))
+                };
+
+                assert_eq!(dense.distances()[v].to_bits(), exp_dist.to_bits());
+                assert_eq!(dense.nearest_source(v), exp_src);
+
+                let single = multi_source_distances(&graph, &sources, Some(&[v]), None).unwrap();
+                assert_eq!(single.distances()[0].to_bits(), exp_dist.to_bits());
+                assert_eq!(single.nearest_source(0), exp_src);
+            }
+        }
+    }
+
+    #[test]
+    fn wave2_ambiguous_midpoint_chain_export_runs_in_linear_predecessor_steps() {
+        use crate::forest::next_up_f64;
+
+        let a = 2.0_f64.powi(-53);
+        let b = 2.0_f64.powi(-110);
+        let c = 2.0_f64.powi(-120);
+        let expected = next_up_f64(1.0);
+
+        // 1. 4,000-node zero-cost tail after [1.0, 2^-53, 2^-110] (wave2_probes.py fixture).
+        let n = 4000usize;
+        let mut endpoints: Vec<[usize; 2]> = (0..n - 1).map(|i| [i, i + 1]).collect();
+        let mut costs = vec![0.0; n - 1];
+        costs[0] = 1.0;
+        costs[1] = a;
+        costs[2] = b;
+        let zero_tail = Graph::new(n, endpoints.clone(), costs).unwrap();
+
+        let mut ws = DijkstraWorkspace::new(n);
+        ws.search(&zero_tail, &[0], None, None, true).unwrap();
+        let res = ws.export_dense(zero_tail.edge_costs());
+        assert_eq!(res.distances()[n - 1], expected);
+        assert_eq!(res.distances()[3], expected);
+        // Deterministic linear complexity check: each edge in the tree is walked at most once!
+        assert!(
+            ws.exact_predecessor_steps() < n,
+            "expected < {} predecessor steps, got {}",
+            n,
+            ws.exact_predecessor_steps()
+        );
+
+        // Repeated targets on the same workspace hit the memoized cache with 0 extra steps.
+        let steps_before = ws.exact_predecessor_steps();
+        let rep = ws.export_for_targets(&[n - 1, n - 1, n / 2, 3], zero_tail.edge_costs());
+        assert_eq!(rep.distances(), &[expected, expected, expected, expected]);
+        assert_eq!(ws.exact_predecessor_steps(), steps_before);
+
+        // 2. Nonzero tiny-residual tail (where reusing a rounded prefix would be invalid,
+        //    requiring cached exact prefix expansions).
+        let n2 = 2000usize;
+        endpoints.truncate(n2 - 1);
+        let mut nonzero_costs = vec![c; n2 - 1];
+        nonzero_costs[0] = 1.0;
+        nonzero_costs[1] = a;
+        nonzero_costs[2] = b;
+        let nonzero_tail = Graph::new(n2, endpoints, nonzero_costs).unwrap();
+
+        let mut ws2 = DijkstraWorkspace::new(n2);
+        ws2.search(&nonzero_tail, &[0], None, None, true).unwrap();
+        let res2 = ws2.export_dense(nonzero_tail.edge_costs());
+        assert_eq!(res2.distances()[n2 - 1], expected);
+        assert!(
+            ws2.exact_predecessor_steps() < n2,
+            "expected < {} predecessor steps on nonzero tail, got {}",
+            n2,
+            ws2.exact_predecessor_steps()
+        );
     }
 }

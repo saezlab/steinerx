@@ -192,7 +192,7 @@ The timer covers `strong_prune`, including problem validation, candidate adjacen
 ```bash
 pixi run bench-mehlhorn-local
 # or with JSON output / workload filter:
-cargo bench --bench localized_mehlhorn -- --bench --json --filter grid_102k
+cargo bench --bench localized_mehlhorn --features bench-internals -- --bench --json --filter grid_102k
 
 # Re-render the 3-panel README Mehlhorn figure (assets/benchmark_mehlhorn.png):
 pixi run -e bench plot-mehlhorn

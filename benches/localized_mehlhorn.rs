@@ -6,9 +6,9 @@
 //! multi-community clustered graphs, and distinct edge-weight regimes.
 //!
 //! Run via:
-//!   cargo bench --bench localized_mehlhorn -- --bench
-//!   cargo bench --bench localized_mehlhorn -- --bench --json
-//!   cargo bench --bench localized_mehlhorn -- --bench --filter grid_102k
+//!   cargo bench --bench localized_mehlhorn --features bench-internals -- --bench
+//!   cargo bench --bench localized_mehlhorn --features bench-internals -- --bench --json
+//!   cargo bench --bench localized_mehlhorn --features bench-internals -- --bench --filter grid_102k
 
 use std::{collections::VecDeque, hint::black_box, sync::Arc, time::Instant};
 

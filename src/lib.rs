@@ -35,12 +35,16 @@
 //! # Feature Flags
 //!
 //! - Default build (`default = []`): zero external crate dependencies.
-//! - `petgraph`: enables [`PetgraphSnapshot`] for converting undirected
-//!   `petgraph::Graph` and `petgraph::stable_graph::StableGraph` instances into
-//!   immutable [`Graph`] snapshots and mapping solutions back to source indices.
+//! - `petgraph`: enables `PetgraphSnapshot` and `PetgraphMapError` for converting
+//!   undirected `petgraph::Graph` and `petgraph::stable_graph::StableGraph`
+//!   instances into immutable [`Graph`] snapshots and fallibly mapping solutions
+//!   back to source indices.
+//! - `bench-internals`: exposes internal Mehlhorn exploration diagnostics for
+//!   benchmark harnesses.
 //!
-//! Low-level composable prize-collecting stages (`Problem`, `grow_moats`,
-//! `strong_prune`, `gw_prune`, `score`, `solve`) live in [`experimental`].
+//! Low-level composable prize-collecting stages (`Constraint`, `Problem`,
+//! `grow_moats`, `strong_prune`, `gw_prune`, `score`, `solve`) live in
+//! [`experimental`]. All public error enums are `#[non_exhaustive]`.
 
 #![warn(missing_docs)]
 

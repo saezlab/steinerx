@@ -268,6 +268,13 @@ let sol = steiner_tree(Arc::clone(snap.graph_arc()), &terminals)?;
 let (nodes, edges) = snap.map_solution(&sol)?;
 ```
 
+**Rust API surface & migration notes (`0.1.1`):**
+
+- **Composable stages (`steinerx::experimental`):** Low-level pipeline stages (`Constraint`, `Problem`, `ProblemError`, `GrowthResult`, `GrowthError`, `grow_moats`, `PruneError`, `gw_prune`, `strong_prune`, `ScoreError`, `score`, `solve`) are exported under `steinerx::experimental` rather than the crate root, mirroring Python's `steinerx.experimental`.
+- **Non-exhaustive error enums:** All public error enums (`GraphError`, `ForestError`, `ProblemError`, `GrowthError`, `PruneError`, `ScoreError`, `SteinerTreeError`, `ShortestPathError`, `SolveError`, `BatchError`, `PetgraphMapError`) are marked `#[non_exhaustive]`; include a wildcard `_ =>` arm when matching externally.
+- **Fallible `petgraph` mapping:** `PetgraphSnapshot::map_forest*` and `map_solution*` return `Result<..., PetgraphMapError>` (reporting `PetgraphMapError::GraphMismatch` if given a `Forest` or `Solution` from a different graph snapshot).
+- **Benchmark diagnostics:** Internal Mehlhorn exploration counters (`SteinerTreeStats` and `Solver::steiner_tree_with_stats`) are gated behind `--features bench-internals`.
+
 ## API Overview
 
 | Symbol | Purpose |
@@ -357,7 +364,7 @@ $$
 
 SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X).
 
-- **Numerical precision, rounding & cutoff guarantees:** Strong pruning payoffs and objective scoring use exact non-negative floating-point summation ([Shewchuk, 1997](https://doi.org/10.1007/PL00009321)) so results are invariant to edge ordering, preserve small edge costs alongside large prizes, and return typed overflow errors only when the exact mathematical sum exceeds finite `f64::MAX`. Two-terminal `steiner_tree` and `multi_source_distances` resolve exact path-cost ordering (avoiding mixed-scale absorption), export correctly rounded IEEE-754 `f64` distances (matching `steiner_tree` objectives), break exact ties deterministically by vertex and edge index, and enforce the rounded-cutoff contract (`rounded_distance <= cutoff`) so passing a returned distance back as `cutoff` round-trips cleanly.
+- **Numerical precision, rounding & cutoff guarantees:** Strong pruning payoffs and objective scoring use exact non-negative floating-point summation ([Shewchuk, 1997](https://doi.org/10.1007/PL00009321)) so results are invariant to edge ordering, preserve small edge costs alongside large prizes, and return typed overflow errors only when the exact mathematical sum exceeds finite `f64::MAX`. Two-terminal `steiner_tree` and `multi_source_distances` resolve exact path-cost ordering (avoiding mixed-scale absorption), export correctly rounded IEEE-754 `f64` distances (matching `steiner_tree` objectives), break equal-distance `multi_source_distances` ties deterministically by the smallest reachable source ID (while preserving original-source self-ownership `nearest_source(s) = s`, including across zero-cost components), and enforce the rounded-cutoff contract (`rounded_distance <= cutoff`) so passing a returned distance back as `cutoff` round-trips cleanly.
 
 SteinerX shines most when a large network is queried repeatedly or with a small set of prized or terminal nodes: passing a sparse `dict` of prizes avoids allocating graph-sized arrays and expands only around the prized nodes; reusing a `Solver` avoids re-allocating or clearing scratch memory between queries; and `BatchSolver` shares the immutable graph across Rust worker threads with the Python GIL released.
 

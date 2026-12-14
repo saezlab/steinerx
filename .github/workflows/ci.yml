@@ -55,12 +55,14 @@ jobs:
           mkdir -p target
           rustc --edition 2024 --test src/lib.rs -o target/steinerx_core_test
           ./target/steinerx_core_test
-      - name: Build Rust docs and run doctests
+      - name: Build Rust docs and run doctests (default & all features)
         if: matrix.toolchain == 'stable'
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
+          cargo doc --no-deps -p steinerx --locked
           cargo doc --no-deps -p steinerx --all-features --locked
+          cargo test -p steinerx --doc --locked
           cargo test -p steinerx --doc --all-features --locked
       - name: Verify Cargo package file list
         if: matrix.toolchain == 'stable'
