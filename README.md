@@ -252,7 +252,7 @@ See [benchmarks/README.md](benchmarks/README.md) for full tables, large-sparse (
 Given an undirected (multi)graph $G = (V, E)$ with finite non-negative edge costs $c(e) \ge 0$ and vertex prizes $p(v) \ge 0$, `prize_collecting_tree` and `prize_collecting_forest` find a tree (or $k$-component forest) $F = (V_F, E_F)$ minimizing:
 
 $$
-\operatorname{objective}(F) = \sum_{e \in E_F} c(e) + \sum_{v \in V \setminus V_F} p(v)
+\mathrm{objective}(F) = \sum_{e \in E_F} c(e) + \sum_{v \in V \setminus V_F} p(v)
 $$
 
 That is, **selected edge costs plus the prizes of omitted vertices** (lower is better).
@@ -265,10 +265,10 @@ That is, **selected edge costs plus the prizes of omitted vertices** (lower is b
 Given a non-empty terminal set $T \subseteq V$, `steiner_tree` finds a connected acyclic subgraph $F = (V_F, E_F)$ with $T \subseteq V_F$ minimizing:
 
 $$
-\operatorname{cost}(F) = \sum_{e \in E_F} c(e)
+\mathrm{cost}(F) = \sum_{e \in E_F} c(e)
 $$
 
-Mehlhorn's Voronoi-based algorithm achieves a $2(1 - 1/|T|)$-approximation over a shared multi-source Dijkstra traversal (`IndexedMinHeap` binary heap with inter-region boundary deduplication), running in $O((n + m) \log n + b' \log b')$ where $b' \le \min(m, \binom{|T|}{2})$ for $|T| \le 256$.
+Mehlhorn's Voronoi-based algorithm achieves a $2(1 - 1/k)$-approximation (for $k = |T|$ terminals) using a shared multi-source binary-heap Dijkstra traversal with inter-region boundary deduplication, running in $O((n + m) \log n + b \log b)$ time where $b \le \min(m, k(k - 1)/2)$ for $k \le 256$.
 
 ### Implementation Notes
 
@@ -303,7 +303,7 @@ SteinerX is developed at EMBL-EBI as part of the [Open Targets](https://www.open
 
 Licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for full attribution.
 
-If you use SteinerX in academic work, please cite both this repository and the relevant algorithm papers:
+If you use SteinerX in academic work, please cite SteinerX alongside `pcst_fast` (and its papers) for prize-collecting Steiner solves, or Mehlhorn (1988) for mandatory-terminal Steiner trees:
 
 ```bibtex
 @software{steinerx,
@@ -313,6 +313,12 @@ If you use SteinerX in academic work, please cite both this repository and the r
   note         = {Open Targets NetworkCommons (OTAR3096)},
   year         = {2026},
   url          = {https://github.com/saezlab/steinerx}
+}
+
+@software{pcst_fast,
+  title  = {pcst\_fast: A Library for Solving the Prize-Collecting Steiner Forest Problem},
+  author = {Schmidt, Ludwig and Hegde, Chinmay and Indyk, Piotr},
+  url    = {https://github.com/fraenkel-lab/pcst_fast}
 }
 
 @inproceedings{hegde2015nearly,
