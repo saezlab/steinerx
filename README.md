@@ -14,14 +14,14 @@ Fast Steiner tree, prize-collecting Steiner tree/forest, and multi-source shorte
 SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in weighted undirected graphs. Given a network with edge costs and a set of target or scored vertices, SteinerX lets you:
 
 - **Find prize-collecting Steiner trees and forests (`prize_collecting_tree`, `prize_collecting_forest`):** connect high-value vertices while automatically skipping vertices whose connection cost outweighs their prize.
-- **Connect all mandatory terminals (`steiner_tree`):** compute a fast 2-approximate Steiner tree spanning every required terminal via Mehlhorn's algorithm.
+- **Connect all mandatory terminals (`steiner_tree`):** connect every required terminal with a fast 2-approximate Steiner tree (exact shortest path for two terminals), stopping early without scanning the whole graph when terminals are nearby.
 - **Compute multi-source distances and Voronoi regions (`multi_source_distances`):** measure shortest distances and nearest sources across a graph, with optional early-stopping targets and distance cutoffs.
 - **Run thousands of repeated or parallel queries (`Solver`, `BatchSolver`):** prepare an immutable `Graph` once, reuse generation-stamped workspaces across sparse queries, and execute batches across Rust worker threads with the Python GIL released.
 
 | Benchmark | Result |
 | :--- | :--- |
 | **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5x faster** (single-threaded) · **39%–42% less peak memory** (65k nodes) · exact node/edge/objective parity |
-| **Steiner tree vs NetworkX (`mehlhorn`)** | **23x–26x faster** single-threaded (**~80x–90x** with 4 `BatchSolver` workers) · matching costs ($\le 4\times 10^{-16}$ rel. diff) |
+| **Steiner tree vs NetworkX (`mehlhorn`)** | **65x–180x faster** single-threaded (**~255x–465x** with 4 `BatchSolver` workers) · matching costs ($\le 4\times 10^{-16}$ rel. diff) |
 | **Parallel batches (`BatchSolver`)** | **3x–4.5x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, NetworkX, and rustworkx |
 
 Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) project (`OTAR3096`).
@@ -235,7 +235,7 @@ vertices, edges = sol.node_indices, sol.edge_indices
 | `Graph.from_rustworkx(graph, *, weight_fn=None, default_cost=1.0)` | Convert an undirected `rustworkx` `PyGraph` snapshot. |
 | `prize_collecting_tree(graph, *, prizes, required_node=None, pruning="strong")` | One-shot unrooted or rooted tree solve. |
 | `prize_collecting_forest(graph, *, prizes, num_trees, pruning="strong")` | One-shot `num_trees`-component forest solve. |
-| `steiner_tree(graph, *, terminals)` | Mandatory-terminal Steiner tree 2-approximation (Mehlhorn's algorithm). |
+| `steiner_tree(graph, *, terminals)` | Connect all mandatory terminals via Mehlhorn's 2-approximation (exact shortest path for 2 terminals). |
 | `multi_source_distances(graph, *, sources, targets=None, cutoff=None)` | Multi-source Dijkstra distances and Voronoi nearest-source indices, with optional early-stopping `targets` and distance `cutoff`. |
 | `Solver(graph)` | Reusable workspace bound to `graph` for repeated PCST/PCSF, Mehlhorn `steiner_tree`, and `multi_source_distances` queries. |
 | `BatchSolver(graph, workers=1)` | Parallel GIL-releasing batch solver for PCST/PCSF (dense, mapping, CSR sparse) and `steiner_tree` batches. |
@@ -252,19 +252,23 @@ Benchmarked against C++ `pcst_fast` (`25ab31a2`, `clang -O3`) on Apple M5 (Pytho
 - **Up to 5x faster** from Python (5.4x in Rust) on sparse GraphRAG queries, and **1.6x–3x faster** across standard topologies and repeated-query workloads.
 - **~40% less memory** (39%–42% lower peak RSS at 65k nodes) in a memory-safe, zero-dependency Rust core.
 - **100% matching results** — identical selected nodes, edges, and objectives across 320 continuous-weight test graphs and edge cases (with standard tie-breaking on discrete integer weights).
-- **23x–26x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 3.4x–3.6x across 4 `BatchSolver` workers.
+- **65x–180x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 3.0x–3.3x across 4 `BatchSolver` workers, with localized queries remaining sub-microsecond to tens of microseconds even at 65k–102k vertices.
 
 ![SteinerX vs C++ pcst_fast overview](assets/benchmark_overview.png)
 
 ### Mandatory-Terminal Steiner Tree vs NetworkX (`mehlhorn`)
 
-Measured on Apple M5 via [`benchmarks/bench_mehlhorn.py`](benchmarks/bench_mehlhorn.py) (40 queries per workload, single-query median and 4-worker `BatchSolver` total):
+Measured on Apple M5 via [`benchmarks/bench_mehlhorn.py`](benchmarks/bench_mehlhorn.py) (40 queries per workload, single-query median and 4-worker `BatchSolver` total) and [`benches/localized_mehlhorn.rs`](benches/localized_mehlhorn.rs):
+
+![SteinerX mandatory-terminal Steiner tree performance](assets/benchmark_mehlhorn.png)
 
 | Workload | Nodes / Edges | Terminals | NetworkX (1q) | SteinerX `Solver` (1q) | 1q Speedup | `BatchSolver` 4w (40q) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `er_2k_k10` | 2,044 / 6,144 | 10 | 7.32 ms | 0.287 ms | **25.5x** | 3.17 ms (3.62x vs 1w) |
-| `er_16k_k20` | 16,341 / 49,152 | 20 | 74.43 ms | 2.910 ms | **25.6x** | 34.12 ms (3.47x vs 1w) |
-| `ba_16k_k20` | 16,384 / 32,765 | 20 | 52.14 ms | 2.197 ms | **23.7x** | 25.34 ms (3.44x vs 1w) |
+| `er_2k_k10` | 2,044 / 6,144 | 10 | 7.16 ms | 0.056 ms | **128.5x** | 0.81 ms (2.97x vs 1w) |
+| `er_16k_k20` | 16,341 / 49,152 | 20 | 72.46 ms | 0.403 ms | **179.8x** | 6.21 ms (3.15x vs 1w) |
+| `ba_16k_k20` | 16,384 / 32,765 | 20 | 53.88 ms | 0.829 ms | **65.0x** | 8.37 ms (3.26x vs 1w) |
+
+Unlike standard implementations that scan the entire graph on every call, SteinerX searches outward from the terminals and stops as soon as no cheaper connection can exist elsewhere in the network. When terminals are close together (such as nodes in the same pathway or community), queries visit only a tiny fraction of the graph — for example, 8 of 102,400 nodes on a 2D grid and 50 of 65,536 nodes on a scale-free network — keeping latency in the microsecond range even on large graphs. When terminals are spread across the whole network, SteinerX still avoids a second full-graph pass and stays faster than a full traversal. See [benchmarks/README.md](benchmarks/README.md) for the full 34-workload breakdown.
 
 ### Feature Comparison with `pcst_fast`
 
@@ -304,13 +308,13 @@ $$
 \mathrm{cost}(F) = \sum_{e \in E_F} c(e)
 $$
 
-Mehlhorn's Voronoi-based algorithm achieves a $2(1 - 1/k)$-approximation (for $k = |T|$ terminals) using a shared multi-source binary-heap Dijkstra traversal with inter-region boundary deduplication, running in $O((n + m) \log n + b \log b)$ time where $b \le \min(m, k(k - 1)/2)$ for $k \le 256$.
+`steiner_tree` uses Mehlhorn's algorithm, which guarantees a tree within $2(1 - 1/k)$ of optimal for $k$ terminals (and finds an exact shortest path when $k = 2$). Rather than exploring the entire graph and then scanning all edges a second time, SteinerX expands outward from the terminals in a single pass and stops as soon as the terminals are connected and no unexplored part of the graph can offer a shorter bridge. This preserves the same results on positive-weight graphs while skipping most of the graph whenever terminals lie in a local neighborhood.
 
 ### Implementation Notes
 
-SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X). Strong pruning accumulates subtree payoffs with adaptive exact floating-point expansions following [Shewchuk (1997)](https://doi.org/10.1007/PL00009321) so small edge costs are preserved against arbitrarily large prizes.
+SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X). Strong pruning uses exact floating-point summation ([Shewchuk, 1997](https://doi.org/10.1007/PL00009321)) so small edge costs are preserved even alongside very large prizes.
 
-For repeated sparse queries, SteinerX builds local edge heaps on demand. `Solver` lazily allocates only the generation-stamped workspaces actually used (sharing a single Dijkstra workspace between `multi_source_distances` and `steiner_tree`) so repeated queries skip clearing dense arrays. `BatchSolver` runs independent queries in parallel, sharing the immutable graph across workers and giving each worker its own workspace.
+SteinerX shines most when a large network is queried repeatedly or with a small set of prized or terminal nodes: passing a sparse `dict` of prizes avoids allocating graph-sized arrays and expands only around the prized nodes; reusing a `Solver` avoids re-allocating or clearing scratch memory between queries; and `BatchSolver` shares the immutable graph across Rust worker threads with the Python GIL released.
 
 ## Development
 

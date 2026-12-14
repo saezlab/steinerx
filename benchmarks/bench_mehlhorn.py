@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import statistics
 import time
+from typing import Any
 
 import networkx as nx
 import numpy as np
@@ -21,7 +24,7 @@ def _build_nx_graph(n: int, edges: np.ndarray, costs: np.ndarray) -> nx.Graph:
     return g
 
 
-def run_case(name: str, topo: str, n: int, k: int, q: int, seed: int) -> None:
+def run_case(name: str, topo: str, n: int, k: int, q: int, seed: int) -> dict[str, Any]:
     rng = make_rng(seed)
     n_actual, edges, costs = gen_graph(topo, n, rng)
     nx_g = _build_nx_graph(n_actual, edges, costs)
@@ -77,18 +80,50 @@ def run_case(name: str, topo: str, n: int, k: int, q: int, seed: int) -> None:
     max_rel = max(
         abs(a - b) / max(b, 1e-12) for a, b in zip(sx_costs, nx_costs)
     )
-    print(
-        f"{name:<18} n={sx_g.num_nodes:>6} m={sx_g.num_edges:>7} k={k:>2} | "
-        f"nx={nx_med:>7.2f}ms  sx={sx_med:>6.3f}ms ({nx_med / sx_med:>5.1f}x) | "
-        f"batch(Q={q:>3}): w1={b1_ms:>6.2f}ms w4={b4_ms:>6.2f}ms ({b1_ms / b4_ms:.2f}x) | "
-        f"max_cost_diff={max_rel:.2e}"
-    )
+    return {
+        "workload": name,
+        "topology": topo,
+        "num_nodes": sx_g.num_nodes,
+        "num_edges": sx_g.num_edges,
+        "num_terminals": k,
+        "num_queries": q,
+        "nx_median_ms": nx_med,
+        "sx_median_ms": sx_med,
+        "speedup_1w": nx_med / sx_med,
+        "batch_w1_ms": b1_ms,
+        "batch_w4_ms": b4_ms,
+        "batch_4w_per_query_ms": b4_ms / q,
+        "batch_scaling_4w": b1_ms / b4_ms,
+        "speedup_4w_effective": nx_med / (b4_ms / q),
+        "max_cost_diff": max_rel,
+    }
 
 
 def main() -> None:
-    run_case("er_2k_k10", "er", 2048, 10, 40, 201)
-    run_case("er_16k_k20", "er", 16384, 20, 40, 202)
-    run_case("ba_16k_k20", "ba", 16384, 20, 40, 203)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit one JSON object per workload instead of formatted text.",
+    )
+    args = parser.parse_args()
+
+    specs = [
+        ("er_2k_k10", "er", 2048, 10, 40, 201),
+        ("er_16k_k20", "er", 16384, 20, 40, 202),
+        ("ba_16k_k20", "ba", 16384, 20, 40, 203),
+    ]
+    for spec in specs:
+        r = run_case(*spec)
+        if args.json:
+            print(json.dumps(r))
+        else:
+            print(
+                f"{r['workload']:<18} n={r['num_nodes']:>6} m={r['num_edges']:>7} k={r['num_terminals']:>2} | "
+                f"nx={r['nx_median_ms']:>7.2f}ms  sx={r['sx_median_ms']:>6.3f}ms ({r['speedup_1w']:>5.1f}x) | "
+                f"batch(Q={r['num_queries']:>3}): w1={r['batch_w1_ms']:>6.2f}ms w4={r['batch_w4_ms']:>6.2f}ms "
+                f"({r['batch_scaling_4w']:.2f}x) | max_cost_diff={r['max_cost_diff']:.2e}"
+            )
 
 
 if __name__ == "__main__":

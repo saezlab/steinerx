@@ -193,6 +193,9 @@ The timer covers `strong_prune`, including problem validation, candidate adjacen
 pixi run bench-mehlhorn-local
 # or with JSON output / workload filter:
 cargo bench --bench localized_mehlhorn -- --bench --json --filter grid_102k
+
+# Re-render the 3-panel README Mehlhorn figure (assets/benchmark_mehlhorn.png):
+pixi run -e bench plot-mehlhorn
 ```
 
 `benches/localized_mehlhorn.rs` measures mandatory-terminal `steiner_tree` workloads across four suites:
@@ -202,4 +205,27 @@ cargo bench --bench localized_mehlhorn -- --bench --json --filter grid_102k
 - **Multi-community clustered graph** (`16k` nodes, 64 communities of 256 nodes): intra-community (`k = 2`, `5`, `10`), 2-community, and 5-community queries.
 - **Edge-weight regimes** (`16k` grid, `k = 5` localized): continuous, tied integer, zero-cost mixed, and heavy-tailed weights.
 
-For each workload it reports `settled_vertices` (`%n`), `scanned_edges` (Dijkstra + boundary pass, `%2m`), warm reused-`Solver` median/p95 latency, one-shot latency, and solution `objective` (`selected_nodes` / `selected_edges`). Graph generation, CSR warmup, and exploration-stat collection happen outside the timed loops.
+For each workload it reports `settled_vertices` (`%n`), `scanned_edges` (single-pass Dijkstra, `%2m`), warm reused-`Solver` median/p95 latency, one-shot latency, and solution `objective` (`selected_nodes` / `selected_edges`). Graph generation, CSR warmup, and exploration-stat collection happen outside the timed loops.
+
+### Verified early-terminating Mehlhorn results (Apple M5, `rustc 1.100.1 --release`)
+
+Selected workloads comparing early-terminating online Kruskal Mehlhorn (`d1e25c1`) against the previous full-traversal baseline (`5e66e2e`, which settled 100% of vertices and scanned 200% of half-edges for all $k \ge 3$):
+
+| Workload | Nodes | $k$ | Settled (`%n`) | Reused median | One-shot median | Previous baseline (reused) | Internal speedup | Objective |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `grid_102k_k2_local` | 102,400 | 2 | 3 (0.003%) | 0.13 µs | 8.21 µs | — (bidir. fast path) | — | 1.9884 |
+| `grid_102k_k5_local` | 102,400 | 5 | 8 (0.008%) | 0.29 µs | 9.17 µs | 10,157.8 µs | ~34,800× | 5.4980 |
+| `grid_102k_k10_local` | 102,400 | 10 | 29 (0.028%) | 0.96 µs | 11.08 µs | 10,223.0 µs | ~10,700× | 16.8370 |
+| `grid_102k_k5_medium` | 102,400 | 5 | 13,704 (13.4%) | 1,156.9 µs | 1,164.8 µs | 11,861.7 µs | 10.3× | 283.9258 |
+| `grid_102k_k5_spread` | 102,400 | 5 | 88,039 (86.0%) | 8,976.6 µs | 8,965.0 µs | 10,897.5 µs | 1.21× | 1102.7160 |
+| `ba_65k_k5_local` | 65,536 | 5 | 50 (0.08%) | 5.50 µs | 38.92 µs | 12,225.9 µs | ~2,220× | 10.3945 |
+| `ba_65k_k5_hub` | 65,536 | 5 | 111 (0.17%) | 48.83 µs | 79.17 µs | 12,700.7 µs | ~260× | 4.7739 |
+| `ba_65k_k10_local` | 65,536 | 10 | 605 (0.92%) | 136.79 µs | 168.08 µs | 12,159.8 µs | ~89× | 28.5943 |
+| `ba_65k_k5_random` | 65,536 | 5 | 2,293 (3.5%) | 677.75 µs | 724.83 µs | 12,326.5 µs | 18.2× | 26.6461 |
+| `clustered_16k_k5_intra` | 16,384 | 5 | 57 (0.35%) | 2.79 µs | 14.25 µs | 1,843.6 µs | ~660× | 10.3601 |
+| `clustered_16k_k5_2comm` | 16,384 | 5 | 512 (3.1%) | 18.88 µs | 30.67 µs | 1,867.8 µs | ~99× | 21.8713 |
+| `clustered_16k_k5_5comm` | 16,384 | 5 | 2,334 (14.2%) | 139.13 µs | 149.38 µs | 1,915.3 µs | 13.8× | 89.3975 |
+| `weights_16k_k5_tied_int` | 16,384 | 5 | 14 (0.09%) | 0.46 µs | 11.25 µs | 1,312.3 µs | ~2,860× | 9.0000 |
+| `weights_16k_k5_zero_mixed` | 16,384 | 5 | 64 (0.39%) | 1.92 µs | 13.17 µs | 1,574.0 µs | ~820× | 3.0000 |
+
+Note: The internal speedups above compare early-terminating Mehlhorn against SteinerX's previous full-traversal implementation on identical workloads (all 34 workloads match objectives). External comparisons against NetworkX (`benchmarks/bench_mehlhorn.py`) are reported separately in the root [README](../README.md) and Panel (a) of `assets/benchmark_mehlhorn.png`.
