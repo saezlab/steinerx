@@ -148,8 +148,10 @@ class TestRustworkxAdapter:
 
         # Export restores original payloads and maps {new_idx: orig_idx} like subgraph_with_nodemap().
         sub, node_map = sol.to_rustworkx(G, return_node_map=True)
-        _, rx_ref_map = G.subgraph_with_nodemap([0, 2, 5])
-        assert node_map == dict(rx_ref_map) == {0: 0, 1: 2, 2: 5}
+        assert node_map == {0: 0, 1: 2, 2: 5}
+        if hasattr(G, "subgraph_with_nodemap"):
+            _, rx_ref_map = G.subgraph_with_nodemap([0, 2, 5])
+            assert node_map == dict(rx_ref_map)
         assert [sub[i] for i in sub.node_indices()] == ["n0", "n2", "n5"]
         # Extra expensive edge (0, 5) must NOT be copied (not a node-induced subgraph).
         assert sub.num_edges() == 2
