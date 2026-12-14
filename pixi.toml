@@ -4,7 +4,7 @@ channels = ["conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
-rust = ">=1.88"
+rust = ">=1.85"
 python = ">=3.11,<3.14"
 pip = ">=24.0"
 numpy = ">=1.24"
@@ -46,6 +46,6 @@ verify-parity = "python benchmarks/verify_parity.py"
 bench-scalability = { cmd = "python benchmarks/run_scalability.py", depends-on = ["develop"] }
 bench-permutations = { cmd = "python benchmarks/bench_permutations.py", depends-on = ["develop"] }
 bench-batch = { cmd = "python benchmarks/bench_batch.py", depends-on = ["develop"] }
-bench-mehlhorn-local = "cargo bench --bench localized_mehlhorn -- --bench"
+bench-mehlhorn-local = "cargo bench --bench localized_mehlhorn --features bench-internals -- --bench"
 plot-mehlhorn = { cmd = "python benchmarks/plot_mehlhorn.py", depends-on = ["develop"] }
 plot-scalability = "python benchmarks/plot_scalability.py"

@@ -3,7 +3,7 @@
 Fast Steiner tree, prize-collecting Steiner tree/forest, and multi-source shortest-path routines for Python, implemented in Rust.
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-DEA584?logo=rust&logoColor=white)](Cargo.toml)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![NumPy 1.26+ | 2.x](https://img.shields.io/badge/numpy-1.26%2B%20%7C%202.x-013243?logo=numpy&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -20,7 +20,7 @@ SteinerX extracts compact, low-cost subgraphs connecting vertices of interest in
 
 | Benchmark | Result |
 | :--- | :--- |
-| **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5x faster** (single-threaded) · **39%–42% less peak memory** (65k nodes) · exact node/edge/objective parity |
+| **PCST / PCSF vs C++ [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast)** | **1.6x–5x faster** (single-threaded) · **39%–42% less peak memory** (65k nodes) · exact node/edge ID parity & $\le 10^{-9}$ rel. objective match in continuous non-tied regimes (feasibility & quality bounds in tied regimes) |
 | **Steiner tree vs NetworkX (`mehlhorn`)** | **65x–180x faster** single-threaded (**~255x–465x** with 4 `BatchSolver` workers) · matching costs ($\le 4\times 10^{-16}$ rel. diff) |
 | **Parallel batches (`BatchSolver`)** | **3x–4.5x** multi-core scaling with GIL released · reusable workspaces across arbitrary hashable labels, NumPy, NetworkX, and rustworkx |
 
@@ -36,7 +36,7 @@ pip install steinerx
 
 Prebuilt `abi3` wheels are provided for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x64`) targeting Python 3.11+ and NumPy 1.26+ / 2.x.
 
-To install the latest development version from source (requires **Rust 1.88+**):
+To install the latest development version from source (requires **Rust 1.85+**):
 
 ```bash
 pip install git+https://github.com/saezlab/steinerx.git
@@ -225,6 +225,49 @@ sol = prize_collecting_tree(graph, prizes=prizes, pruning="strong")
 vertices, edges = sol.node_indices, sol.edge_indices
 ```
 
+### Rust Library & Optional `petgraph` Feature
+
+The Rust core crate (`steinerx`, MSRV **1.85+**) has zero dependencies by default:
+
+```rust
+use std::sync::Arc;
+use steinerx::{Graph, Pruning, Solver, steiner_tree};
+
+let graph = Arc::new(Graph::new(4, vec![[0, 1], [1, 2], [2, 3], [0, 3]], vec![1.0, 1.5, 1.0, 4.0])?);
+let mut solver = Solver::new(Arc::clone(&graph));
+
+let pcst = solver.prize_collecting_tree_sparse(&[(0, 5.0), (2, 5.0)], None, Pruning::Strong)?;
+let st = steiner_tree(graph, &[0, 2, 3])?;
+```
+
+Enable the optional `petgraph` feature alongside a direct `petgraph` dependency in `Cargo.toml`:
+
+```toml
+[dependencies]
+steinerx = { version = "0.1", features = ["petgraph"] }
+petgraph = "0.8"
+```
+
+This lets you snapshot undirected `petgraph::Graph` or `petgraph::stable_graph::StableGraph` instances (including deleted node/edge holes) and map `Forest`/`Solution` indices back to source `NodeIndex` and `EdgeIndex` values:
+
+```rust
+use std::sync::Arc;
+use petgraph::graph::UnGraph;
+use steinerx::{PetgraphSnapshot, steiner_tree};
+
+let mut g = UnGraph::<&str, f64>::new_undirected();
+let a = g.add_node("A");
+let b = g.add_node("B");
+let c = g.add_node("C");
+g.add_edge(a, b, 1.0);
+g.add_edge(b, c, 1.5);
+
+let snap = PetgraphSnapshot::from_graph(&g, |&cost| cost)?;
+let terminals = snap.map_terminals([a, c]).expect("nodes in snapshot");
+let sol = steiner_tree(Arc::clone(snap.graph_arc()), &terminals)?;
+let (nodes, edges) = snap.map_solution(&sol)?;
+```
+
 ## API Overview
 
 | Symbol | Purpose |
@@ -243,7 +286,7 @@ vertices, edges = sol.node_indices, sol.edge_indices
 | `BatchSummary` | Compact NumPy arrays (`.objectives`, `.node_counts`, `.edge_counts`, `.component_counts`) when `return_solution=False`. |
 | `steinerx.experimental` | Composable native stages (`PrizeCollectingProblem`, `grow_moats`, `gw_prune`, `strong_prune`, `score`). |
 
-The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust API (`Graph`, `Solver`, `BatchSolver`, `prize_collecting_tree`, `prize_collecting_forest`, `steiner_tree`, `multi_source_distances`, and stage functions in `src/lib.rs`) with zero external crate dependencies.
+The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust API (`Graph`, `Solver`, `BatchSolver`, `prize_collecting_tree`, `prize_collecting_forest`, `steiner_tree`, `multi_source_distances`, and stage functions in `steinerx::experimental`) with zero external crate dependencies.
 
 ## Performance
 
@@ -251,7 +294,7 @@ Benchmarked against C++ `pcst_fast` (`25ab31a2`, `clang -O3`) on Apple M5 (Pytho
 
 - **Up to 5x faster** from Python (5.4x in Rust) on sparse GraphRAG queries, and **1.6x–3x faster** across standard topologies and repeated-query workloads.
 - **~40% less memory** (39%–42% lower peak RSS at 65k nodes) in a memory-safe, zero-dependency Rust core.
-- **100% matching results** — identical selected nodes, edges, and objectives across 320 continuous-weight test graphs and edge cases (with standard tie-breaking on discrete integer weights).
+- **Verified parity against `pcst_fast`** — exact selected node and edge ID parity with $\le 10^{-9}$ relative objective match across 320 continuous non-tied test graphs, plus feasibility, strong $\le$ GW dominance, and quality bounds across 120 tied discrete-weight graphs (see `benchmarks/verify_parity.py`).
 - **65x–180x faster** than NetworkX's `mehlhorn` Steiner tree on 2k–16k-node graphs (single-threaded), scaling an additional 3.0x–3.3x across 4 `BatchSolver` workers, with localized queries remaining sub-microsecond to tens of microseconds even at 65k–102k vertices.
 
 ![SteinerX vs C++ pcst_fast overview](assets/benchmark_overview.png)
@@ -312,7 +355,9 @@ $$
 
 ### Implementation Notes
 
-SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X). Strong pruning uses exact floating-point summation ([Shewchuk, 1997](https://doi.org/10.1007/PL00009321)) so small edge costs are preserved even alongside very large prizes.
+SteinerX implements the primal-dual framework of [Goemans and Williamson (1995)](https://doi.org/10.1137/S0097539793242618), the unrooted algorithm and strong pruning of [Johnson, Minkoff, and Phillips (2000)](https://dblp.org/rec/conf/soda/JohnsonMP00), the adaptive edge-splitting scheme of Hegde, Indyk, and Schmidt ([2014](https://people.csail.mit.edu/ludwigs/papers/dimacs14_fastpcst.pdf), [2015](https://proceedings.mlr.press/v37/hegde15.html)), and the Voronoi Steiner tree approximation of [Mehlhorn (1988)](https://doi.org/10.1016/0020-0190(88)90066-X).
+
+- **Numerical precision, rounding & cutoff guarantees:** Strong pruning payoffs and objective scoring use exact non-negative floating-point summation ([Shewchuk, 1997](https://doi.org/10.1007/PL00009321)) so results are invariant to edge ordering, preserve small edge costs alongside large prizes, and return typed overflow errors only when the exact mathematical sum exceeds finite `f64::MAX`. Two-terminal `steiner_tree` and `multi_source_distances` resolve exact path-cost ordering (avoiding mixed-scale absorption), export correctly rounded IEEE-754 `f64` distances (matching `steiner_tree` objectives), break exact ties deterministically by vertex and edge index, and enforce the rounded-cutoff contract (`rounded_distance <= cutoff`) so passing a returned distance back as `cutoff` round-trips cleanly.
 
 SteinerX shines most when a large network is queried repeatedly or with a small set of prized or terminal nodes: passing a sparse `dict` of prizes avoids allocating graph-sized arrays and expands only around the prized nodes; reusing a `Solver` avoids re-allocating or clearing scratch memory between queries; and `BatchSolver` shares the immutable graph across Rust worker threads with the Python GIL released.
 
@@ -330,7 +375,7 @@ pixi run build-wheel    # Build release wheel with maturin
 pixi run -e examples lab  # Launch JupyterLab for examples/quickstart.ipynb
 ```
 
-Without Pixi (requires Rust 1.88+, Python 3.11+, `maturin`, `numpy`, `pytest`, and optional `networkx` / `rustworkx` for adapter tests):
+Without Pixi (requires Rust 1.85+, Python 3.11+, `maturin`, `numpy`, `pytest`, and optional `networkx` / `rustworkx` for adapter tests):
 
 ```bash
 cargo test -p steinerx --lib

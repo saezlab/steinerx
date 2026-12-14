@@ -8,10 +8,11 @@ against the existing lockfile without rewriting it.
 
 ## Where to start
 
-- **Prize-collecting trees and forests** — Trace `src/solver.rs` through `src/growth/`, `src/forest/pruning.rs` and `src/score.rs`. Keep these stages callable independently. Growth regression tests live in `src/growth_tests.rs`.
-- **Mandatory terminals and distances** — Mehlhorn's algorithm in `src/steiner_tree.rs` and multi-source distances share `src/shortest_path/dijkstra.rs`. Test both callers after changing Dijkstra.
+- **Prize-collecting trees and forests** — Trace `src/solver.rs` through `src/growth/`, `src/forest/pruning.rs` and `src/score.rs`. Keep these stages callable independently (re-exported in Rust via `steinerx::experimental`). Growth regression tests live in `src/growth_tests.rs`.
+- **Mandatory terminals and distances** — Mehlhorn's algorithm in `src/steiner_tree.rs` and multi-source distances share `src/shortest_path/dijkstra.rs`. Internal Mehlhorn benchmark stats are gated behind the `bench-internals` Cargo feature. Test both callers after changing Dijkstra.
 - **Repeated and parallel queries** — See `src/solver.rs` for workspace reuse, `src/batch.rs` for the batch API and `src/execution/batch.rs` for scheduling. Share the immutable graph and keep scratch state per worker. Avoid full-graph clears on sparse queries.
-- **Python** — Start in `python/steinerx/__init__.py` for labels, arrays and optional NetworkX conversion. Follow `_core` into `crates/steinerx-py/src/lib.rs` for PyO3 bindings. Low-level stages live in `python/steinerx/experimental.py`.
+- **Optional `petgraph` adapter** — `src/petgraph_adapter.rs` (behind `--features petgraph`) provides `PetgraphSnapshot` and `PetgraphMapError` for undirected `Graph`/`StableGraph` snapshots without adding dependencies to the default Rust or Python builds.
+- **Python & PyO3 bindings** — The Python facade lives in `python/steinerx/{__init__,_graph,_results,_solver,_batch,_validation,_networkx,_rustworkx,experimental}.py`. Native PyO3 bindings are modularized in `crates/steinerx-py/src/{lib,arrays,errors,graph,results,experimental,solver,batch}.rs`.
 
 For API changes, check Rust re-exports in `src/lib.rs`, Python `__all__`, callers,
 tests and README examples. For intentional replacements, remove the superseded
@@ -21,7 +22,7 @@ interface and migrate callers together.
 
 - **Rust** — Start with a test filter, e.g. `pixi run test-rust shortest_path`. Drop the filter for the full core suite. Keep the core dependency-free so `pixi run test-rust-core` can run directly with rustc without resolving PyO3.
 - **Python** — `pixi run test-py -k multi_source_distances` rebuilds the native extension before pytest. Drop `-k multi_source_distances` for the full suite. For Python-only iterations after the first build, use `pixi run pytest`. Add boundary tests in `tests/test_python_api.py`.
-- **Rust CI checks** — Run `pixi run fmt-check` and `pixi run 'cargo clippy -p steinerx --all-targets -- -D warnings'`. For release-only behavior use `pixi run test-rust --release`.
+- **Rust CI & MSRV** — Crate MSRV is `1.85` (enforced across the full workspace including PyO3 bindings in CI), while `pixi.toml` pins a newer local development toolchain. Run `pixi run fmt-check` and `pixi run 'cargo clippy -p steinerx --all-targets --all-features -- -D warnings'`. For release-only behavior use `pixi run test-rust --release`.
 
 Check feasibility, required vertices, component counts and objective on small
 graphs. For workspace changes, compare consecutive disjoint queries against

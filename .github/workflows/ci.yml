@@ -22,34 +22,49 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["1.88.0", "stable"]
+        toolchain: ["1.85.0", "stable"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
           components: ${{ matrix.toolchain == 'stable' && 'rustfmt,clippy' || '' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         if: matrix.toolchain == 'stable'
         run: cargo fmt --all -- --check
-      - name: Clippy
+      - name: Check workspace bindings on MSRV
+        if: matrix.toolchain == '1.85.0'
+        run: cargo check --workspace --all-targets --locked
+      - name: Clippy (workspace & all features)
         if: matrix.toolchain == 'stable'
-        run: cargo clippy -p steinerx --all-targets -- -D warnings
-      - name: Test Rust core (debug)
-        run: cargo test -p steinerx --lib
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p steinerx --all-targets --all-features --locked -- -D warnings
+      - name: Test Rust crate (default features, debug)
+        run: cargo test -p steinerx --locked
+      - name: Test Rust crate (petgraph feature, debug)
+        run: cargo test -p steinerx --features petgraph --locked
       - name: Test Rust core (release)
-        run: cargo test -p steinerx --lib --release
+        run: cargo test -p steinerx --lib --release --locked
       - name: Test zero-dependency rustc core build
         run: |
           mkdir -p target
           rustc --edition 2024 --test src/lib.rs -o target/steinerx_core_test
           ./target/steinerx_core_test
-      - name: Build Rust docs
+      - name: Build Rust docs and run doctests
         if: matrix.toolchain == 'stable'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p steinerx --no-deps
+        run: |
+          cargo doc --no-deps -p steinerx --all-features --locked
+          cargo test -p steinerx --doc --all-features --locked
+      - name: Verify Cargo package file list
+        if: matrix.toolchain == 'stable'
+        run: cargo package --list -p steinerx --allow-dirty
 
   sdist:
     name: Source distribution
