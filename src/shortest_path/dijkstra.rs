@@ -5,6 +5,7 @@ use std::fmt;
 use crate::{
     Graph,
     collections::{IndexedMinHeap, NONE},
+    forest::sum_nonneg_f64_exact,
     storage::{EpochArray, EpochSet},
 };
 
@@ -108,6 +109,38 @@ pub fn multi_source_distances(
         Some(tgts) => workspace.export_for_targets(tgts),
         None => workspace.export_dense(),
     })
+}
+
+/// Result of a targeted bidirectional Voronoi search between two distinct terminals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TwoTerminalSearch {
+    /// Optimal bridge edge connecting the two settled Voronoi trees.
+    Connected { edge_index: usize },
+    /// No finite path connects the two terminals. If `saw_overflow` is `true`,
+    /// an overflowing edge was encountered and the caller should check unweighted
+    /// connectivity to distinguish overflow from true disconnection.
+    NoFinitePath { saw_overflow: bool },
+}
+
+struct TwoTerminalState {
+    b: usize,
+    /// Number of vertices currently in the heap owned by `a` (`[0]`) and `b` (`[1]`).
+    in_queue: [usize; 2],
+    best: Option<(f64, usize)>,
+    saw_cross_frontier: bool,
+    saw_overflow: bool,
+}
+
+impl TwoTerminalState {
+    /// Returns `true` when either side has exhausted its entire finite-reachable
+    /// component without encountering an overflow or meeting the opposite frontier.
+    #[inline]
+    fn can_stop_disconnected(&self) -> bool {
+        self.best.is_none()
+            && !self.saw_cross_frontier
+            && !self.saw_overflow
+            && (self.in_queue[0] == 0 || self.in_queue[1] == 0)
+    }
 }
 
 /// Reusable generation-stamped workspace for repeated multi-source Dijkstra queries.
@@ -316,6 +349,185 @@ impl DijkstraWorkspace {
         }
 
         Ok(())
+    }
+
+    /// Runs balanced bidirectional Voronoi Dijkstra between two distinct vertices
+    /// `s` and `t`, terminating early once `2 * dist_u >= best_weight` or once
+    /// either side exhausts its finite-reachable component without meeting the
+    /// other frontier.
+    ///
+    /// Canonicalizes `(min(s, t), max(s, t))` so results are deterministic and
+    /// independent of terminal ordering. Only boundary edges whose endpoints are
+    /// both settled are accepted, guaranteeing finalized, vertex-disjoint
+    /// predecessor trees for path reconstruction.
+    pub(crate) fn search_two_terminal(
+        &mut self,
+        graph: &Graph,
+        s: usize,
+        t: usize,
+    ) -> TwoTerminalSearch {
+        debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        debug_assert!(s < self.num_nodes && t < self.num_nodes && s != t);
+
+        let (a, b) = if s < t { (s, t) } else { (t, s) };
+
+        self.distances.reset();
+        self.nearest_source.reset();
+        self.predecessor.reset();
+        self.settled.reset();
+        self.queue.clear();
+        self.settled_nodes.clear();
+
+        self.distances.set(a, 0.0);
+        self.nearest_source.set(a, a);
+        self.settled.mark(a);
+        self.settled_nodes.push(a);
+
+        self.distances.set(b, 0.0);
+        self.nearest_source.set(b, b);
+        self.settled.mark(b);
+        self.settled_nodes.push(b);
+
+        let mut state = TwoTerminalState {
+            b,
+            in_queue: [0, 0],
+            best: None,
+            saw_cross_frontier: false,
+            saw_overflow: false,
+        };
+
+        // Expand both sources at distance 0 before entering the heap loop so
+        // zero-cost neighbors of `a` with smaller IDs cannot starve `b`, and
+        // direct (a, b) bridges are discovered immediately.
+        self.relax_two_terminal_settled(graph, a, 0.0, a, &mut state);
+        self.relax_two_terminal_settled(graph, b, 0.0, b, &mut state);
+
+        if !state.can_stop_disconnected() {
+            while let Some((dist_u, u)) = self.queue.pop_min() {
+                // Proof of soundness: any simple a-to-b path not already containing a
+                // settled-to-settled cross-Voronoi edge has two edge-disjoint subpaths
+                // from `a` and `b` reaching unsettled frontier vertices whose tentative
+                // distances are at least `dist_u`, so its total length is >= 2 * dist_u.
+                if let Some((best_w, _)) = state.best
+                    && 2.0 * dist_u >= best_w
+                {
+                    break;
+                }
+
+                self.settled.mark(u);
+                self.settled_nodes.push(u);
+
+                let src_u = self.nearest_source.get_or_default(u);
+                let side_u = usize::from(src_u == b);
+                state.in_queue[side_u] -= 1;
+
+                self.relax_two_terminal_settled(graph, u, dist_u, src_u, &mut state);
+
+                if state.can_stop_disconnected() {
+                    break;
+                }
+            }
+        }
+
+        match state.best {
+            Some((_, edge_index)) => TwoTerminalSearch::Connected { edge_index },
+            None => TwoTerminalSearch::NoFinitePath {
+                saw_overflow: state.saw_overflow,
+            },
+        }
+    }
+
+    #[inline]
+    fn relax_two_terminal_settled(
+        &mut self,
+        graph: &Graph,
+        u: usize,
+        dist_u: f64,
+        src_u: usize,
+        state: &mut TwoTerminalState,
+    ) {
+        let costs = graph.edge_costs();
+        let side_u = usize::from(src_u == state.b);
+
+        graph.for_each_incident(u, |edge_index, v| {
+            if self.settled.contains(v) {
+                let src_v = self.nearest_source.get_or_default(v);
+                if src_v != src_u {
+                    let dist_v = self.distances.get_or_default(v);
+                    let (d_lo, d_hi) = if u < v {
+                        (dist_u, dist_v)
+                    } else {
+                        (dist_v, dist_u)
+                    };
+                    let mut weight = d_lo + costs[edge_index] + d_hi;
+                    if !weight.is_finite() {
+                        match sum_nonneg_f64_exact([d_lo, costs[edge_index], d_hi]) {
+                            Some(exact_w) => weight = exact_w,
+                            None => {
+                                state.saw_overflow = true;
+                                return;
+                            }
+                        }
+                    }
+                    let replace = match state.best {
+                        None => true,
+                        Some((best_w, best_e)) => weight
+                            .total_cmp(&best_w)
+                            .then_with(|| edge_index.cmp(&best_e))
+                            .is_lt(),
+                    };
+                    if replace {
+                        state.best = Some((weight, edge_index));
+                    }
+                }
+                return;
+            }
+
+            let cand = dist_u + costs[edge_index];
+            if !cand.is_finite() {
+                state.saw_overflow = true;
+                return;
+            }
+
+            if let Some(&cur_dist) = self.distances.get(v) {
+                let cur_src = self.nearest_source.get_or_default(v);
+                if cur_src != src_u {
+                    state.saw_cross_frontier = true;
+                }
+                if cand < cur_dist {
+                    self.distances.set(v, cand);
+                    if cur_src != src_u {
+                        let old_side = usize::from(cur_src == state.b);
+                        state.in_queue[old_side] -= 1;
+                        state.in_queue[side_u] += 1;
+                        self.nearest_source.set(v, src_u);
+                    }
+                    self.predecessor.set(v, (u, edge_index));
+                    self.queue.decrease_key(cand, v);
+                } else if cand == cur_dist {
+                    let better_tie = if src_u != cur_src {
+                        src_u < cur_src
+                    } else {
+                        edge_index < self.predecessor.get_or_default(v).1
+                    };
+                    if better_tie {
+                        if cur_src != src_u {
+                            let old_side = usize::from(cur_src == state.b);
+                            state.in_queue[old_side] -= 1;
+                            state.in_queue[side_u] += 1;
+                            self.nearest_source.set(v, src_u);
+                        }
+                        self.predecessor.set(v, (u, edge_index));
+                    }
+                }
+            } else {
+                self.distances.set(v, cand);
+                self.nearest_source.set(v, src_u);
+                self.predecessor.set(v, (u, edge_index));
+                self.queue.insert(cand, v);
+                state.in_queue[side_u] += 1;
+            }
+        });
     }
 
     #[cold]

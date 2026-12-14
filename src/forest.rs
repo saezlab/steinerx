@@ -5,6 +5,7 @@ use crate::Graph;
 mod exact_payoff;
 pub(crate) mod pruning;
 
+pub(crate) use exact_payoff::sum_nonneg_f64_exact;
 pub use pruning::{PruneError, gw_prune, strong_prune};
 
 /// A selection of vertices and edges from one graph, with no cycles.

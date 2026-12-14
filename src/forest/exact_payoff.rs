@@ -259,6 +259,60 @@ impl ExactPayoff {
             _ => Self::Many(limbs),
         }
     }
+
+    /// Returns the exact IEEE-754 round-to-nearest-even `f64` value of a
+    /// nonnegative compressed expansion whose sum is finite.
+    fn to_rounded_nonneg_f64(&self) -> f64 {
+        match self {
+            Self::One(a) => *a,
+            Self::Two(lo, hi) => *hi + *lo,
+            Self::Many(limbs) => {
+                let len = limbs.len();
+                let hi = limbs[len - 1];
+                let lo = limbs[len - 2];
+                let tail = limbs[len - 3];
+                debug_assert!(hi > 0.0 && hi.is_finite());
+                // `(hi, lo)` is a `two_sum` output, so `hi + lo == hi` unless
+                // `lo` sits on an exact half-ULP midpoint and `tail` pushes the
+                // remainder strictly past halfway.
+                if lo > 0.0 {
+                    let half_ulp = (hi.next_up() - hi) * 0.5;
+                    if lo == half_ulp && tail > 0.0 {
+                        return hi.next_up();
+                    }
+                } else if lo < 0.0 {
+                    let neg_half_ulp = (hi.next_down() - hi) * 0.5;
+                    if lo == neg_half_ulp && tail < 0.0 {
+                        return hi.next_down();
+                    }
+                }
+                hi
+            }
+        }
+    }
+}
+
+/// Computes the order-independent exact rounded `f64` sum of finite nonnegative
+/// values, returning `None` iff the exact real sum overflows `f64`.
+///
+/// Scales normal terms by `0.5` (exact in IEEE-754) during Shewchuk expansion
+/// accumulation so partial sums near `f64::MAX` cannot falsely overflow due to
+/// summation order.
+#[cold]
+#[inline(never)]
+pub(crate) fn sum_nonneg_f64_exact(values: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let mut acc = ExactPayoff::One(0.0);
+    for value in values {
+        debug_assert!(value.is_finite() && value >= 0.0);
+        // `value * 0.5` is exact for every normal `value >= 2 * f64::MIN_POSITIVE`;
+        // subnormal values are < 5e-308 and cannot affect sums near `f64::MAX`.
+        if acc.add_f64(value * 0.5).is_err() {
+            return None;
+        }
+    }
+    let half_rounded = acc.to_rounded_nonneg_f64();
+    let total = half_rounded * 2.0;
+    total.is_finite().then_some(total)
 }
 
 /// Stack-allocated compression for 3 nonoverlapping nonzero limbs, avoiding
@@ -824,5 +878,37 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sum_nonneg_f64_exact_handles_max_f64_permutations_midpoints_and_overflow() {
+        let a = 5.26997861866169e307;
+        let b = 5.014558995967927e307;
+        let c = 7.69239373399354e307;
+        for perm in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            assert_eq!(sum_nonneg_f64_exact(perm), Some(f64::MAX));
+        }
+
+        // Exact halfway tie broken upward by tiny third limb (`Many` rounding path).
+        let hi = 2.0_f64;
+        let half_ulp = (hi.next_up() - hi) * 0.5;
+        let tiny = half_ulp * 2.0_f64.powi(-60);
+        assert_eq!(
+            sum_nonneg_f64_exact([hi, half_ulp, tiny]),
+            Some(hi.next_up())
+        );
+        assert_eq!(sum_nonneg_f64_exact([hi, half_ulp]), Some(hi));
+
+        // True overflow at f64::MAX + 0.5 ULP returns None.
+        let half_ulp_max = (f64::MAX - f64::MAX.next_down()) * 0.5;
+        assert_eq!(sum_nonneg_f64_exact([f64::MAX, half_ulp_max]), None);
+        assert_eq!(sum_nonneg_f64_exact([1.0e308, 1.0e308]), None);
     }
 }

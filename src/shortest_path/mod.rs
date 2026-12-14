@@ -5,5 +5,5 @@
 
 mod dijkstra;
 
-pub(crate) use dijkstra::DijkstraWorkspace;
+pub(crate) use dijkstra::{DijkstraWorkspace, TwoTerminalSearch};
 pub use dijkstra::{MultiSourceDistances, ShortestPathError, multi_source_distances};
