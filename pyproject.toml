@@ -40,6 +40,7 @@ exclude = [
     "pixi.lock",
     "private/**",
     "benchmarks/**",
+    "docs/**",
     "examples/**",
     "assets/**",
     ".github/**",
