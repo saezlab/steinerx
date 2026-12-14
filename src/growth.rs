@@ -63,25 +63,6 @@ pub(super) struct Cluster {
 }
 
 impl Cluster {
-    pub(super) const fn zeroed() -> Self {
-        Self {
-            edge_parts: PairingHeap::zeroed(),
-            active: false,
-            contains_root: false,
-            heap_built: false,
-            active_start_time: 0.0,
-            active_end_time: 0.0,
-            merged_into: 0,
-            remaining_budget: 0.0,
-            moat: 0.0,
-            skip_up: 0,
-            skip_up_sum: 0.0,
-            merged_along: 0,
-            child_cluster_1: 0,
-            child_cluster_2: 0,
-        }
-    }
-
     pub(super) const fn inactive_zero_prize(heap_built: bool) -> Self {
         Self {
             edge_parts: PairingHeap::new(),

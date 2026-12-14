@@ -21,36 +21,53 @@ use crate::{
     graph::IncidentParts,
 };
 
-#[derive(Clone, Copy, Debug)]
-struct StampedEdgePart {
-    heap_node: usize,
-    epoch: u32,
-    deleted: bool,
+const EDGE_DELETED_BIT: u64 = 1u64 << 63;
+const EDGE_EPOCH_SHIFT: u32 = 32;
+const MAX_EPOCH: u32 = 0x7FFF_FFFF;
+const EDGE_HANDLE_MASK: u64 = 0xFFFF_FFFF;
+const EDGE_HANDLE_NONE: u32 = u32::MAX;
+const SINGLETON_SLOT_MASK: u64 = 0xFFFF_FFFF;
+
+#[inline(always)]
+fn pack_edge_part(epoch: u32, deleted: bool, handle: usize) -> u64 {
+    debug_assert!(epoch <= MAX_EPOCH);
+    let h = if handle == NONE {
+        EDGE_HANDLE_NONE
+    } else {
+        debug_assert!(handle < EDGE_HANDLE_NONE as usize);
+        handle as u32
+    };
+    let del_bit = if deleted { EDGE_DELETED_BIT } else { 0 };
+    del_bit | ((epoch as u64) << EDGE_EPOCH_SHIFT) | (h as u64)
 }
 
-impl StampedEdgePart {
-    const fn zeroed() -> Self {
-        Self {
-            heap_node: 0,
-            epoch: 0,
-            deleted: false,
+#[inline(always)]
+fn edge_part_epoch(raw: u64) -> u32 {
+    ((raw & !EDGE_DELETED_BIT) >> EDGE_EPOCH_SHIFT) as u32
+}
+
+#[inline(always)]
+fn edge_part_is_deleted_raw(raw: u64, epoch: u32) -> bool {
+    (raw & EDGE_DELETED_BIT) != 0 && edge_part_epoch(raw) == epoch
+}
+
+#[inline(always)]
+fn edge_part_handle_raw(raw: u64, epoch: u32) -> usize {
+    if edge_part_epoch(raw) == epoch {
+        let h = (raw & EDGE_HANDLE_MASK) as u32;
+        if h == EDGE_HANDLE_NONE {
+            NONE
+        } else {
+            h as usize
         }
+    } else {
+        NONE
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct StampedCluster {
-    cluster: Cluster,
-    epoch: u32,
-}
-
-impl StampedCluster {
-    const fn zeroed() -> Self {
-        Self {
-            cluster: Cluster::zeroed(),
-            epoch: 0,
-        }
-    }
+#[inline(always)]
+fn pack_singleton_index(epoch: u32, slot: u32) -> u64 {
+    ((epoch as u64) << 32) | (slot as u64)
 }
 
 #[derive(Debug)]
@@ -60,8 +77,14 @@ pub(crate) struct GrowthWorkspace {
     mark_gen: u32,
     necessary_gen_counter: u32,
     heap_arena: PairingHeapArena,
-    edge_parts: Vec<StampedEdgePart>,
-    singletons: Vec<StampedCluster>,
+    /// Packed `u64` per edge part (`[deleted:1 | epoch:31 | heap_handle:32]`),
+    /// allocated via `vec![0u64; ...]` so OS zero-pages stay unfaulted until touched.
+    edge_parts: Vec<u64>,
+    /// Packed `u64` per vertex (`[epoch:32 | singleton_pool_slot:32]`),
+    /// allocated via `vec![0u64; ...]` so untouched singletons stay unfaulted and
+    /// materialized clusters live densely in `singleton_pool`.
+    singleton_index: Vec<u64>,
+    singleton_pool: Vec<Cluster>,
     merged: Vec<Cluster>,
     clusters_deactivation: IndexedMinHeap,
     clusters_next_edge_event: IndexedMinHeap,
@@ -86,14 +109,18 @@ impl GrowthWorkspace {
     pub(crate) fn new(graph: &Graph) -> Self {
         let num_nodes = graph.num_nodes();
         let num_edges = graph.num_edges();
+        // Reserve `2 * num_edges` slots virtually (`Vec::with_capacity` does not
+        // fault untouched pages) so large queries stay on the contiguous primary
+        // slab without hitting `#[cold]` overflow indirection.
         Self {
             num_nodes,
             epoch: 0,
             mark_gen: 0,
             necessary_gen_counter: 0,
             heap_arena: PairingHeapArena::with_capacity(2 * num_edges),
-            edge_parts: vec![StampedEdgePart::zeroed(); 2 * num_edges],
-            singletons: vec![StampedCluster::zeroed(); num_nodes],
+            edge_parts: vec![0u64; 2 * num_edges],
+            singleton_index: vec![0u64; num_nodes],
+            singleton_pool: Vec::new(),
             merged: Vec::new(),
             clusters_deactivation: IndexedMinHeap::with_capacities(0, num_nodes),
             clusters_next_edge_event: IndexedMinHeap::with_capacities(0, num_nodes),
@@ -117,7 +144,7 @@ impl GrowthWorkspace {
 
     #[cfg(test)]
     pub(crate) fn force_generation_near_wrap(&mut self) {
-        self.epoch = u32::MAX - 1;
+        self.epoch = MAX_EPOCH - 1;
         self.mark_gen = u32::MAX - 1;
         self.necessary_gen_counter = u32::MAX - 1;
     }
@@ -126,6 +153,7 @@ impl GrowthWorkspace {
         self.heap_arena.clear();
         self.clusters_deactivation.clear();
         self.clusters_next_edge_event.clear();
+        self.singleton_pool.clear();
         self.merged.clear();
         self.sparse_prizes.clear();
         self.active_singletons.clear();
@@ -139,13 +167,9 @@ impl GrowthWorkspace {
         self.candidate_edge_inactive_merge.clear();
         self.merged_necessary.clear();
 
-        if self.epoch == u32::MAX {
-            for slot in &mut self.edge_parts {
-                slot.epoch = 0;
-            }
-            for slot in &mut self.singletons {
-                slot.epoch = 0;
-            }
+        if self.epoch == MAX_EPOCH {
+            self.edge_parts.fill(0);
+            self.singleton_index.fill(0);
             self.prize_gen.fill(0);
             self.epoch = 1;
         } else {
@@ -177,48 +201,57 @@ impl GrowthWorkspace {
 
     #[inline]
     fn edge_part_is_deleted(&self, part: usize) -> bool {
-        let ep = self.edge_parts[part];
-        ep.epoch == self.epoch && ep.deleted
+        edge_part_is_deleted_raw(self.edge_parts[part], self.epoch)
     }
 
     #[inline]
     fn edge_part_heap_node(&self, part: usize) -> usize {
-        let ep = self.edge_parts[part];
-        if ep.epoch == self.epoch {
-            ep.heap_node
-        } else {
-            NONE
-        }
+        edge_part_handle_raw(self.edge_parts[part], self.epoch)
     }
 
     #[inline]
     fn set_edge_part(&mut self, part: usize, deleted: bool, heap_node: usize) {
-        self.edge_parts[part] = StampedEdgePart {
-            heap_node,
-            epoch: self.epoch,
-            deleted,
-        };
+        self.edge_parts[part] = pack_edge_part(self.epoch, deleted, heap_node);
     }
 
     #[inline]
     fn mark_edge_part_deleted(&mut self, part: usize) {
-        let ep = &mut self.edge_parts[part];
-        if ep.epoch == self.epoch {
-            ep.deleted = true;
+        let raw = self.edge_parts[part];
+        if edge_part_epoch(raw) == self.epoch {
+            self.edge_parts[part] = raw | EDGE_DELETED_BIT;
         } else {
-            *ep = StampedEdgePart {
-                heap_node: NONE,
-                epoch: self.epoch,
-                deleted: true,
-            };
+            self.edge_parts[part] = pack_edge_part(self.epoch, true, NONE);
+        }
+    }
+
+    #[inline(always)]
+    fn singleton_slot(&self, node: usize) -> Option<usize> {
+        let raw = self.singleton_index[node];
+        if (raw >> 32) as u32 == self.epoch {
+            Some((raw & SINGLETON_SLOT_MASK) as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_singleton(&mut self, node: usize, cluster: Cluster) {
+        let raw = self.singleton_index[node];
+        if (raw >> 32) as u32 == self.epoch {
+            self.singleton_pool[(raw & SINGLETON_SLOT_MASK) as usize] = cluster;
+        } else {
+            let slot = self.singleton_pool.len();
+            assert!(slot < u32::MAX as usize, "singleton pool exceeds u32::MAX");
+            self.singleton_pool.push(cluster);
+            self.singleton_index[node] = pack_singleton_index(self.epoch, slot as u32);
         }
     }
 
     #[inline]
     fn cluster_is_active(&self, cluster_index: usize) -> bool {
         if cluster_index < self.num_nodes {
-            let s = &self.singletons[cluster_index];
-            s.epoch == self.epoch && s.cluster.active
+            self.singleton_slot(cluster_index)
+                .is_some_and(|slot| self.singleton_pool[slot].active)
         } else {
             self.merged[cluster_index - self.num_nodes].active
         }
@@ -227,8 +260,8 @@ impl GrowthWorkspace {
     #[inline]
     fn cluster_contains_root(&self, cluster_index: usize) -> bool {
         if cluster_index < self.num_nodes {
-            let s = &self.singletons[cluster_index];
-            s.epoch == self.epoch && s.cluster.contains_root
+            self.singleton_slot(cluster_index)
+                .is_some_and(|slot| self.singleton_pool[slot].contains_root)
         } else {
             self.merged[cluster_index - self.num_nodes].contains_root
         }
@@ -237,8 +270,8 @@ impl GrowthWorkspace {
     #[inline]
     fn cluster_heap_built(&self, cluster_index: usize) -> bool {
         if cluster_index < self.num_nodes {
-            let s = &self.singletons[cluster_index];
-            s.epoch == self.epoch && s.cluster.heap_built
+            self.singleton_slot(cluster_index)
+                .is_some_and(|slot| self.singleton_pool[slot].heap_built)
         } else {
             true
         }
@@ -247,12 +280,8 @@ impl GrowthWorkspace {
     #[inline]
     fn cluster_merged_into(&self, cluster_index: usize) -> usize {
         if cluster_index < self.num_nodes {
-            let s = &self.singletons[cluster_index];
-            if s.epoch == self.epoch {
-                s.cluster.merged_into
-            } else {
-                NONE
-            }
+            self.singleton_slot(cluster_index)
+                .map_or(NONE, |slot| self.singleton_pool[slot].merged_into)
         } else {
             self.merged[cluster_index - self.num_nodes].merged_into
         }
@@ -261,8 +290,9 @@ impl GrowthWorkspace {
     #[inline]
     fn cluster_ref(&self, cluster_index: usize) -> &Cluster {
         if cluster_index < self.num_nodes {
-            debug_assert_eq!(self.singletons[cluster_index].epoch, self.epoch);
-            &self.singletons[cluster_index].cluster
+            let raw = self.singleton_index[cluster_index];
+            debug_assert_eq!((raw >> 32) as u32, self.epoch);
+            &self.singleton_pool[(raw & SINGLETON_SLOT_MASK) as usize]
         } else {
             &self.merged[cluster_index - self.num_nodes]
         }
@@ -271,8 +301,9 @@ impl GrowthWorkspace {
     #[inline]
     fn cluster_mut_stamped(&mut self, cluster_index: usize) -> &mut Cluster {
         if cluster_index < self.num_nodes {
-            debug_assert_eq!(self.singletons[cluster_index].epoch, self.epoch);
-            &mut self.singletons[cluster_index].cluster
+            let raw = self.singleton_index[cluster_index];
+            debug_assert_eq!((raw >> 32) as u32, self.epoch);
+            &mut self.singleton_pool[(raw & SINGLETON_SLOT_MASK) as usize]
         } else {
             &mut self.merged[cluster_index - self.num_nodes]
         }
@@ -280,12 +311,18 @@ impl GrowthWorkspace {
 
     #[inline]
     fn ensure_singleton_stamped(&mut self, node: usize) -> &mut Cluster {
-        let s = &mut self.singletons[node];
-        if s.epoch != self.epoch {
-            s.epoch = self.epoch;
-            s.cluster = Cluster::inactive_zero_prize(false);
-        }
-        &mut s.cluster
+        let raw = self.singleton_index[node];
+        let slot = if (raw >> 32) as u32 == self.epoch {
+            (raw & SINGLETON_SLOT_MASK) as usize
+        } else {
+            let s = self.singleton_pool.len();
+            assert!(s < u32::MAX as usize, "singleton pool exceeds u32::MAX");
+            self.singleton_pool
+                .push(Cluster::inactive_zero_prize(false));
+            self.singleton_index[node] = pack_singleton_index(self.epoch, s as u32);
+            s
+        };
+        &mut self.singleton_pool[slot]
     }
 
     fn validate_constraint(num_nodes: usize, constraint: Constraint) -> Result<(), ProblemError> {
@@ -466,9 +503,9 @@ impl GrowthWorkspace {
 
         let epoch = self.epoch;
         if let Some(root) = required_node {
-            self.singletons[root] = StampedCluster {
-                epoch,
-                cluster: Cluster {
+            self.set_singleton(
+                root,
+                Cluster {
                     edge_parts: PairingHeap::new(),
                     active: false,
                     contains_root: true,
@@ -484,7 +521,7 @@ impl GrowthWorkspace {
                     child_cluster_1: NONE,
                     child_cluster_2: NONE,
                 },
-            };
+            );
         }
 
         for i in 0..self.sparse_prizes.len() {
@@ -492,9 +529,9 @@ impl GrowthWorkspace {
             if required_node == Some(node) {
                 continue;
             }
-            self.singletons[node] = StampedCluster {
-                epoch,
-                cluster: Cluster {
+            self.set_singleton(
+                node,
+                Cluster {
                     edge_parts: PairingHeap::new(),
                     active: true,
                     contains_root: false,
@@ -510,7 +547,7 @@ impl GrowthWorkspace {
                     child_cluster_1: NONE,
                     child_cluster_2: NONE,
                 },
-            };
+            );
             self.active_singletons.push(node);
         }
 
@@ -525,7 +562,7 @@ impl GrowthWorkspace {
                     let mut v = num_nodes;
                     while need > 0 && v > 0 {
                         v -= 1;
-                        if self.singletons[v].epoch != epoch {
+                        if self.singleton_slot(v).is_none() {
                             self.active_singletons.push(v);
                             need -= 1;
                         }
@@ -544,8 +581,8 @@ impl GrowthWorkspace {
 
         for i in 0..self.active_singletons.len() {
             let node = self.active_singletons[i];
-            self.clusters_deactivation
-                .insert(self.singletons[node].cluster.remaining_budget, node);
+            let budget = self.cluster_ref(node).remaining_budget;
+            self.clusters_deactivation.insert(budget, node);
         }
 
         let incident_parts: Option<&IncidentParts> = if use_lazy {
@@ -563,13 +600,9 @@ impl GrowthWorkspace {
                         cost
                     };
                     let handle = heap.insert(&mut self.heap_arena, val, part);
-                    self.edge_parts[part] = StampedEdgePart {
-                        heap_node: handle,
-                        epoch,
-                        deleted: false,
-                    };
+                    self.edge_parts[part] = pack_edge_part(epoch, false, handle);
                 });
-                self.singletons[node].cluster.edge_parts = heap;
+                self.cluster_mut_stamped(node).edge_parts = heap;
                 if let Some((val, part)) = heap.get_min(&self.heap_arena) {
                     if !val.is_finite() {
                         return Err(GrowthError::NonFiniteEventTime {
@@ -582,18 +615,21 @@ impl GrowthWorkspace {
             }
             Some(csr)
         } else {
-            for slot in &mut self.singletons {
-                if slot.epoch != epoch {
-                    slot.epoch = epoch;
-                    slot.cluster = Cluster::inactive_zero_prize(true);
+            self.singleton_pool
+                .reserve(num_nodes.saturating_sub(self.singleton_pool.len()));
+            for v in 0..num_nodes {
+                if self.singleton_slot(v).is_none() {
+                    self.set_singleton(v, Cluster::inactive_zero_prize(true));
                 }
             }
             for (edge_index, (&[u, v], &cost)) in endpoints.iter().zip(costs).enumerate() {
                 if u == v {
                     continue;
                 }
-                let u_active = self.singletons[u].cluster.active;
-                let v_active = self.singletons[v].cluster.active;
+                let u_slot = (self.singleton_index[u] & SINGLETON_SLOT_MASK) as usize;
+                let v_slot = (self.singleton_index[v] & SINGLETON_SLOT_MASK) as usize;
+                let u_active = self.singleton_pool[u_slot].active;
+                let v_active = self.singleton_pool[v_slot].active;
                 let (u_val, v_val) = if u_active && v_active {
                     let half = cost / 2.0;
                     (half, half)
@@ -607,19 +643,19 @@ impl GrowthWorkspace {
 
                 let u_part = 2 * edge_index;
                 let v_part = u_part + 1;
-                let u_handle = if self.singletons[u].cluster.contains_root {
+                let u_handle = if self.singleton_pool[u_slot].contains_root {
                     NONE
                 } else {
-                    self.singletons[u].cluster.edge_parts.insert(
+                    self.singleton_pool[u_slot].edge_parts.insert(
                         &mut self.heap_arena,
                         u_val,
                         u_part,
                     )
                 };
-                let v_handle = if self.singletons[v].cluster.contains_root {
+                let v_handle = if self.singleton_pool[v_slot].contains_root {
                     NONE
                 } else {
-                    self.singletons[v].cluster.edge_parts.insert(
+                    self.singleton_pool[v_slot].edge_parts.insert(
                         &mut self.heap_arena,
                         v_val,
                         v_part,
@@ -630,10 +666,8 @@ impl GrowthWorkspace {
             }
             for i in 0..self.active_singletons.len() {
                 let node = self.active_singletons[i];
-                if let Some((val, part)) = self.singletons[node]
-                    .cluster
-                    .edge_parts
-                    .get_min(&self.heap_arena)
+                if let Some((val, part)) =
+                    self.cluster_ref(node).edge_parts.get_min(&self.heap_arena)
                 {
                     if !val.is_finite() {
                         return Err(GrowthError::NonFiniteEventTime {
@@ -790,7 +824,7 @@ impl GrowthWorkspace {
                                     self.cluster_ref(other_cluster_index).active_end_time;
                                 let edge_parts = &self.edge_parts;
                                 other_heap.clean_min(&mut self.heap_arena, |p| {
-                                    !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
+                                    !edge_part_is_deleted_raw(edge_parts[p], epoch)
                                 });
                                 let edge_event_update_time = current_time - other_end;
                                 if !edge_event_update_time.is_finite() {
@@ -802,7 +836,7 @@ impl GrowthWorkspace {
                                     .add_to_heap(&mut self.heap_arena, edge_event_update_time);
                                 if other_heap
                                     .clean_min(&mut self.heap_arena, |p| {
-                                        !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
+                                        !edge_part_is_deleted_raw(edge_parts[p], epoch)
                                     })
                                     .is_some_and(|(val, _)| !val.is_finite())
                                 {
@@ -861,7 +895,7 @@ impl GrowthWorkspace {
                         self.cluster_mut_stamped(other_cluster_index).edge_parts = other_heap;
                         let edge_parts = &self.edge_parts;
                         merged.clean_min(&mut self.heap_arena, |p| {
-                            !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
+                            !edge_part_is_deleted_raw(edge_parts[p], epoch)
                         });
                         merged
                     };
@@ -896,7 +930,7 @@ impl GrowthWorkspace {
                         let mut heap = self.merged[new_cluster_index - num_nodes].edge_parts;
                         let edge_parts = &self.edge_parts;
                         let min_entry = heap.clean_min(&mut self.heap_arena, |p| {
-                            !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
+                            !edge_part_is_deleted_raw(edge_parts[p], epoch)
                         });
                         self.merged[new_cluster_index - num_nodes].edge_parts = heap;
                         if let Some((min_val, min_part)) = min_entry {
@@ -1040,7 +1074,7 @@ impl GrowthWorkspace {
         self.set_edge_part(edge_part_index, false, handle);
         let edge_parts = &self.edge_parts;
         let min_entry = heap.clean_min(&mut self.heap_arena, |p| {
-            !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
+            !edge_part_is_deleted_raw(edge_parts[p], epoch)
         });
         self.cluster_mut_stamped(cluster_index).edge_parts = heap;
         if let Some((min_val, min_part)) = min_entry {
@@ -1066,7 +1100,7 @@ impl GrowthWorkspace {
             .expect("cluster in clusters_next_edge_event must have a non-empty pairing heap");
         let edge_parts = &self.edge_parts;
         let next_min = heap.clean_min(&mut self.heap_arena, |p| {
-            !(edge_parts[p].epoch == epoch && edge_parts[p].deleted)
+            !edge_part_is_deleted_raw(edge_parts[p], epoch)
         });
         self.cluster_mut_stamped(cluster_index).edge_parts = heap;
         if let Some((next_val, next_part)) = next_min {
@@ -1094,19 +1128,14 @@ impl GrowthWorkspace {
 
         let mut heap = PairingHeap::new();
         incident_parts.for_each_part(node, |part| {
-            let ep = self.edge_parts[part];
-            if !(ep.epoch == epoch && ep.deleted) {
+            if !edge_part_is_deleted_raw(self.edge_parts[part], epoch) {
                 let handle = heap.insert(&mut self.heap_arena, current_time, part);
-                self.edge_parts[part] = StampedEdgePart {
-                    heap_node: handle,
-                    epoch,
-                    deleted: false,
-                };
+                self.edge_parts[part] = pack_edge_part(epoch, false, handle);
             }
         });
         let mut cluster = Cluster::inactive_zero_prize(true);
         cluster.edge_parts = heap;
-        self.singletons[node] = StampedCluster { cluster, epoch };
+        self.set_singleton(node, cluster);
     }
 
     fn get_sum_on_edge_part(
@@ -1116,7 +1145,7 @@ impl GrowthWorkspace {
         current_time: f64,
     ) -> (f64, f64, usize) {
         let mut cur_cluster = endpoints[edge_part_index / 2][edge_part_index & 1];
-        if cur_cluster < self.num_nodes && self.singletons[cur_cluster].epoch != self.epoch {
+        if cur_cluster < self.num_nodes && self.singleton_slot(cur_cluster).is_none() {
             return (0.0, 0.0, cur_cluster);
         }
 

@@ -4,7 +4,7 @@
 //! large sparse workspaces stay zero-initialized (`calloc`) without faulting
 //! untouched pages and reset in O(|heap|) via [`IndexedMinHeap::clear`].
 
-const ABSENT: usize = 0;
+const ABSENT: u32 = 0;
 
 #[inline]
 fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
@@ -22,7 +22,7 @@ fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
 #[derive(Debug)]
 pub(crate) struct IndexedMinHeap {
     heap: Vec<(f64, usize)>,
-    positions: Vec<usize>,
+    positions: Vec<u32>,
 }
 
 impl IndexedMinHeap {
@@ -86,8 +86,12 @@ impl IndexedMinHeap {
         }
         debug_assert_eq!(self.positions[id], ABSENT, "id {id} already in heap");
         let idx = self.heap.len();
+        assert!(
+            idx < u32::MAX as usize,
+            "indexed heap capacity exceeds u32::MAX - 1"
+        );
         self.heap.push((value, id));
-        self.positions[id] = idx + 1;
+        self.positions[id] = (idx + 1) as u32;
         self.sift_up(idx);
     }
 
@@ -96,7 +100,7 @@ impl IndexedMinHeap {
         debug_assert!(!new_value.is_nan());
         let pos = self.positions[id];
         debug_assert_ne!(pos, ABSENT, "id {id} not in heap");
-        let idx = pos - 1;
+        let idx = (pos - 1) as usize;
         debug_assert!(
             new_value <= self.heap[idx].0,
             "decrease_key increased key for id {id}"
@@ -114,13 +118,13 @@ impl IndexedMinHeap {
     pub(crate) fn delete(&mut self, id: usize) {
         let pos = self.positions[id];
         debug_assert_ne!(pos, ABSENT, "id {id} not in heap");
-        let idx = pos - 1;
+        let idx = (pos - 1) as usize;
         self.positions[id] = ABSENT;
         let last_idx = self.heap.len() - 1;
         let last = self.heap.pop().unwrap();
         if idx < last_idx {
             self.heap[idx] = last;
-            self.positions[last.1] = idx + 1;
+            self.positions[last.1] = (idx + 1) as u32;
             if self.sift_up(idx) == idx {
                 self.sift_down(idx);
             }
@@ -134,14 +138,14 @@ impl IndexedMinHeap {
             let parent_entry = self.heap[parent];
             if entry_less(entry, parent_entry) {
                 self.heap[idx] = parent_entry;
-                self.positions[parent_entry.1] = idx + 1;
+                self.positions[parent_entry.1] = (idx + 1) as u32;
                 idx = parent;
             } else {
                 break;
             }
         }
         self.heap[idx] = entry;
-        self.positions[entry.1] = idx + 1;
+        self.positions[entry.1] = (idx + 1) as u32;
         idx
     }
 
@@ -162,14 +166,14 @@ impl IndexedMinHeap {
             let child_entry = self.heap[best_child];
             if entry_less(child_entry, entry) {
                 self.heap[idx] = child_entry;
-                self.positions[child_entry.1] = idx + 1;
+                self.positions[child_entry.1] = (idx + 1) as u32;
                 idx = best_child;
             } else {
                 break;
             }
         }
         self.heap[idx] = entry;
-        self.positions[entry.1] = idx + 1;
+        self.positions[entry.1] = (idx + 1) as u32;
     }
 }
 
@@ -218,9 +222,6 @@ mod tests {
         while let Some(item) = heap.pop_min() {
             out.push(item);
         }
-        assert_eq!(
-            out,
-            vec![(1.0, 0), (3.0, 5), (4.0, 6), (5.0, 1), (11.0, 4)]
-        );
+        assert_eq!(out, vec![(1.0, 0), (3.0, 5), (4.0, 6), (5.0, 1), (11.0, 4)]);
     }
 }

@@ -7,8 +7,9 @@
 //! free-list so stale-node bursts never trigger multi-MiB `Vec` reallocations.
 
 pub(crate) const NONE: usize = usize::MAX;
+const NONE_U32: u32 = u32::MAX;
 
-// 4,096 nodes * 40 bytes = 160 KiB per overflow chunk: well below multi-MiB
+// 4,096 nodes * 32 bytes = 128 KiB per overflow chunk: well below multi-MiB
 // allocator large-cache thresholds so pathological stale bursts never cause
 // multi-MiB `Vec::realloc` churn across repeated solves.
 const OVERFLOW_SHIFT: usize = 12;
@@ -17,11 +18,20 @@ const OVERFLOW_MASK: usize = OVERFLOW_LEN - 1;
 
 #[derive(Clone, Copy, Debug)]
 struct HeapNode {
-    sibling: usize,
-    child: usize,
     value: f64,
     child_offset: f64,
-    payload: usize,
+    sibling: u32,
+    child: u32,
+    payload: u32,
+}
+
+#[inline]
+fn handle_to_u32(handle: usize) -> u32 {
+    assert!(
+        handle < NONE_U32 as usize,
+        "pairing heap handle {handle} exceeds u32::MAX - 1"
+    );
+    handle as u32
 }
 
 /// Shared arena holding all pairing-heap nodes and scratch storage for a solve.
@@ -30,8 +40,8 @@ pub(crate) struct PairingHeapArena {
     primary: Vec<HeapNode>,
     primary_cap: usize,
     overflow: Vec<Vec<HeapNode>>,
-    free_head: usize,
-    scratch: Vec<usize>,
+    free_head: u32,
+    scratch: Vec<u32>,
 }
 
 impl PairingHeapArena {
@@ -41,11 +51,15 @@ impl PairingHeapArena {
         } else {
             capacity.saturating_add((capacity / 8).max(64))
         };
+        assert!(
+            primary_cap < NONE_U32 as usize,
+            "pairing heap primary capacity {primary_cap} exceeds u32::MAX - 1"
+        );
         Self {
             primary: Vec::with_capacity(primary_cap),
             primary_cap,
             overflow: Vec::new(),
-            free_head: NONE,
+            free_head: NONE_U32,
             scratch: Vec::new(),
         }
     }
@@ -53,7 +67,7 @@ impl PairingHeapArena {
     pub(crate) fn clear(&mut self) {
         self.primary.clear();
         self.overflow.clear();
-        self.free_head = NONE;
+        self.free_head = NONE_U32;
         self.scratch.clear();
     }
 
@@ -74,25 +88,27 @@ impl PairingHeapArena {
     }
 
     #[inline(always)]
-    fn node(&self, handle: usize) -> &HeapNode {
-        match self.primary.get(handle) {
+    fn node(&self, handle: u32) -> &HeapNode {
+        let h = handle as usize;
+        match self.primary.get(h) {
             Some(node) => node,
-            None => self.overflow_node(handle),
+            None => self.overflow_node(h),
         }
     }
 
     #[inline(always)]
-    fn node_mut(&mut self, handle: usize) -> &mut HeapNode {
-        if handle < self.primary.len() {
-            &mut self.primary[handle]
+    fn node_mut(&mut self, handle: u32) -> &mut HeapNode {
+        let h = handle as usize;
+        if h < self.primary.len() {
+            &mut self.primary[h]
         } else {
-            self.overflow_node_mut(handle)
+            self.overflow_node_mut(h)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_overflow(&mut self, node: HeapNode) -> usize {
+    fn alloc_overflow(&mut self, node: HeapNode) -> u32 {
         debug_assert_eq!(self.primary.len(), self.primary_cap);
         if self.overflow.last().is_none_or(|c| c.len() == OVERFLOW_LEN) {
             self.overflow.push(Vec::with_capacity(OVERFLOW_LEN));
@@ -101,18 +117,20 @@ impl PairingHeapArena {
         let chunk = &mut self.overflow[chunk_idx];
         let offset = chunk.len();
         chunk.push(node);
-        self.primary_cap + ((chunk_idx << OVERFLOW_SHIFT) | offset)
+        let handle = self.primary_cap + ((chunk_idx << OVERFLOW_SHIFT) | offset);
+        handle_to_u32(handle)
     }
 
-    fn alloc(&mut self, value: f64, payload: usize) -> usize {
+    fn alloc(&mut self, value: f64, payload: usize) -> u32 {
+        let payload_u32 = handle_to_u32(payload);
         let node = HeapNode {
-            sibling: NONE,
-            child: NONE,
             value,
             child_offset: 0.0,
-            payload,
+            sibling: NONE_U32,
+            child: NONE_U32,
+            payload: payload_u32,
         };
-        if self.free_head != NONE {
+        if self.free_head != NONE_U32 {
             let handle = self.free_head;
             let slot = self.node_mut(handle);
             let next = slot.sibling;
@@ -120,7 +138,7 @@ impl PairingHeapArena {
             self.free_head = next;
             handle
         } else if self.primary.len() < self.primary_cap {
-            let handle = self.primary.len();
+            let handle = self.primary.len() as u32;
             self.primary.push(node);
             handle
         } else {
@@ -129,26 +147,26 @@ impl PairingHeapArena {
     }
 
     #[inline]
-    fn free(&mut self, handle: usize) {
+    fn free(&mut self, handle: u32) {
         let next = self.free_head;
         let slot = self.node_mut(handle);
         slot.sibling = next;
-        slot.payload = NONE;
+        slot.payload = NONE_U32;
         self.free_head = handle;
     }
 
     #[inline]
     pub(crate) fn mark_stale(&mut self, handle: usize) {
         if handle != NONE {
-            self.node_mut(handle).payload = NONE;
+            self.node_mut(handle as u32).payload = NONE_U32;
         }
     }
 
-    fn link(&mut self, a: usize, b: usize) -> usize {
-        if a == NONE {
+    fn link(&mut self, a: u32, b: u32) -> u32 {
+        if a == NONE_U32 {
             return b;
         }
-        if b == NONE {
+        if b == NONE_U32 {
             return a;
         }
         let (smaller, larger) = if self.node(a).value < self.node(b).value {
@@ -173,33 +191,32 @@ impl PairingHeapArena {
 /// A meldable min-heap handle referencing nodes inside a [`PairingHeapArena`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PairingHeap {
-    root: usize,
+    root: u32,
 }
 
 impl PairingHeap {
     pub(crate) const fn new() -> Self {
-        Self { root: NONE }
-    }
-
-    /// All-zero sentinel used only inside uninitialized `calloc` workspace slots
-    /// guarded by a generation stamp (never read while unstamped).
-    pub(crate) const fn zeroed() -> Self {
-        Self { root: 0 }
+        Self { root: NONE_U32 }
     }
 
     #[allow(dead_code)]
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
-        self.root == NONE
+        self.root == NONE_U32
     }
 
     #[inline]
     pub(crate) fn get_min(&self, arena: &PairingHeapArena) -> Option<(f64, usize)> {
-        if self.root == NONE {
+        if self.root == NONE_U32 {
             None
         } else {
             let node = arena.node(self.root);
-            Some((node.value, node.payload))
+            let payload = if node.payload == NONE_U32 {
+                NONE
+            } else {
+                node.payload as usize
+            };
+            Some((node.value, payload))
         }
     }
 
@@ -211,12 +228,12 @@ impl PairingHeap {
     ) -> usize {
         let handle = arena.alloc(value, payload);
         self.root = arena.link(self.root, handle);
-        handle
+        handle as usize
     }
 
     #[inline]
     pub(crate) fn add_to_heap(&mut self, arena: &mut PairingHeapArena, delta: f64) {
-        if self.root != NONE {
+        if self.root != NONE_U32 {
             let node = arena.node_mut(self.root);
             node.value += delta;
             node.child_offset += delta;
@@ -244,21 +261,26 @@ impl PairingHeap {
     }
 
     pub(crate) fn delete_min(&mut self, arena: &mut PairingHeapArena) -> Option<(f64, usize)> {
-        if self.root == NONE {
+        if self.root == NONE_U32 {
             return None;
         }
         let result = self.root;
-        let (result_value, result_payload, result_offset, mut cur_child) = {
+        let (result_value, result_payload_u32, result_offset, mut cur_child) = {
             let root = arena.node(result);
             (root.value, root.payload, root.child_offset, root.child)
         };
+        let result_payload = if result_payload_u32 == NONE_U32 {
+            NONE
+        } else {
+            result_payload_u32 as usize
+        };
 
         arena.scratch.clear();
-        while cur_child != NONE {
+        while cur_child != NONE_U32 {
             arena.scratch.push(cur_child);
             let child = arena.node_mut(cur_child);
             let next_child = child.sibling;
-            child.sibling = NONE;
+            child.sibling = NONE_U32;
             child.value += result_offset;
             child.child_offset += result_offset;
             cur_child = next_child;
@@ -290,7 +312,7 @@ impl PairingHeap {
             }
             self.root = new_root;
         } else {
-            self.root = NONE;
+            self.root = NONE_U32;
         }
 
         arena.free(result);
@@ -303,8 +325,8 @@ impl PairingHeap {
         b: &mut PairingHeap,
     ) -> PairingHeap {
         let root = arena.link(a.root, b.root);
-        a.root = NONE;
-        b.root = NONE;
+        a.root = NONE_U32;
+        b.root = NONE_U32;
         PairingHeap { root }
     }
 }
