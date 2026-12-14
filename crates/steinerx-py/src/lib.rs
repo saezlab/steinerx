@@ -1,7 +1,7 @@
 //! PyO3 + `rust-numpy` extension module (`steinerx._core`).
 //!
-//! Configured with PyO3 0.23 (`abi3-py39`) and `rust-numpy` 0.23 to target the
-//! Python 3.9+ limited API and NumPy 1.24+ / 2.x. All native solver work runs
+//! Configured with PyO3 0.23 (`abi3-py311`) and `rust-numpy` 0.23 to target the
+//! Python 3.11+ limited API and NumPy 1.26+ / 2.x. All native solver work runs
 //! inside `Python::allow_threads` so the GIL is released during computation.
 
 use std::sync::{Arc, Mutex};

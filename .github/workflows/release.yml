@@ -138,11 +138,11 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: dist-wheel-ubuntu-latest-x86_64
-            python: "3.9"
-            numpy: "numpy>=1.24,<2"
+            python: "3.11"
+            numpy: "numpy>=1.26,<2"
           - os: ubuntu-latest
             artifact: dist-wheel-ubuntu-latest-x86_64
-            python: "3.13"
+            python: "3.14"
             numpy: "numpy>=2.0"
           - os: ubuntu-24.04-arm
             artifact: dist-wheel-ubuntu-24.04-arm-aarch64
@@ -154,15 +154,19 @@ jobs:
             numpy: "numpy>=2.0"
           - os: macos-15
             artifact: dist-wheel-macos-15-aarch64
-            python: "3.9"
-            numpy: "numpy>=1.24,<2"
+            python: "3.11"
+            numpy: "numpy>=1.26,<2"
           - os: macos-15
             artifact: dist-wheel-macos-15-aarch64
-            python: "3.13"
+            python: "3.14"
             numpy: "numpy>=2.0"
           - os: windows-latest
             artifact: dist-wheel-windows-latest-x64
             python: "3.12"
+            numpy: "numpy>=2.0"
+          - os: windows-latest
+            artifact: dist-wheel-windows-latest-x64
+            python: "3.14"
             numpy: "numpy>=2.0"
     steps:
       - uses: actions/checkout@v4

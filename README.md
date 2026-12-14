@@ -2,9 +2,9 @@
 
 Fast Steiner tree, prize-collecting Steiner tree/forest, and multi-source shortest-path routines for Python, implemented in Rust.
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-DEA584?logo=rust&logoColor=white)](Cargo.toml)
-[![NumPy 1.24+ | 2.x](https://img.shields.io/badge/numpy-1.24%2B%20%7C%202.x-013243?logo=numpy&logoColor=white)](pyproject.toml)
+[![NumPy 1.26+ | 2.x](https://img.shields.io/badge/numpy-1.26%2B%20%7C%202.x-013243?logo=numpy&logoColor=white)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ![SteinerX selects six edges through four unprized nodes to connect prizes 6, 7 and 5. Omitting prize 1 brings the total cost to 7.](assets/prize-collecting-tree.svg)
@@ -34,7 +34,7 @@ Developed at EMBL-EBI as part of the [Open Targets](https://www.opentargets.org/
 pip install steinerx
 ```
 
-Prebuilt `abi3` wheels are provided for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x64`) targeting Python 3.9+ and NumPy 1.24+ / 2.x.
+Prebuilt `abi3` wheels are provided for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x64`) targeting Python 3.11+ and NumPy 1.26+ / 2.x.
 
 To install the latest development version from source (requires **Rust 1.88+**):
 
@@ -241,7 +241,7 @@ Measured on Apple M5 via [`benchmarks/bench_mehlhorn.py`](benchmarks/bench_mehlh
 | Graph & workspace reuse | Immutable `Graph` + reusable `Solver` | Rebuilt per call |
 | Parallel batch execution | Built-in `BatchSolver` (GIL-released) | Manual in Python |
 | Peak RSS at 65k nodes | 36–47 MB (-39% to -42%) | 63–81 MB (baseline) |
-| Python & NumPy support | Python 3.9+, NumPy 1.24+ & 2.x | Legacy C++ extension |
+| Python & NumPy support | Python 3.11+, NumPy 1.26+ & 2.x | Legacy C++ extension |
 
 See [benchmarks/README.md](benchmarks/README.md) for full tables, large-sparse (`262k`-node) sweeps, correctness checks, and reproduction scripts.
 
@@ -289,7 +289,7 @@ pixi run clippy         # cargo clippy lints
 pixi run build-wheel    # Build release wheel with maturin
 ```
 
-Without Pixi (requires Rust 1.88+, Python 3.9+, `maturin`, `numpy`, `pytest`, and `networkx` for NetworkX tests):
+Without Pixi (requires Rust 1.88+, Python 3.11+, `maturin`, `numpy`, `pytest`, and `networkx` for NetworkX tests):
 
 ```bash
 cargo test -p steinerx --lib
