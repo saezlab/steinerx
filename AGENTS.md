@@ -18,6 +18,22 @@ For API changes, check Rust re-exports in `src/lib.rs`, Python `__all__`, caller
 tests and README examples. For intentional replacements, remove the superseded
 interface and migrate callers together.
 
+## README & documentation style
+
+Keep [README.md](README.md) written for human users, not as a technical report,
+audit log, or formal specification:
+
+- Focus on what the library does, why it is useful, clear runnable examples, and
+  plain-language performance summaries.
+- Do **not** add low-level numerical contracts (IEEE-754 rounding rules, ULP or
+  cutoff edge cases, tie-breaking minutiae), internal data-structure jargon
+  (generation stamps, scratch buffer layouts), or compiler/packaging trivia
+  (`#[non_exhaustive]`, internal feature gates, error enum inventories) to
+  `README.md`.
+- Put exact edge-case contracts and error specifications in Rustdoc and Python
+  docstrings, and put benchmark methodology and parity tolerances in
+  [benchmarks/README.md](benchmarks/README.md).
+
 ## Focused checks
 
 - **Rust** — Start with a test filter, e.g. `pixi run test-rust shortest_path`. Drop the filter for the full core suite. Keep the core dependency-free so `pixi run test-rust-core` can run directly with rustc without resolving PyO3.
