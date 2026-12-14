@@ -6,7 +6,7 @@
 //! Achieves a $2(1 - 1/|T|)$-approximation for undirected graphs with
 //! nonnegative edge weights:
 //! 1. Single-pass multi-source Voronoi Dijkstra from the $k = |T|$ terminals
-//!    using [`crate::collections::IndexedMinHeap`], discovering settled-to-settled
+//!    using [`crate::shortest_path::DijkstraWorkspace`], discovering settled-to-settled
 //!    cross-Voronoi boundary edges incrementally as vertices settle (eliminating
 //!    any secondary full-graph boundary scan).
 //! 2. Online Kruskal MST over the $k$ terminals: before settling each vertex at
@@ -32,12 +32,11 @@
 
 use std::{cmp::Ordering, collections::BinaryHeap, fmt, sync::Arc};
 
-#[cfg(test)]
-use crate::shortest_path::ShortestPathError;
+use crate::shortest_path::{ShortestPathError, validate_dijkstra_capacity};
 use crate::{
     Forest, Graph, Solution,
-    forest::sum_nonneg_f64_exact,
-    shortest_path::{DijkstraWorkspace, TwoTerminalSearch, VoronoiEarlyObserver},
+    forest::{sum_nonneg_f64_exact, uf_merge, uf_root},
+    shortest_path::{DijkstraWorkspace, Dist, TwoTerminalSearch, VoronoiEarlyObserver},
     storage::{EpochArray, EpochSet},
 };
 
@@ -48,7 +47,7 @@ const SMALL_K_DEDUP_LIMIT: usize = 256;
 /// Min-heap entry for incremental Kruskal over discovered Voronoi bridges.
 #[derive(Clone, Copy, Debug)]
 struct BridgeEntry {
-    weight: f64,
+    weight: Dist,
     edge_index: usize,
     lu: usize,
     lv: usize,
@@ -57,7 +56,8 @@ struct BridgeEntry {
 impl PartialEq for BridgeEntry {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.weight.to_bits() == other.weight.to_bits() && self.edge_index == other.edge_index
+        self.weight.cmp_approx(&other.weight) == Ordering::Equal
+            && self.edge_index == other.edge_index
     }
 }
 
@@ -76,29 +76,53 @@ impl Ord for BridgeEntry {
         // Reversed so `BinaryHeap` pops the smallest `(weight, edge_index)` first.
         other
             .weight
-            .total_cmp(&self.weight)
+            .cmp_approx(&self.weight)
             .then_with(|| other.edge_index.cmp(&self.edge_index))
     }
 }
 
-/// Exploration counters from a [`crate::Solver::steiner_tree`] solve.
+/// Exploration counters from a `Solver::steiner_tree_with_stats` solve.
 #[doc(hidden)]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteinerTreeStats {
+    /// Number of vertices settled during Voronoi Dijkstra exploration.
     pub settled_vertices: usize,
+    /// Number of incident edge scans performed during Dijkstra relaxation.
     pub dijkstra_scanned_edges: usize,
+    /// Number of edge scans performed in any separate boundary pass (currently `0`).
     pub boundary_scanned_edges: usize,
+    /// Total incident edge scans (`dijkstra_scanned_edges + boundary_scanned_edges`).
     pub scanned_edges: usize,
 }
 
 /// Failure during mandatory-terminal Steiner tree construction.
+#[non_exhaustive]
 #[derive(Debug, PartialEq)]
 pub enum SteinerTreeError {
+    /// The graph has zero vertices.
     EmptyGraph,
+    /// The `terminals` slice was empty.
     EmptyTerminals,
-    TerminalOutOfRange { node: usize, num_nodes: usize },
+    /// A terminal vertex ID was outside `0..num_nodes`.
+    TerminalOutOfRange {
+        /// Out-of-range terminal vertex ID.
+        node: usize,
+        /// Total number of vertices in the graph.
+        num_nodes: usize,
+    },
+    /// The requested terminals do not lie in a single connected component.
     DisconnectedTerminals,
+    /// Connecting the terminals requires a tree whose exact edge-cost sum
+    /// exceeds the finite `f64` rounding threshold (`> f64::MAX`).
     CostOverflow,
+    /// Graph vertex count exceeded the `u32`-indexed Dijkstra heap capacity limit.
+    CapacityExceeded {
+        /// Requested vertex count that exceeded `limit`.
+        requested: usize,
+        /// Maximum supported vertex count.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for SteinerTreeError {
@@ -121,28 +145,70 @@ impl fmt::Display for SteinerTreeError {
             Self::CostOverflow => {
                 write!(formatter, "Steiner tree cost exceeded the finite f64 range")
             }
+            Self::CapacityExceeded { requested, limit } => write!(
+                formatter,
+                "dijkstra heap requested capacity {requested} exceeds supported limit {limit}"
+            ),
         }
     }
 }
 
 impl std::error::Error for SteinerTreeError {}
 
-/// Computes an approximate minimum-cost Steiner tree spanning `terminals` using
-/// early-terminating Mehlhorn Voronoi search (or an exact bidirectional
-/// shortest-path search when there are exactly two distinct terminals).
+/// Computes a mandatory-terminal Steiner tree spanning `terminals`.
 ///
-/// Duplicate terminals are deduplicated. The returned [`Solution`] holds a
-/// single-component leaf-minimal [`Forest`] whose [`Solution::objective`] is
-/// the sum of selected edge costs. Selection is deterministic and independent
-/// of terminal ordering. For $k \ge 3$, positive-weight bridges wait until
-/// strictly below $2 d_{\min}$, preserving full-Mehlhorn selections on
-/// continuous, unweighted, and positive tied-weight graphs; zero-cost ties (and
-/// equal-cost optimal paths for $k = 2$) may select a different equal-cost
-/// optimal tie than a full-graph traversal.
+/// # Behavioral Contracts
+///
+/// - **Two terminals (`|T| = 2`)**: Runs a balanced bidirectional shortest-path
+///   search with compensated double-double distances and exact-path tie/overlap
+///   comparison, guaranteeing an exact minimum-cost shortest path.
+/// - **Three or more terminals (`|T| >= 3`)**: Runs early-terminating Mehlhorn
+///   Voronoi search with online Kruskal MST, achieving a `2 * (1 - 1 / |T|)`
+///   approximation bound on undirected nonnegative-weight graphs.
+/// - **Determinism & ties**: Duplicate terminals are deduplicated and terminal
+///   order is canonicalized, so selection is independent of input terminal
+///   ordering. For `|T| >= 3`, positive-weight bridges wait until certifiably
+///   below `2 * d_min` and online Kruskal orders bridges deterministically by
+///   compensated double-double `(hi, lo)` weight then `edge_index`, preserving
+///   the `2 * (1 - 1 / |T|)` approximation bound; zero-cost ties (and
+///   equal-cost optimal paths for `|T| = 2`) may pick any equal-cost optimal tie.
+/// - **Objective & overflow**: The returned [`Solution`] holds a
+///   single-component, leaf-minimal [`Forest`] whose [`Solution::objective`] is
+///   the order-independent exact rounded sum of selected edge costs. Returns
+///   [`SteinerTreeError::CostOverflow`] when the connected terminals' tree cost
+///   exceeds the finite `f64` rounding threshold (`> f64::MAX`).
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use steinerx::{Graph, steiner_tree};
+///
+/// // Star around hub 3 connecting terminals 0, 1, 2 at total cost 4.0.
+/// let graph = Arc::new(Graph::new(
+///     4,
+///     vec![[0, 3], [1, 3], [2, 3], [0, 1]],
+///     vec![2.0, 1.0, 1.0, 5.0],
+/// )?);
+/// let sol = steiner_tree(Arc::clone(&graph), &[0, 1, 2])?;
+/// assert_eq!(sol.node_indices(), &[0, 1, 2, 3]);
+/// assert_eq!(sol.objective(), 4.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn steiner_tree(graph: Arc<Graph>, terminals: &[usize]) -> Result<Solution, SteinerTreeError> {
-    let mut dijkstra = DijkstraWorkspace::new(graph.num_nodes());
+    let mut dijkstra = DijkstraWorkspace::try_new(graph.num_nodes()).map_err(map_capacity_err)?;
     let mut scratch = MehlhornScratch::new(&graph);
     scratch.solve(&graph, &mut dijkstra, terminals)
+}
+
+#[inline]
+pub(crate) fn map_capacity_err(err: ShortestPathError) -> SteinerTreeError {
+    match err {
+        ShortestPathError::CapacityExceeded { requested, limit } => {
+            SteinerTreeError::CapacityExceeded { requested, limit }
+        }
+        _ => unreachable!("only CapacityExceeded is produced by workspace capacity validation"),
+    }
 }
 
 /// Reusable Mehlhorn scratch buffers paired with a shared [`DijkstraWorkspace`].
@@ -152,12 +218,12 @@ pub(crate) struct MehlhornScratch {
     terminal_local: EpochArray<usize>,
     unique_terminals: Vec<usize>,
     pair_gen: Vec<u32>,
-    pair_best: Vec<(f64, usize)>,
+    pair_best: Vec<(Dist, usize)>,
     pair_gen_counter: u32,
     #[cfg(test)]
     touched_pairs: Vec<(usize, usize, usize)>,
     #[cfg(test)]
-    boundary_edges: Vec<(f64, usize, usize, usize)>,
+    boundary_edges: Vec<(Dist, usize, usize, usize)>,
     bridge_heap: BinaryHeap<BridgeEntry>,
     mst_bridges: Vec<usize>,
     uf_parent: Vec<usize>,
@@ -167,7 +233,6 @@ pub(crate) struct MehlhornScratch {
     sub_nodes: Vec<usize>,
     sub_edges: Vec<usize>,
     last_used_dijkstra: bool,
-    last_scanned_boundary_pass: bool,
 }
 
 impl MehlhornScratch {
@@ -194,10 +259,10 @@ impl MehlhornScratch {
             sub_nodes: Vec::new(),
             sub_edges: Vec::new(),
             last_used_dijkstra: false,
-            last_scanned_boundary_pass: false,
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn last_stats(
         &self,
         graph: &Graph,
@@ -213,16 +278,11 @@ impl MehlhornScratch {
         }
         let settled = dijkstra.settled_nodes();
         let dijkstra_scanned_edges: usize = settled.iter().map(|&u| graph.degree(u)).sum();
-        let boundary_scanned_edges = if self.last_scanned_boundary_pass {
-            dijkstra_scanned_edges
-        } else {
-            0
-        };
         SteinerTreeStats {
             settled_vertices: settled.len(),
             dijkstra_scanned_edges,
-            boundary_scanned_edges,
-            scanned_edges: dijkstra_scanned_edges + boundary_scanned_edges,
+            boundary_scanned_edges: 0,
+            scanned_edges: dijkstra_scanned_edges,
         }
     }
 
@@ -255,58 +315,77 @@ impl MehlhornScratch {
             }
         }
 
-        let k = self.unique_terminals.len();
-        if k == 1 {
-            self.last_used_dijkstra = false;
-            self.last_scanned_boundary_pass = false;
-            let forest = Forest::new_unchecked(
-                Arc::clone(graph),
-                vec![self.unique_terminals[0]],
-                Vec::new(),
-            );
-            return Ok(Solution::from_parts(forest, 0.0));
-        }
-
-        if k == 2 {
-            self.last_used_dijkstra = true;
-            self.last_scanned_boundary_pass = false;
-            let s = self.unique_terminals[0];
-            let t = self.unique_terminals[1];
-            let bridge_edge = match dijkstra.search_two_terminal(graph, s, t) {
-                TwoTerminalSearch::Connected { edge_index } => edge_index,
-                TwoTerminalSearch::NoFinitePath { saw_overflow } => {
-                    if saw_overflow && self.terminals_are_connected(graph) {
-                        return Err(SteinerTreeError::CostOverflow);
-                    }
-                    return Err(SteinerTreeError::DisconnectedTerminals);
-                }
-            };
-
-            self.sub_nodes.clear();
-            self.sub_edges.clear();
-            self.sub_edges.push(bridge_edge);
-            let [u, v] = graph.endpoints()[bridge_edge];
-            for mut cur in [u, v] {
-                self.sub_nodes.push(cur);
-                while let Some((parent, pred_edge)) = dijkstra.predecessor(cur) {
-                    self.sub_edges.push(pred_edge);
-                    self.sub_nodes.push(parent);
-                    cur = parent;
-                }
+        match self.unique_terminals.len() {
+            1 => {
+                self.last_used_dijkstra = false;
+                let forest = Forest::new_unchecked(
+                    Arc::clone(graph),
+                    vec![self.unique_terminals[0]],
+                    Vec::new(),
+                );
+                Ok(Solution::from_parts(forest, 0.0))
             }
-
-            debug_assert_eq!(self.sub_edges.len() + 1, self.sub_nodes.len());
-
-            let mut kept_nodes = self.sub_nodes.clone();
-            kept_nodes.sort_unstable();
-            let kept_edges = self.sub_edges.clone();
-
-            let total_cost = sum_edge_costs(&kept_edges, graph.edge_costs())
-                .ok_or(SteinerTreeError::CostOverflow)?;
-
-            let forest = Forest::new_unchecked(Arc::clone(graph), kept_nodes, kept_edges);
-            return Ok(Solution::from_parts(forest, total_cost));
+            2 => {
+                validate_dijkstra_capacity(num_nodes).map_err(map_capacity_err)?;
+                self.solve_two_terminal(graph, dijkstra)
+            }
+            _ => {
+                validate_dijkstra_capacity(num_nodes).map_err(map_capacity_err)?;
+                self.solve_multi_terminal(graph, dijkstra)
+            }
         }
+    }
+
+    fn solve_two_terminal(
+        &mut self,
+        graph: &Arc<Graph>,
+        dijkstra: &mut DijkstraWorkspace,
+    ) -> Result<Solution, SteinerTreeError> {
+        self.last_used_dijkstra = true;
+        let s = self.unique_terminals[0];
+        let t = self.unique_terminals[1];
+        let bridge_edge = match dijkstra.search_two_terminal(graph, s, t) {
+            TwoTerminalSearch::Connected { edge_index } => edge_index,
+            TwoTerminalSearch::NoFinitePath { saw_overflow } => {
+                if saw_overflow && self.terminals_are_connected(graph) {
+                    return Err(SteinerTreeError::CostOverflow);
+                }
+                return Err(SteinerTreeError::DisconnectedTerminals);
+            }
+        };
+
+        self.sub_nodes.clear();
+        self.sub_edges.clear();
+        self.sub_edges.push(bridge_edge);
+        let [u, v] = graph.endpoints()[bridge_edge];
+        for mut cur in [u, v] {
+            self.sub_nodes.push(cur);
+            while let Some((parent, pred_edge)) = dijkstra.predecessor(cur) {
+                self.sub_edges.push(pred_edge);
+                self.sub_nodes.push(parent);
+                cur = parent;
+            }
+        }
+
+        debug_assert_eq!(self.sub_edges.len() + 1, self.sub_nodes.len());
+
+        let mut kept_nodes = self.sub_nodes.clone();
+        kept_nodes.sort_unstable();
+        let kept_edges = self.sub_edges.clone();
+
+        let total_cost = sum_edge_costs(&kept_edges, graph.edge_costs())
+            .ok_or(SteinerTreeError::CostOverflow)?;
+
+        let forest = Forest::new_unchecked(Arc::clone(graph), kept_nodes, kept_edges);
+        Ok(Solution::from_parts(forest, total_cost))
+    }
+
+    fn solve_multi_terminal(
+        &mut self,
+        graph: &Arc<Graph>,
+        dijkstra: &mut DijkstraWorkspace,
+    ) -> Result<Solution, SteinerTreeError> {
+        let k = self.unique_terminals.len();
 
         // Step 1 & 2 (fused): Multi-source Voronoi Dijkstra with incremental
         // settled-to-settled boundary discovery and online Kruskal MST.
@@ -323,13 +402,11 @@ impl MehlhornScratch {
         for &node in &self.unique_terminals {
             if graph.degree(node) == 0 {
                 self.last_used_dijkstra = false;
-                self.last_scanned_boundary_pass = false;
                 return Err(SteinerTreeError::DisconnectedTerminals);
             }
         }
 
         self.last_used_dijkstra = true;
-        self.last_scanned_boundary_pass = false;
 
         self.bridge_heap.clear();
         self.init_union_find(k);
@@ -337,18 +414,7 @@ impl MehlhornScratch {
 
         let use_pair_dedup = k <= SMALL_K_DEDUP_LIMIT;
         let cur_gen = if use_pair_dedup {
-            let num_pairs = k * (k - 1) / 2;
-            if self.pair_gen.len() < num_pairs {
-                self.pair_gen.resize(num_pairs, 0);
-                self.pair_best.resize(num_pairs, (0.0, 0));
-            }
-            if self.pair_gen_counter == u32::MAX {
-                self.pair_gen.fill(0);
-                self.pair_gen_counter = 1;
-            } else {
-                self.pair_gen_counter += 1;
-            }
-            self.pair_gen_counter
+            self.next_pair_generation(k)
         } else {
             0
         };
@@ -387,12 +453,33 @@ impl MehlhornScratch {
             return Err(SteinerTreeError::DisconnectedTerminals);
         }
 
-        let costs = graph.edge_costs();
-
         // Step 3: Expand the k - 1 selected bridge edges along Voronoi predecessor trees.
         // Because Voronoi regions are vertex-disjoint predecessor trees joined by a tree
         // of k - 1 bridges, the expanded subgraph is already connected, acyclic, and
         // leaf-minimal.
+        self.expand_bridges_to_solution(graph, dijkstra)
+    }
+
+    fn next_pair_generation(&mut self, k: usize) -> u32 {
+        let num_pairs = k * (k - 1) / 2;
+        if self.pair_gen.len() < num_pairs {
+            self.pair_gen.resize(num_pairs, 0);
+            self.pair_best.resize(num_pairs, (Dist::ZERO, 0));
+        }
+        if self.pair_gen_counter == u32::MAX {
+            self.pair_gen.fill(0);
+            self.pair_gen_counter = 1;
+        } else {
+            self.pair_gen_counter += 1;
+        }
+        self.pair_gen_counter
+    }
+
+    fn expand_bridges_to_solution(
+        &mut self,
+        graph: &Arc<Graph>,
+        dijkstra: &DijkstraWorkspace,
+    ) -> Result<Solution, SteinerTreeError> {
         self.sub_node_seen.reset();
         self.sub_edge_seen.reset();
         self.sub_nodes.clear();
@@ -429,8 +516,8 @@ impl MehlhornScratch {
         kept_nodes.sort_unstable();
         let kept_edges = self.sub_edges.clone();
 
-        let total_cost =
-            sum_edge_costs(&kept_edges, costs).ok_or(SteinerTreeError::CostOverflow)?;
+        let total_cost = sum_edge_costs(&kept_edges, graph.edge_costs())
+            .ok_or(SteinerTreeError::CostOverflow)?;
 
         let forest = Forest::new_unchecked(Arc::clone(graph), kept_nodes, kept_edges);
         Ok(Solution::from_parts(forest, total_cost))
@@ -514,9 +601,12 @@ impl MehlhornScratch {
         }
 
         dijkstra
-            .search(graph, &self.unique_terminals, None, None, true, false)
+            .search(graph, &self.unique_terminals, None, None, false)
             .map_err(|err| match err {
                 ShortestPathError::DistanceOverflow { .. } => SteinerTreeError::CostOverflow,
+                ShortestPathError::CapacityExceeded { requested, limit } => {
+                    SteinerTreeError::CapacityExceeded { requested, limit }
+                }
                 ShortestPathError::EmptyGraph => SteinerTreeError::EmptyGraph,
                 ShortestPathError::EmptySources => SteinerTreeError::EmptyTerminals,
                 ShortestPathError::SourceOutOfRange { node, num_nodes } => {
@@ -527,21 +617,9 @@ impl MehlhornScratch {
             })?;
 
         self.boundary_edges.clear();
-        let costs = graph.edge_costs();
 
         let saw_overflow_boundary = if k <= SMALL_K_DEDUP_LIMIT {
-            let num_pairs = k * (k - 1) / 2;
-            if self.pair_gen.len() < num_pairs {
-                self.pair_gen.resize(num_pairs, 0);
-                self.pair_best.resize(num_pairs, (0.0, 0));
-            }
-            if self.pair_gen_counter == u32::MAX {
-                self.pair_gen.fill(0);
-                self.pair_gen_counter = 1;
-            } else {
-                self.pair_gen_counter += 1;
-            }
-            let cur_gen = self.pair_gen_counter;
+            let cur_gen = self.next_pair_generation(k);
             self.touched_pairs.clear();
 
             let pair_gen = &mut self.pair_gen;
@@ -561,7 +639,7 @@ impl MehlhornScratch {
                     } else {
                         let (best_w, best_e) = pair_best[idx];
                         if weight
-                            .total_cmp(&best_w)
+                            .cmp_approx(&best_w)
                             .then_with(|| edge_index.cmp(&best_e))
                             .is_lt()
                         {
@@ -590,7 +668,7 @@ impl MehlhornScratch {
         };
 
         self.boundary_edges
-            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            .sort_unstable_by(|a, b| a.0.cmp_approx(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         self.init_union_find(k);
         self.mst_bridges.clear();
@@ -613,43 +691,7 @@ impl MehlhornScratch {
             return Err(SteinerTreeError::DisconnectedTerminals);
         }
 
-        self.sub_node_seen.reset();
-        self.sub_edge_seen.reset();
-        self.sub_nodes.clear();
-        self.sub_edges.clear();
-
-        let endpoints = graph.endpoints();
-        for i in 0..self.mst_bridges.len() {
-            let bridge_edge = self.mst_bridges[i];
-            if self.sub_edge_seen.insert(bridge_edge) {
-                self.sub_edges.push(bridge_edge);
-            }
-            let [u, v] = endpoints[bridge_edge];
-            for mut cur in [u, v] {
-                if self.sub_node_seen.insert(cur) {
-                    self.sub_nodes.push(cur);
-                }
-                while let Some((parent, pred_edge)) = dijkstra.predecessor(cur) {
-                    if !self.sub_edge_seen.insert(pred_edge) {
-                        debug_assert!(self.sub_node_seen.contains(parent));
-                        break;
-                    }
-                    self.sub_edges.push(pred_edge);
-                    if self.sub_node_seen.insert(parent) {
-                        self.sub_nodes.push(parent);
-                    }
-                    cur = parent;
-                }
-            }
-        }
-
-        let mut kept_nodes = self.sub_nodes.clone();
-        kept_nodes.sort_unstable();
-        let kept_edges = self.sub_edges.clone();
-        let total_cost =
-            sum_edge_costs(&kept_edges, costs).ok_or(SteinerTreeError::CostOverflow)?;
-        let forest = Forest::new_unchecked(Arc::clone(graph), kept_nodes, kept_edges);
-        Ok(Solution::from_parts(forest, total_cost))
+        self.expand_bridges_to_solution(graph, dijkstra)
     }
 }
 
@@ -659,7 +701,7 @@ struct OnlineKruskalObserver<'a> {
     cur_gen: u32,
     terminal_local: &'a EpochArray<usize>,
     pair_gen: &'a mut [u32],
-    pair_best: &'a mut [(f64, usize)],
+    pair_best: &'a mut [(Dist, usize)],
     bridge_heap: &'a mut BinaryHeap<BridgeEntry>,
     mst_bridges: &'a mut Vec<usize>,
     uf_parent: &'a mut [usize],
@@ -674,7 +716,7 @@ impl VoronoiEarlyObserver for OnlineKruskalObserver<'_> {
         // strictly below `threshold` so all equal-weight ties (which may share
         // physical predecessor edges upon expansion) are discovered first.
         while let Some(&top) = self.bridge_heap.peek() {
-            if top.weight > 0.0 && top.weight >= threshold {
+            if top.weight.is_positive() && !top.weight.is_certified_lt_f64(threshold) {
                 break;
             }
             self.bridge_heap.pop();
@@ -689,7 +731,7 @@ impl VoronoiEarlyObserver for OnlineKruskalObserver<'_> {
     }
 
     #[inline]
-    fn on_settled_bridge(&mut self, weight: f64, edge_index: usize, src_u: usize, src_v: usize) {
+    fn on_settled_bridge(&mut self, weight: Dist, edge_index: usize, src_u: usize, src_v: usize) {
         let lu = self.terminal_local.get_or_default(src_u);
         let lv = self.terminal_local.get_or_default(src_v);
         if uf_root(self.uf_parent, lu) == uf_root(self.uf_parent, lv) {
@@ -705,7 +747,7 @@ impl VoronoiEarlyObserver for OnlineKruskalObserver<'_> {
             } else {
                 let (best_w, best_e) = self.pair_best[idx];
                 if weight
-                    .total_cmp(&best_w)
+                    .cmp_approx(&best_w)
                     .then_with(|| edge_index.cmp(&best_e))
                     .is_lt()
                 {
@@ -728,43 +770,10 @@ impl VoronoiEarlyObserver for OnlineKruskalObserver<'_> {
     }
 }
 
-#[inline]
-fn uf_root(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        let gp = parent[parent[x]];
-        parent[x] = gp;
-        x = gp;
-    }
-    x
-}
-
-#[inline]
-fn uf_merge(parent: &mut [usize], size: &mut [usize], a: usize, b: usize) -> bool {
-    let ra = uf_root(parent, a);
-    let rb = uf_root(parent, b);
-    if ra == rb {
-        return false;
-    }
-    let (larger, smaller) = if size[ra] >= size[rb] {
-        (ra, rb)
-    } else {
-        (rb, ra)
-    };
-    parent[smaller] = larger;
-    size[larger] += size[smaller];
-    true
-}
-
-/// Sums nonnegative edge costs with an exact overflow-resistant fallback when
-/// naive summation overflows near `f64::MAX`.
+/// Sums nonnegative edge costs with order-independent exact rounding.
 #[inline]
 fn sum_edge_costs(edges: &[usize], costs: &[f64]) -> Option<f64> {
-    let total: f64 = edges.iter().map(|&e| costs[e]).sum();
-    if total.is_finite() {
-        Some(total)
-    } else {
-        sum_nonneg_f64_exact(edges.iter().map(|&e| costs[e]))
-    }
+    sum_nonneg_f64_exact(edges.iter().map(|&e| costs[e]))
 }
 
 /// Visits every finite undirected edge crossing two distinct Voronoi regions
@@ -776,7 +785,7 @@ fn for_each_voronoi_boundary_edge(
     graph: &Graph,
     dijkstra: &DijkstraWorkspace,
     terminal_local: &EpochArray<usize>,
-    mut on_edge: impl FnMut(f64, usize, usize, usize),
+    mut on_edge: impl FnMut(Dist, usize, usize, usize),
 ) -> bool {
     let costs = graph.edge_costs();
     let mut saw_overflow_boundary = false;
@@ -784,9 +793,7 @@ fn for_each_voronoi_boundary_edge(
         let su = dijkstra
             .nearest_source(u)
             .expect("settled node must have Voronoi source");
-        let du = dijkstra
-            .distance(u)
-            .expect("settled node must have distance");
+        let du = dijkstra.dist(u).expect("settled node must have distance");
         let lu = terminal_local.get_or_default(su);
         graph.for_each_incident(u, |edge_index, v| {
             if u >= v {
@@ -799,18 +806,12 @@ fn for_each_voronoi_boundary_edge(
                 return;
             }
             let dv = dijkstra
-                .distance(v)
+                .dist(v)
                 .expect("settled neighbor must have distance");
-            let mut weight = du + costs[edge_index] + dv;
-            if !weight.is_finite() {
-                match sum_nonneg_f64_exact([du, costs[edge_index], dv]) {
-                    Some(exact_w) => weight = exact_w,
-                    None => {
-                        saw_overflow_boundary = true;
-                        return;
-                    }
-                }
-            }
+            let Some(weight) = du.add_f64(costs[edge_index]).and_then(|w| w.add_dist(dv)) else {
+                saw_overflow_boundary = true;
+                return;
+            };
             let lv = terminal_local.get_or_default(sv);
             on_edge(weight, edge_index, lu, lv);
         });
@@ -1696,5 +1697,200 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn near_f64_max_path_matches_multi_source_distances_across_permutations() {
+        use crate::{multi_source_distances, shortest_path::ShortestPathError};
+
+        let w = [
+            5.26997861866169e307,
+            5.014558995967927e307,
+            7.69239373399354e307,
+        ];
+        for perm in [
+            [w[0], w[1], w[2]],
+            [w[0], w[2], w[1]],
+            [w[1], w[0], w[2]],
+            [w[1], w[2], w[0]],
+            [w[2], w[0], w[1]],
+            [w[2], w[1], w[0]],
+        ] {
+            let graph =
+                Arc::new(Graph::new(4, vec![[0, 1], [1, 2], [2, 3]], perm.to_vec()).unwrap());
+            let sol = steiner_tree(Arc::clone(&graph), &[0, 3]).unwrap();
+            assert_valid_leaf_minimal_steiner_tree(&graph, &[0, 3], &sol);
+            assert_eq!(sol.objective(), f64::MAX);
+
+            let dist = multi_source_distances(&graph, &[0], Some(&[3]), None).unwrap();
+            assert_eq!(dist.distances(), &[f64::MAX]);
+        }
+
+        // Genuinely overflowing path fails consistently in both APIs.
+        let overflow_graph = Arc::new(
+            Graph::new(
+                4,
+                vec![[0, 1], [1, 2], [2, 3]],
+                vec![w[1], w[2], w[0] + 2.0_f64.powi(971)],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            steiner_tree(Arc::clone(&overflow_graph), &[0, 3]).unwrap_err(),
+            SteinerTreeError::CostOverflow
+        );
+        assert!(matches!(
+            multi_source_distances(&overflow_graph, &[0], Some(&[3]), None),
+            Err(ShortestPathError::DistanceOverflow { node: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn mixed_scale_two_terminal_selects_direct_edge_and_reports_exact_chain_cost() {
+        // 11-node graph: 10-edge chain [1e16, 1.0 * 8, 1e16] (exact 20_000_000_000_000_008)
+        // vs direct edge (0, 10) = 20_000_000_000_000_004.
+        let mut edges: Vec<[usize; 2]> = (0..10).map(|i| [i, i + 1]).collect();
+        let mut costs = vec![1e16, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1e16];
+        edges.push([0, 10]);
+        costs.push(20_000_000_000_000_004.0);
+        let graph = Arc::new(Graph::new(11, edges, costs).unwrap());
+
+        for terminals in [[0, 10], [10, 0]] {
+            let sol = steiner_tree(Arc::clone(&graph), &terminals).unwrap();
+            assert_valid_leaf_minimal_steiner_tree(&graph, &terminals, &sol);
+            assert_eq!(sol.node_indices(), &[0, 10]);
+            assert_eq!(sol.edge_indices(), &[10]);
+            assert_eq!(sol.objective(), 20_000_000_000_000_004.0);
+        }
+
+        // When direct edge is costlier (20_000_000_000_000_012), select the chain and
+        // report its exact rounded sum 20_000_000_000_000_008.
+        let mut edges2: Vec<[usize; 2]> = (0..10).map(|i| [i, i + 1]).collect();
+        let mut costs2 = vec![1e16, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1e16];
+        edges2.push([0, 10]);
+        costs2.push(20_000_000_000_000_012.0);
+        let graph2 = Arc::new(Graph::new(11, edges2, costs2).unwrap());
+
+        let sol2 = steiner_tree(Arc::clone(&graph2), &[0, 10]).unwrap();
+        assert_valid_leaf_minimal_steiner_tree(&graph2, &[0, 10], &sol2);
+        assert_eq!(sol2.edge_indices().len(), 10);
+        assert_eq!(sol2.objective(), 20_000_000_000_000_008.0);
+    }
+
+    fn next_permutation(slice: &mut [usize]) -> bool {
+        let len = slice.len();
+        if len < 2 {
+            return false;
+        }
+        let mut i = len - 2;
+        while slice[i] >= slice[i + 1] {
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+        }
+        let mut j = len - 1;
+        while slice[j] <= slice[i] {
+            j -= 1;
+        }
+        slice.swap(i, j);
+        slice[i + 1..].reverse();
+        true
+    }
+
+    #[test]
+    fn wave1_midpoint_seven_node_graph_optimal_across_all_permutations_and_reversals() {
+        use crate::{Solver, multi_source_distances};
+
+        let a = 2.0_f64.powi(-53);
+        let b = 2.0_f64.powi(-110);
+        let base_edges = [
+            [0, 1], // 0: 1.0
+            [1, 2], // 1: a
+            [2, 3], // 2: b
+            [1, 4], // 3: a
+            [4, 3], // 4: 0.0
+            [3, 6], // 5: 3*a
+            [6, 5], // 6: 4.0
+        ];
+        let base_costs = vec![1.0, a, b, a, 0.0, 3.0 * a, 4.0];
+
+        // Canonical orientation check (both [0, 5] and [5, 0], one-shot and reused Solver).
+        let canonical = Arc::new(Graph::new(7, base_edges.to_vec(), base_costs.clone()).unwrap());
+        let mut solver = Solver::new(Arc::clone(&canonical));
+        for terminals in [[0, 5], [5, 0]] {
+            let sol = steiner_tree(Arc::clone(&canonical), &terminals).unwrap();
+            assert_valid_leaf_minimal_steiner_tree(&canonical, &terminals, &sol);
+            assert_eq!(sol.objective(), 5.0);
+            let mut edges = sol.edge_indices().to_vec();
+            edges.sort_unstable();
+            assert_eq!(edges, vec![0, 3, 4, 5, 6]);
+
+            let reused = solver.steiner_tree(&terminals).unwrap();
+            assert_eq!(reused.objective(), 5.0);
+            let mut reused_edges = reused.edge_indices().to_vec();
+            reused_edges.sort_unstable();
+            assert_eq!(reused_edges, vec![0, 3, 4, 5, 6]);
+        }
+
+        // Exhaustively verify all 7! = 5,040 vertex relabelings for both terminal
+        // directions and multi_source_distances.
+        let mut perm = [0, 1, 2, 3, 4, 5, 6];
+        let mut count = 0usize;
+        loop {
+            let relabeled_edges: Vec<[usize; 2]> = base_edges
+                .iter()
+                .map(|&[u, v]| [perm[u], perm[v]])
+                .collect();
+            let graph = Arc::new(Graph::new(7, relabeled_edges, base_costs.clone()).unwrap());
+            let s = perm[0];
+            let t = perm[5];
+
+            for terminals in [[s, t], [t, s]] {
+                let sol = steiner_tree(Arc::clone(&graph), &terminals).unwrap();
+                assert_eq!(
+                    sol.objective(),
+                    5.0,
+                    "failed for perm {perm:?} terminals {terminals:?}"
+                );
+                let mut edges = sol.edge_indices().to_vec();
+                edges.sort_unstable();
+                assert_eq!(
+                    edges,
+                    vec![0, 3, 4, 5, 6],
+                    "wrong route for perm {perm:?} terminals {terminals:?}"
+                );
+            }
+
+            let dist = multi_source_distances(&graph, &[s], Some(&[t]), None).unwrap();
+            assert_eq!(dist.distances(), &[5.0], "wrong distance for perm {perm:?}");
+
+            count += 1;
+            if !next_permutation(&mut perm) {
+                break;
+            }
+        }
+        assert_eq!(count, 5040);
+    }
+
+    #[test]
+    fn maps_dijkstra_capacity_error_to_steiner_tree_error() {
+        use super::map_capacity_err;
+        use crate::shortest_path::ShortestPathError;
+
+        let over = (u32::MAX as usize).saturating_add(1);
+        let err = ShortestPathError::CapacityExceeded {
+            requested: over,
+            limit: u32::MAX as usize,
+        };
+        let mapped = map_capacity_err(err);
+        assert_eq!(
+            mapped,
+            SteinerTreeError::CapacityExceeded {
+                requested: over,
+                limit: u32::MAX as usize,
+            }
+        );
+        assert!(mapped.to_string().contains("exceeds supported limit"));
     }
 }

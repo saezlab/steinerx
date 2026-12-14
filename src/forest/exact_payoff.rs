@@ -166,7 +166,7 @@ impl ExactPayoff {
     }
 
     #[inline]
-    fn add_f64(&mut self, b: f64) -> Result<(), ()> {
+    pub(crate) fn add_f64(&mut self, b: f64) -> Result<(), ()> {
         if b == 0.0 {
             return Ok(());
         }
@@ -260,12 +260,67 @@ impl ExactPayoff {
         }
     }
 
+    /// Returns the leading (largest-magnitude) limb of the expansion.
+    #[inline]
+    fn leading_limb(&self) -> f64 {
+        match self {
+            Self::One(a) => *a,
+            Self::Two(_, hi) => *hi,
+            Self::Many(limbs) => *limbs.last().expect("Many expansion is non-empty"),
+        }
+    }
+
     /// Returns the exact IEEE-754 round-to-nearest-even `f64` value of a
     /// nonnegative compressed expansion whose sum is finite.
     fn to_rounded_nonneg_f64(&self) -> f64 {
+        self.to_rounded_nonneg_f64_with_tiny_sign(0)
+    }
+
+    /// Returns `(hi, lo, tail_err)` where `hi` and `lo` are the top two limbs
+    /// and `tail_err >= |sum(remaining limbs)|`.
+    pub(crate) fn top_two_and_error(&self) -> (f64, f64, f64) {
+        match self {
+            Self::One(a) => (*a, 0.0, 0.0),
+            Self::Two(lo, hi) => (*hi, *lo, 0.0),
+            Self::Many(limbs) => {
+                let len = limbs.len();
+                let hi = limbs[len - 1];
+                let lo = limbs[len - 2];
+                let mut err = 0.0_f64;
+                for &limb in &limbs[..len - 2] {
+                    err = next_up_f64(err + limb.abs());
+                }
+                (hi, lo, err)
+            }
+        }
+    }
+
+    /// Like [`Self::to_rounded_nonneg_f64`], with an optional infinitesimal
+    /// tie-breaking perturbation of sign `tiny_sign` (`-1`, `0`, or `+1`)
+    /// smaller in magnitude than `f64::from_bits(1)` (`2^-1074`).
+    pub(crate) fn to_rounded_nonneg_f64_with_tiny_sign(&self, tiny_sign: i8) -> f64 {
         match self {
             Self::One(a) => *a,
-            Self::Two(lo, hi) => *hi + *lo,
+            Self::Two(lo, hi) => {
+                if tiny_sign != 0 {
+                    if *lo > 0.0 {
+                        let half_ulp = (next_up_f64(*hi) - *hi) * 0.5;
+                        if *lo == half_ulp {
+                            return if tiny_sign > 0 { next_up_f64(*hi) } else { *hi };
+                        }
+                    } else if *lo < 0.0 {
+                        let neg_half_ulp = (next_down_f64(*hi) - *hi) * 0.5;
+                        if *lo == neg_half_ulp {
+                            return if tiny_sign < 0 {
+                                next_down_f64(*hi)
+                            } else {
+                                *hi
+                            };
+                        }
+                    }
+                }
+                *hi + *lo
+            }
             Self::Many(limbs) => {
                 let len = limbs.len();
                 let hi = limbs[len - 1];
@@ -274,16 +329,17 @@ impl ExactPayoff {
                 debug_assert!(hi > 0.0 && hi.is_finite());
                 // `(hi, lo)` is a `two_sum` output, so `hi + lo == hi` unless
                 // `lo` sits on an exact half-ULP midpoint and `tail` pushes the
-                // remainder strictly past halfway.
+                // remainder strictly past halfway. Because `|tail| >= 2^-1074`,
+                // any sub-LSB perturbation (`2^-1075`) cannot alter `tail`'s sign.
                 if lo > 0.0 {
-                    let half_ulp = (hi.next_up() - hi) * 0.5;
+                    let half_ulp = (next_up_f64(hi) - hi) * 0.5;
                     if lo == half_ulp && tail > 0.0 {
-                        return hi.next_up();
+                        return next_up_f64(hi);
                     }
                 } else if lo < 0.0 {
-                    let neg_half_ulp = (hi.next_down() - hi) * 0.5;
+                    let neg_half_ulp = (next_down_f64(hi) - hi) * 0.5;
                     if lo == neg_half_ulp && tail < 0.0 {
-                        return hi.next_down();
+                        return next_down_f64(hi);
                     }
                 }
                 hi
@@ -292,27 +348,265 @@ impl ExactPayoff {
     }
 }
 
-/// Computes the order-independent exact rounded `f64` sum of finite nonnegative
-/// values, returning `None` iff the exact real sum overflows `f64`.
+/// Rust 1.85-compatible equivalent of `f64::next_up` (stabilized in 1.86).
+#[inline]
+pub(crate) fn next_up_f64(x: f64) -> f64 {
+    const TINY_BITS: u64 = 0x1;
+    const CLEAR_SIGN_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+    let bits = x.to_bits();
+    if x.is_nan() || bits == f64::INFINITY.to_bits() {
+        return x;
+    }
+    let abs = bits & CLEAR_SIGN_MASK;
+    let next_bits = if abs == 0 {
+        TINY_BITS
+    } else if bits == abs {
+        bits + 1
+    } else {
+        bits - 1
+    };
+    f64::from_bits(next_bits)
+}
+
+/// Rust 1.85-compatible equivalent of `f64::next_down` (stabilized in 1.86).
+#[inline]
+pub(crate) fn next_down_f64(x: f64) -> f64 {
+    const NEG_TINY_BITS: u64 = 0x8000_0000_0000_0001;
+    const CLEAR_SIGN_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+    let bits = x.to_bits();
+    if x.is_nan() || bits == f64::NEG_INFINITY.to_bits() {
+        return x;
+    }
+    let abs = bits & CLEAR_SIGN_MASK;
+    let next_bits = if abs == 0 {
+        NEG_TINY_BITS
+    } else if bits == abs {
+        bits - 1
+    } else {
+        bits + 1
+    };
+    f64::from_bits(next_bits)
+}
+
+/// Splits any finite `f64` value `x` exactly as `x = 2.0 * half + bit * 2^-1074`,
+/// where `bit` is `-1`, `0`, or `+1`.
+#[inline]
+pub(crate) fn signed_halve(x: f64) -> (f64, i128) {
+    debug_assert!(x.is_finite());
+    if x == 0.0 {
+        return (0.0, 0);
+    }
+    let abs_x = x.abs();
+    if abs_x >= 2.0 * f64::MIN_POSITIVE {
+        (x * 0.5, 0)
+    } else {
+        // Biased exponent is 0 (subnormal) or 1 (smallest normal binade), so
+        // `abs_x.to_bits()` is the exact integer multiple of `2^-1074`.
+        let bits = abs_x.to_bits();
+        let half = f64::from_bits(bits >> 1).copysign(x);
+        let lsb = i128::from(bits & 1);
+        let signed_bit = if x < 0.0 { -lsb } else { lsb };
+        (half, signed_bit)
+    }
+}
+
+/// Order-independent exact nonnegative `f64` sum accumulator.
 ///
-/// Scales normal terms by `0.5` (exact in IEEE-754) during Shewchuk expansion
-/// accumulation so partial sums near `f64::MAX` cannot falsely overflow due to
-/// summation order.
-#[cold]
-#[inline(never)]
-pub(crate) fn sum_nonneg_f64_exact(values: impl IntoIterator<Item = f64>) -> Option<f64> {
-    let mut acc = ExactPayoff::One(0.0);
-    for value in values {
-        debug_assert!(value.is_finite() && value >= 0.0);
-        // `value * 0.5` is exact for every normal `value >= 2 * f64::MIN_POSITIVE`;
-        // subnormal values are < 5e-308 and cannot affect sums near `f64::MAX`.
-        if acc.add_f64(value * 0.5).is_err() {
-            return None;
+/// Accumulates directly in an unscaled Shewchuk expansion so subnormals down
+/// to `f64::from_bits(1)` are preserved without loss. If partial sums approach
+/// `f64::MAX`, switches lazily to an exact halved representation
+/// (`2 * half + odd_lsb_count * 2^-1074`) so finite sums up to the `f64::MAX`
+/// rounding threshold never falsely overflow due to summation order.
+#[derive(Clone, Debug)]
+pub(crate) struct NonnegExactSum {
+    state: SumState,
+}
+
+#[derive(Clone, Debug)]
+enum SumState {
+    Unscaled(ExactPayoff),
+    Scaled {
+        half: ExactPayoff,
+        odd_lsb_count: i128,
+    },
+    Overflowed,
+}
+
+impl NonnegExactSum {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: SumState::Unscaled(ExactPayoff::One(0.0)),
         }
     }
-    let half_rounded = acc.to_rounded_nonneg_f64();
-    let total = half_rounded * 2.0;
-    total.is_finite().then_some(total)
+
+    #[inline]
+    pub(crate) fn add(&mut self, value: f64) {
+        debug_assert!(value.is_finite() && value >= 0.0);
+        if value == 0.0 {
+            return;
+        }
+        const SCALE_THRESHOLD: f64 = 0.25 * f64::MAX;
+
+        if let SumState::Unscaled(acc) = &mut self.state {
+            if acc.leading_limb() < SCALE_THRESHOLD && value < SCALE_THRESHOLD {
+                acc.add_f64(value)
+                    .expect("sum below 0.5 * f64::MAX cannot overflow");
+                return;
+            }
+            let old = std::mem::replace(acc, ExactPayoff::One(0.0));
+            let mut half = ExactPayoff::One(0.0);
+            let mut odd_lsb_count = 0i128;
+            let mut push_limb = |limb: f64| {
+                let (h, bit) = signed_halve(limb);
+                odd_lsb_count += bit;
+                half.add_f64(h)
+                    .expect("halved finite limbs cannot overflow");
+            };
+            match old {
+                ExactPayoff::One(a) => push_limb(a),
+                ExactPayoff::Two(lo, hi) => {
+                    push_limb(lo);
+                    push_limb(hi);
+                }
+                ExactPayoff::Many(limbs) => {
+                    for limb in limbs {
+                        push_limb(limb);
+                    }
+                }
+            }
+            self.state = SumState::Scaled {
+                half,
+                odd_lsb_count,
+            };
+        }
+
+        if let SumState::Scaled {
+            half,
+            odd_lsb_count,
+        } = &mut self.state
+        {
+            let (h, bit) = signed_halve(value);
+            *odd_lsb_count += bit;
+            if half.add_f64(h).is_err() {
+                self.state = SumState::Overflowed;
+            }
+        }
+    }
+
+    /// Exact mathematical comparison between two `NonnegExactSum` accumulators
+    /// whose sums have not overflowed scaled accumulation.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn cmp_exact(&self, other: &Self) -> Ordering {
+        match (&self.state, &other.state) {
+            (SumState::Unscaled(a), SumState::Unscaled(b)) => a.cmp_exact(b),
+            (SumState::Overflowed, SumState::Overflowed) => Ordering::Equal,
+            (SumState::Overflowed, _) => Ordering::Greater,
+            (_, SumState::Overflowed) => Ordering::Less,
+            _ => {
+                let (ha, ra) = self.to_normalized_scaled();
+                let (hb, rb) = other.to_normalized_scaled();
+                ha.cmp_exact(&hb).then_with(|| ra.cmp(&rb))
+            }
+        }
+    }
+
+    fn to_normalized_scaled(&self) -> (ExactPayoff, i8) {
+        let (mut half, odd_lsb_count) = match &self.state {
+            SumState::Unscaled(acc) => {
+                let mut half = ExactPayoff::One(0.0);
+                let mut odd_lsb_count = 0i128;
+                let mut push_limb = |limb: f64| {
+                    let (h, bit) = signed_halve(limb);
+                    odd_lsb_count += bit;
+                    half.add_f64(h)
+                        .expect("halved finite limbs cannot overflow");
+                };
+                match acc {
+                    ExactPayoff::One(a) => push_limb(*a),
+                    ExactPayoff::Two(lo, hi) => {
+                        push_limb(*lo);
+                        push_limb(*hi);
+                    }
+                    ExactPayoff::Many(limbs) => {
+                        for &limb in limbs {
+                            push_limb(limb);
+                        }
+                    }
+                }
+                (half, odd_lsb_count)
+            }
+            SumState::Scaled {
+                half,
+                odd_lsb_count,
+            } => (half.clone(), *odd_lsb_count),
+            SumState::Overflowed => unreachable!(),
+        };
+        let carry_units = odd_lsb_count / 2;
+        let rem_bit = (odd_lsb_count % 2) as i8;
+        if carry_units != 0 {
+            let mag = carry_units.unsigned_abs();
+            let sign = if carry_units < 0 { -1.0 } else { 1.0 };
+            let lo_bits = (mag & ((1u128 << 52) - 1)) as u64;
+            if lo_bits != 0 {
+                let _ = half.add_f64(f64::from_bits(lo_bits) * sign);
+            }
+            let hi_bits = mag >> 52;
+            if hi_bits != 0 {
+                let _ = half.add_f64((hi_bits as f64) * f64::MIN_POSITIVE * sign);
+            }
+        }
+        (half, rem_bit)
+    }
+
+    /// Finalizes the sum to its exact IEEE-754 round-to-nearest-even `f64`,
+    /// returning `None` iff the exact mathematical sum rounds to `+inf`.
+    #[inline]
+    pub(crate) fn finish(self) -> Option<f64> {
+        match self.state {
+            SumState::Unscaled(acc) => Some(acc.to_rounded_nonneg_f64()),
+            SumState::Scaled {
+                mut half,
+                odd_lsb_count,
+            } => {
+                let carry_units = odd_lsb_count / 2;
+                let rem_bit = (odd_lsb_count % 2) as i8;
+                if carry_units != 0 {
+                    let mag = carry_units.unsigned_abs();
+                    let sign = if carry_units < 0 { -1.0 } else { 1.0 };
+                    let lo_bits = (mag & ((1u128 << 52) - 1)) as u64;
+                    if lo_bits != 0 {
+                        let term = f64::from_bits(lo_bits) * sign;
+                        if half.add_f64(term).is_err() {
+                            return None;
+                        }
+                    }
+                    let hi_bits = mag >> 52;
+                    if hi_bits != 0 {
+                        let term = (hi_bits as f64) * f64::MIN_POSITIVE * sign;
+                        if half.add_f64(term).is_err() {
+                            return None;
+                        }
+                    }
+                }
+                let half_rounded = half.to_rounded_nonneg_f64_with_tiny_sign(rem_bit);
+                let total = half_rounded * 2.0;
+                total.is_finite().then_some(total)
+            }
+            SumState::Overflowed => None,
+        }
+    }
+}
+
+/// Computes the order-independent exact rounded `f64` sum of finite nonnegative
+/// values, returning `None` iff the exact real sum overflows `f64`.
+pub(crate) fn sum_nonneg_f64_exact(values: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let mut acc = NonnegExactSum::new();
+    for value in values {
+        acc.add(value);
+    }
+    acc.finish()
 }
 
 /// Stack-allocated compression for 3 nonoverlapping nonzero limbs, avoiding
@@ -399,10 +693,10 @@ fn cmp_multi_limb(a: &ExactPayoff, b: &ExactPayoff) -> Ordering {
     // Because both operands are compressed nonoverlapping expansions with positive
     // leading limbs, `next_down(hi) < value < next_up(hi)`. Thus if `a_hi` and
     // `b_hi` are separated by at least two ULPs, their leading limbs decide order.
-    if a_hi > b_hi.next_up() {
+    if a_hi > next_up_f64(b_hi) {
         return Ordering::Greater;
     }
-    if b_hi > a_hi.next_up() {
+    if b_hi > next_up_f64(a_hi) {
         return Ordering::Less;
     }
 
@@ -425,7 +719,7 @@ fn cmp_multi_limb(a: &ExactPayoff, b: &ExactPayoff) -> Ordering {
 /// Knuth's error-free transformation: for finite `a`, `b` whose sum is finite,
 /// returns `(x, y)` such that `x + y == a + b` exactly and `|y| <= 0.5 * ulp(x)`.
 #[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let x = a + b;
     let b_virtual = x - a;
     let a_virtual = x - b_virtual;
@@ -695,8 +989,8 @@ pub(crate) mod tests {
             1e200,
             1e300,
             f64::MAX / 8.0,
-            f64::MAX.next_down().next_down(),
-            f64::MAX.next_down(),
+            next_down_f64(next_down_f64(f64::MAX)),
+            next_down_f64(f64::MAX),
             f64::MAX,
         ];
 
@@ -712,7 +1006,7 @@ pub(crate) mod tests {
 
         // Accumulate multi-scale combinations, including boundary midpoints and cancellations.
         let half_ulp_max = 2.0_f64.powi(970);
-        let max_even = f64::MAX.next_down();
+        let max_even = next_down_f64(f64::MAX);
         let combos: &[&[(f64, f64)]] = &[
             &[(1e20, 0.75)],
             &[(1e20, 0.0), (0.75, 0.75)],
@@ -898,17 +1192,40 @@ pub(crate) mod tests {
 
         // Exact halfway tie broken upward by tiny third limb (`Many` rounding path).
         let hi = 2.0_f64;
-        let half_ulp = (hi.next_up() - hi) * 0.5;
+        let half_ulp = (next_up_f64(hi) - hi) * 0.5;
         let tiny = half_ulp * 2.0_f64.powi(-60);
         assert_eq!(
             sum_nonneg_f64_exact([hi, half_ulp, tiny]),
-            Some(hi.next_up())
+            Some(next_up_f64(hi))
         );
         assert_eq!(sum_nonneg_f64_exact([hi, half_ulp]), Some(hi));
 
         // True overflow at f64::MAX + 0.5 ULP returns None.
-        let half_ulp_max = (f64::MAX - f64::MAX.next_down()) * 0.5;
+        let half_ulp_max = (f64::MAX - next_down_f64(f64::MAX)) * 0.5;
         assert_eq!(sum_nonneg_f64_exact([f64::MAX, half_ulp_max]), None);
         assert_eq!(sum_nonneg_f64_exact([1.0e308, 1.0e308]), None);
+
+        // Subnormals are preserved without loss (no unconditional halving).
+        let tiny_sub = f64::from_bits(1);
+        assert_eq!(sum_nonneg_f64_exact([tiny_sub]), Some(tiny_sub));
+        assert_eq!(
+            sum_nonneg_f64_exact([tiny_sub, tiny_sub, tiny_sub]),
+            Some(f64::from_bits(3))
+        );
+
+        // Exact half-ULP tie below f64::MAX broken upward by smallest subnormal.
+        let max_even = next_down_f64(f64::MAX);
+        assert_eq!(
+            sum_nonneg_f64_exact([max_even, half_ulp_max]),
+            Some(max_even)
+        );
+        assert_eq!(
+            sum_nonneg_f64_exact([max_even, half_ulp_max, tiny_sub]),
+            Some(f64::MAX)
+        );
+        assert_eq!(
+            sum_nonneg_f64_exact([tiny_sub, half_ulp_max, max_even]),
+            Some(f64::MAX)
+        );
     }
 }

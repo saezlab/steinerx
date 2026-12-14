@@ -5,13 +5,39 @@ use crate::Graph;
 mod exact_payoff;
 pub(crate) mod pruning;
 
-pub(crate) use exact_payoff::sum_nonneg_f64_exact;
+pub(crate) use exact_payoff::{
+    ExactPayoff, NonnegExactSum, next_down_f64, next_up_f64, signed_halve, sum_nonneg_f64_exact,
+    two_sum,
+};
 pub use pruning::{PruneError, gw_prune, strong_prune};
 
-/// A selection of vertices and edges from one graph, with no cycles.
+/// An acyclic selection of vertices and edges from one [`Graph`].
 ///
-/// The selected vertex IDs include singleton trees. Edge IDs refer to the
-/// original graph, so parallel edges can be distinguished by ID.
+/// # Behavioral Contracts
+///
+/// - **Canonical vertices vs. preserved edges**: Selected vertex IDs returned by
+///   [`Forest::node_indices`] are deduplicated and stored in strictly ascending
+///   order, including singleton trees. Selected edge IDs returned by
+///   [`Forest::edge_indices`] refer to original graph edge positions (so
+///   parallel edges remain distinguishable) and preserve their caller/solver
+///   order.
+/// - **Instance identity**: A `Forest` retains an [`Arc<Graph>`] handle; APIs
+///   that combine a `Forest` with a problem or graph check identity via
+///   [`Arc::ptr_eq`].
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use steinerx::{Forest, Graph};
+///
+/// let graph = Arc::new(Graph::new(4, vec![[0, 1], [1, 0]], vec![3.0, 1.0])?);
+/// let forest = Forest::new(Arc::clone(&graph), vec![3, 1, 0], vec![1])?;
+/// assert_eq!(forest.node_indices(), &[0, 1, 3]);
+/// assert_eq!(forest.edge_indices(), &[1]);
+/// assert_eq!(forest.num_components(), 2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct Forest {
     graph: Arc<Graph>,
@@ -50,19 +76,9 @@ impl Forest {
                         endpoint,
                     })
             };
-            let u_root = find_root(&mut parents, local_index(u)?);
-            let v_root = find_root(&mut parents, local_index(v)?);
-            if u_root == v_root {
+            if !uf_merge(&mut parents, &mut sizes, local_index(u)?, local_index(v)?) {
                 return Err(ForestError::Cycle { edge_index });
             }
-
-            let (larger, smaller) = if sizes[u_root] >= sizes[v_root] {
-                (u_root, v_root)
-            } else {
-                (v_root, u_root)
-            };
-            parents[smaller] = larger;
-            sizes[larger] += sizes[smaller];
         }
 
         Ok(Self {
@@ -94,18 +110,22 @@ impl Forest {
         }
     }
 
+    /// Returns a reference to the underlying [`Graph`].
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
 
+    /// Returns the shared [`Arc<Graph>`] handle used for instance identity checks.
     pub fn graph_arc(&self) -> &Arc<Graph> {
         &self.graph
     }
 
+    /// Returns the selected vertex IDs in strictly ascending order, including singletons.
     pub fn node_indices(&self) -> &[usize] {
         &self.node_indices
     }
 
+    /// Returns the selected original graph edge IDs in their stored order.
     pub fn edge_indices(&self) -> &[usize] {
         &self.edge_indices
     }
@@ -116,7 +136,9 @@ impl Forest {
     }
 }
 
-fn find_root(parents: &mut [usize], mut node: usize) -> usize {
+/// Finds the representative of `node` with path halving.
+#[inline]
+pub(crate) fn uf_root(parents: &mut [usize], mut node: usize) -> usize {
     while parents[node] != node {
         let grandparent = parents[parents[node]];
         parents[node] = grandparent;
@@ -125,14 +147,47 @@ fn find_root(parents: &mut [usize], mut node: usize) -> usize {
     node
 }
 
-/// Invalid vertex or edge selection for a forest.
+/// Merges the components containing `a` and `b` by size. Returns `true` if
+/// they were previously disjoint, or `false` if they were already connected.
+#[inline]
+pub(crate) fn uf_merge(parents: &mut [usize], sizes: &mut [usize], a: usize, b: usize) -> bool {
+    let ra = uf_root(parents, a);
+    let rb = uf_root(parents, b);
+    if ra == rb {
+        return false;
+    }
+    let (larger, smaller) = if sizes[ra] >= sizes[rb] {
+        (ra, rb)
+    } else {
+        (rb, ra)
+    };
+    parents[smaller] = larger;
+    sizes[larger] += sizes[smaller];
+    true
+}
+
+/// Invalid vertex or edge selection for [`Forest::new`].
+#[non_exhaustive]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ForestError {
+    /// A selected vertex ID was outside `0..num_nodes`.
     UnknownNode(usize),
+    /// A vertex ID appeared more than once in `node_indices`.
     DuplicateNode(usize),
+    /// A selected edge ID was outside `0..num_edges`.
     UnknownEdge(usize),
-    MissingEndpoint { edge_index: usize, endpoint: usize },
-    Cycle { edge_index: usize },
+    /// A selected edge had an endpoint not present in `node_indices`.
+    MissingEndpoint {
+        /// Original edge ID whose endpoint was missing.
+        edge_index: usize,
+        /// Missing endpoint vertex ID.
+        endpoint: usize,
+    },
+    /// Adding the edge closed a cycle (including self-loops and parallel edges).
+    Cycle {
+        /// Original edge ID that closed the cycle.
+        edge_index: usize,
+    },
 }
 
 impl fmt::Display for ForestError {

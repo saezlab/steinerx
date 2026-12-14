@@ -1,12 +1,19 @@
 use std::{fmt, sync::Arc};
 
-use crate::{Forest, Problem, storage::EpochSet};
+use crate::{Forest, Problem, forest::NonnegExactSum, storage::EpochSet};
 
-/// Returns the selected edge costs plus the prizes of omitted vertices.
+/// Returns the order-independent exact rounded objective of `selection` for `problem`.
 ///
-/// Validates that `selection` belongs to the same graph instance as `problem`,
-/// matches the requested component count, and contains the required vertex if
-/// one is specified.
+/// The objective is the sum of selected edge costs plus the prizes of all
+/// omitted vertices. Both sets of nonnegative terms are accumulated together
+/// using exact Shewchuk expansion arithmetic so the result is invariant to
+/// edge/vertex ordering, preserves subnormal contributions, and returns
+/// [`ScoreError::ObjectiveOverflow`] if and only if the exact mathematical sum
+/// exceeds the finite `f64` rounding threshold (rounds to `+inf`).
+///
+/// Validates that `selection` belongs to the same [`crate::Graph`] instance as
+/// `problem` (via [`Arc::ptr_eq`]), matches the requested component count, and
+/// contains the required vertex if one is specified.
 pub fn score(selection: &Forest, problem: &Problem) -> Result<f64, ScoreError> {
     if !Arc::ptr_eq(selection.graph_arc(), problem.graph_arc()) {
         return Err(ScoreError::GraphMismatch);
@@ -19,23 +26,24 @@ pub fn score(selection: &Forest, problem: &Problem) -> Result<f64, ScoreError> {
             actual: actual_components,
         });
     }
-    if let Some(node) = problem.required_node()
-        && selection.node_indices().binary_search(&node).is_err()
+    if let Some(node) = problem
+        .required_node()
+        .filter(|node| selection.node_indices().binary_search(node).is_err())
     {
         return Err(ScoreError::MissingRequiredNode(node));
     }
 
     let mut remaining_selected = selection.node_indices();
-    let mut omitted_prizes = 0.0;
+    let mut total = NonnegExactSum::new();
     for (node_index, &prize) in problem.prizes().iter().enumerate() {
         if remaining_selected.first() == Some(&node_index) {
             remaining_selected = &remaining_selected[1..];
         } else {
-            omitted_prizes += prize;
+            total.add(prize);
         }
     }
 
-    finalize_objective(selection, omitted_prizes)
+    finalize_objective(selection, total)
 }
 
 /// Scores an already-validated selection against sparse `(node, prize)` entries
@@ -49,36 +57,39 @@ pub(crate) fn score_sparse_validated(
     for &node in selection.node_indices() {
         node_marks.mark(node);
     }
-    let mut omitted_prizes = 0.0;
+    let mut total = NonnegExactSum::new();
     for &(node, prize) in sparse_prizes {
         if !node_marks.contains(node) {
-            omitted_prizes += prize;
+            total.add(prize);
         }
     }
-    finalize_objective(selection, omitted_prizes)
+    finalize_objective(selection, total)
 }
 
-fn finalize_objective(selection: &Forest, omitted_prizes: f64) -> Result<f64, ScoreError> {
+fn finalize_objective(selection: &Forest, mut total: NonnegExactSum) -> Result<f64, ScoreError> {
     let costs = selection.graph().edge_costs();
-    let edge_cost: f64 = selection
-        .edge_indices()
-        .iter()
-        .map(|&edge| costs[edge])
-        .sum();
-    let objective = edge_cost + omitted_prizes;
-    if objective.is_finite() {
-        Ok(objective)
-    } else {
-        Err(ScoreError::ObjectiveOverflow)
+    for &edge in selection.edge_indices() {
+        total.add(costs[edge]);
     }
+    total.finish().ok_or(ScoreError::ObjectiveOverflow)
 }
 
-/// Invalid selection for a problem or an objective outside the finite f64 range.
+/// Invalid selection for a problem or an objective outside the finite `f64` range.
+#[non_exhaustive]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScoreError {
+    /// The selection and problem reference different [`crate::Graph`] instances.
     GraphMismatch,
-    ComponentCountMismatch { expected: usize, actual: usize },
+    /// The selection's component count did not match the problem's target tree count.
+    ComponentCountMismatch {
+        /// Component count requested by the problem.
+        expected: usize,
+        /// Component count present in the selection.
+        actual: usize,
+    },
+    /// The problem's required root vertex was not present in the selection.
     MissingRequiredNode(usize),
+    /// The exact sum of selected edge costs and omitted prizes exceeded the finite `f64` range.
     ObjectiveOverflow,
 }
 
@@ -162,6 +173,95 @@ mod tests {
         assert_eq!(
             score(&forest, &overflow_problem).unwrap_err(),
             ScoreError::ObjectiveOverflow
+        );
+    }
+
+    #[test]
+    fn score_is_permutation_invariant_near_f64_max_and_preserves_subnormals() {
+        use super::score_sparse_validated;
+        use crate::{forest::next_down_f64, storage::EpochSet};
+
+        let w0 = 5.26997861866169e307;
+        let w1 = 5.014558995967927e307;
+        let w2 = 7.69239373399354e307;
+        let perms = [
+            [w0, w1, w2],
+            [w0, w2, w1],
+            [w1, w0, w2],
+            [w1, w2, w0],
+            [w2, w0, w1],
+            [w2, w1, w0],
+        ];
+
+        // All 6 edge permutations on a 4-node path with zero prizes return exact f64::MAX.
+        for weights in perms {
+            let graph =
+                Arc::new(Graph::new(4, vec![[0, 1], [1, 2], [2, 3]], weights.to_vec()).unwrap());
+            let forest = Forest::new(Arc::clone(&graph), vec![0, 1, 2, 3], vec![0, 1, 2]).unwrap();
+            let problem = Problem::tree(Arc::clone(&graph), vec![0.0; 4], None).unwrap();
+            assert_eq!(score(&forest, &problem).unwrap(), f64::MAX);
+
+            let mut marks = EpochSet::new(4);
+            assert_eq!(
+                score_sparse_validated(&forest, &[], &mut marks).unwrap(),
+                f64::MAX
+            );
+        }
+
+        // All 6 permutations split across omitted prizes and selected edges agree identically.
+        for weights in perms {
+            let graph = Arc::new(Graph::new(4, vec![[0, 1]], vec![weights[0]]).unwrap());
+            let forest = Forest::new(Arc::clone(&graph), vec![0, 1], vec![0]).unwrap();
+            let prizes = vec![0.0, 0.0, weights[1], weights[2]];
+            let problem = Problem::tree(Arc::clone(&graph), prizes, None).unwrap();
+            assert_eq!(score(&forest, &problem).unwrap(), f64::MAX);
+
+            let mut marks = EpochSet::new(4);
+            let sparse = [(2, weights[1]), (3, weights[2])];
+            assert_eq!(
+                score_sparse_validated(&forest, &sparse, &mut marks).unwrap(),
+                f64::MAX
+            );
+        }
+
+        // Exact overflow threshold vs finite rounding boundary.
+        let half_ulp_max = (f64::MAX - next_down_f64(f64::MAX)) * 0.5;
+        let g2 = Arc::new(Graph::new(2, vec![[0, 1]], vec![f64::MAX]).unwrap());
+        let f_edge = Forest::new(Arc::clone(&g2), vec![0, 1], vec![0]).unwrap();
+        let f_node = Forest::new(Arc::clone(&g2), vec![0], vec![]).unwrap();
+
+        let p_overflow = Problem::tree(Arc::clone(&g2), vec![0.0, half_ulp_max], None).unwrap();
+        let p_finite = Problem::tree(Arc::clone(&g2), vec![0.0, half_ulp_max * 0.5], None).unwrap();
+        assert_eq!(score(&f_edge, &p_overflow).unwrap(), f64::MAX);
+        assert_eq!(score(&f_node, &p_overflow).unwrap(), half_ulp_max);
+
+        let g_pair = Arc::new(Graph::new(3, vec![[0, 1]], vec![f64::MAX]).unwrap());
+        let f_pair = Forest::new(Arc::clone(&g_pair), vec![0, 1], vec![0]).unwrap();
+        let p_exact_ovf =
+            Problem::tree(Arc::clone(&g_pair), vec![0.0, 0.0, half_ulp_max], None).unwrap();
+        let p_exact_ok = Problem::tree(
+            Arc::clone(&g_pair),
+            vec![0.0, 0.0, half_ulp_max * 0.5],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            score(&f_pair, &p_exact_ovf).unwrap_err(),
+            ScoreError::ObjectiveOverflow
+        );
+        assert_eq!(score(&f_pair, &p_exact_ok).unwrap(), f64::MAX);
+        assert_eq!(score(&f_node, &p_finite).unwrap(), half_ulp_max * 0.5);
+
+        // Subnormals are preserved accurately in both dense and sparse scoring.
+        let tiny = f64::from_bits(1);
+        let g_sub = Arc::new(Graph::new(3, vec![[0, 1]], vec![tiny]).unwrap());
+        let f_sub = Forest::new(Arc::clone(&g_sub), vec![0, 1], vec![0]).unwrap();
+        let p_sub = Problem::tree(Arc::clone(&g_sub), vec![0.0, 0.0, tiny], None).unwrap();
+        assert_eq!(score(&f_sub, &p_sub).unwrap(), f64::from_bits(2));
+        let mut marks = EpochSet::new(3);
+        assert_eq!(
+            score_sparse_validated(&f_sub, &[(2, tiny)], &mut marks).unwrap(),
+            f64::from_bits(2)
         );
     }
 }

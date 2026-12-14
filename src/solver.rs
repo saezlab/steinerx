@@ -185,14 +185,23 @@ impl Solver {
         )
     }
 
+    fn ensure_dijkstra_workspace<'a>(
+        graph: &Graph,
+        slot: &'a mut Option<Box<DijkstraWorkspace>>,
+    ) -> Result<&'a mut DijkstraWorkspace, ShortestPathError> {
+        if slot.is_none() {
+            *slot = Some(Box::new(DijkstraWorkspace::try_new(graph.num_nodes())?));
+        }
+        Ok(slot.as_mut().expect("dijkstra workspace initialized"))
+    }
+
     /// Solves a mandatory-terminal Steiner tree problem using Mehlhorn's algorithm
     /// (or an exact bidirectional shortest-path search for two distinct terminals),
     /// sharing the lazily initialized Dijkstra workspace with [`Solver::multi_source_distances`].
     pub fn steiner_tree(&mut self, terminals: &[usize]) -> Result<Solution, SteinerTreeError> {
         let graph = &self.graph;
-        let dijkstra = self
-            .dijkstra
-            .get_or_insert_with(|| Box::new(DijkstraWorkspace::new(graph.num_nodes())));
+        let dijkstra = Self::ensure_dijkstra_workspace(graph, &mut self.dijkstra)
+            .map_err(crate::steiner_tree::map_capacity_err)?;
         let scratch = self
             .mehlhorn
             .get_or_insert_with(|| Box::new(MehlhornScratch::new(graph)));
@@ -226,8 +235,15 @@ impl Solver {
     /// Computes multi-source shortest distances and Voronoi nearest-source labels
     /// from `sources`, reusing the lazily initialized Dijkstra workspace.
     ///
-    /// When `targets` is `Some`, terminates early once all targets settle and
-    /// returns entries aligned with `targets`.
+    /// - When `targets` is `Some`, terminates early once all targets settle and
+    ///   returns entries aligned with `targets`.
+    /// - When `cutoff` is `Some(limit)` (finite and `>= 0.0`), a vertex is
+    ///   included iff its correctly rounded IEEE-754 `f64` shortest-path
+    ///   distance is `<= limit` (vertices beyond `limit` report `f64::INFINITY`
+    ///   and `None`). Passing a returned finite distance back as `cutoff`
+    ///   always includes that vertex.
+    /// - Exported distances are correctly rounded to nearest-even `f64` and
+    ///   nearest-source labels reflect exact path-cost ordering.
     pub fn multi_source_distances(
         &mut self,
         sources: &[usize],
@@ -235,13 +251,12 @@ impl Solver {
         cutoff: Option<f64>,
     ) -> Result<MultiSourceDistances, ShortestPathError> {
         let graph = &self.graph;
-        let dijkstra = self
-            .dijkstra
-            .get_or_insert_with(|| Box::new(DijkstraWorkspace::new(graph.num_nodes())));
-        dijkstra.search(graph, sources, targets, cutoff, false, true)?;
+        let dijkstra = Self::ensure_dijkstra_workspace(graph, &mut self.dijkstra)?;
+        dijkstra.search(graph, sources, targets, cutoff, true)?;
+        let costs = graph.edge_costs();
         Ok(match targets {
-            Some(tgts) => dijkstra.export_for_targets(tgts),
-            None => dijkstra.export_dense(),
+            Some(tgts) => dijkstra.export_for_targets(tgts, costs),
+            None => dijkstra.export_dense(costs),
         })
     }
 

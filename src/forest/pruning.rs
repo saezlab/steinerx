@@ -317,11 +317,17 @@ impl<'a> NodeToLocal<'a> {
     }
 }
 
-/// Build flat CSR adjacency over local candidate indices for the candidate edges.
-fn candidate_node_adjacency(
+/// Shared flat CSR adjacency builder over local candidate indices `0..cand_nodes`.
+///
+/// Preserves distinct neighbor payload widths (`usize` for GW pruning,
+/// `(usize, usize)` for strong pruning) while sharing the degree-counting and
+/// scatter passes.
+fn build_candidate_csr<T: Copy>(
     candidate: &Forest,
     node_to_local: &NodeToLocal<'_>,
-) -> (Vec<usize>, Vec<usize>) {
+    default_entry: T,
+    mut make_entry: impl FnMut(usize, usize) -> T,
+) -> (Vec<usize>, Vec<T>) {
     let cand_nodes = candidate.node_indices.len();
     let endpoints = candidate.graph.endpoints();
     let mut offsets = vec![0; cand_nodes + 1];
@@ -336,50 +342,49 @@ fn candidate_node_adjacency(
     for node in 1..offsets.len() {
         offsets[node] += offsets[node - 1];
     }
-    let mut neighbors = vec![0; 2 * local_edges.len()];
+    let mut neighbors = vec![default_entry; 2 * local_edges.len()];
     let mut next = offsets[..cand_nodes].to_vec();
-    for (u, v) in local_edges {
-        neighbors[next[u]] = v;
-        neighbors[next[v]] = u;
+    for (edge_pos, (u, v)) in local_edges.into_iter().enumerate() {
+        neighbors[next[u]] = make_entry(v, edge_pos);
+        neighbors[next[v]] = make_entry(u, edge_pos);
         next[u] += 1;
         next[v] += 1;
     }
     (offsets, neighbors)
+}
+
+/// Build flat CSR adjacency over local candidate indices for the candidate edges.
+fn candidate_node_adjacency(
+    candidate: &Forest,
+    node_to_local: &NodeToLocal<'_>,
+) -> (Vec<usize>, Vec<usize>) {
+    build_candidate_csr(candidate, node_to_local, 0, |neighbor, _| neighbor)
 }
 
 /// Build flat adjacency over just the candidate vertices and edges.
 fn candidate_adjacency(candidate: &Forest) -> (Vec<usize>, Vec<(usize, usize)>) {
     let node_to_local = NodeToLocal::new(candidate);
-    let mut offsets = vec![0; candidate.node_indices.len() + 1];
-    let mut local_edges = Vec::with_capacity(candidate.edge_indices.len());
-    for &edge in &candidate.edge_indices {
-        let [u, v] = candidate.graph.endpoints()[edge];
-        let (u, v) = (node_to_local.map(u), node_to_local.map(v));
-        offsets[u + 1] += 1;
-        offsets[v + 1] += 1;
-        local_edges.push((u, v));
-    }
-    for node in 1..offsets.len() {
-        offsets[node] += offsets[node - 1];
-    }
-
-    let mut neighbors = vec![(0, 0); 2 * local_edges.len()];
-    let mut next = offsets[..candidate.node_indices.len()].to_vec();
-    for (edge, (u, v)) in local_edges.into_iter().enumerate() {
-        neighbors[next[u]] = (v, edge);
-        neighbors[next[v]] = (u, edge);
-        next[u] += 1;
-        next[v] += 1;
-    }
-    (offsets, neighbors)
+    build_candidate_csr(candidate, &node_to_local, (0, 0), |neighbor, edge| {
+        (neighbor, edge)
+    })
 }
 
-/// Invalid input or a payoff outside the finite floating-point range.
+/// Invalid input or a payoff outside the finite floating-point range during pruning.
+#[non_exhaustive]
 #[derive(Debug, PartialEq, Eq)]
 pub enum PruneError {
+    /// The candidate forest and problem reference different [`crate::Graph`] instances.
     GraphMismatch,
-    ComponentCountMismatch { expected: usize, actual: usize },
+    /// The candidate forest's component count did not match the problem's target tree count.
+    ComponentCountMismatch {
+        /// Component count requested by the problem.
+        expected: usize,
+        /// Component count present in the candidate forest.
+        actual: usize,
+    },
+    /// The problem's required root vertex was not present in the candidate forest.
     MissingRequiredNode(usize),
+    /// Accumulated subtree payoff at the given vertex exceeded the finite `f64` range.
     PayoffOverflow(usize),
 }
 

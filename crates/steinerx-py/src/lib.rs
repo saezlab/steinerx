@@ -44,39 +44,32 @@ fn map_growth_err(err: GrowthError) -> PyErr {
 fn map_prune_err(err: PruneError) -> PyErr {
     match err {
         PruneError::PayoffOverflow(_) => PyOverflowError::new_err(err.to_string()),
-        PruneError::GraphMismatch
-        | PruneError::ComponentCountMismatch { .. }
-        | PruneError::MissingRequiredNode(_) => PyValueError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
 fn map_score_err(err: ScoreError) -> PyErr {
     match err {
         ScoreError::ObjectiveOverflow => PyOverflowError::new_err(err.to_string()),
-        ScoreError::GraphMismatch
-        | ScoreError::ComponentCountMismatch { .. }
-        | ScoreError::MissingRequiredNode(_) => PyValueError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
 fn map_steiner_tree_err(err: SteinerTreeError) -> PyErr {
     match err {
-        SteinerTreeError::CostOverflow => PyOverflowError::new_err(err.to_string()),
-        SteinerTreeError::EmptyGraph
-        | SteinerTreeError::EmptyTerminals
-        | SteinerTreeError::TerminalOutOfRange { .. }
-        | SteinerTreeError::DisconnectedTerminals => PyValueError::new_err(err.to_string()),
+        SteinerTreeError::CostOverflow | SteinerTreeError::CapacityExceeded { .. } => {
+            PyOverflowError::new_err(err.to_string())
+        }
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
 fn map_shortest_path_err(err: ShortestPathError) -> PyErr {
     match err {
-        ShortestPathError::DistanceOverflow { .. } => PyOverflowError::new_err(err.to_string()),
-        ShortestPathError::EmptyGraph
-        | ShortestPathError::EmptySources
-        | ShortestPathError::SourceOutOfRange { .. }
-        | ShortestPathError::TargetOutOfRange { .. }
-        | ShortestPathError::InvalidCutoff { .. } => PyValueError::new_err(err.to_string()),
+        ShortestPathError::DistanceOverflow { .. } | ShortestPathError::CapacityExceeded { .. } => {
+            PyOverflowError::new_err(err.to_string())
+        }
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
