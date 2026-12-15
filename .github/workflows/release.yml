@@ -76,7 +76,7 @@ jobs:
           assert len(tarballs) == 1, tarballs
           with tarfile.open(tarballs[0], "r:gz") as tf:
               names = tf.getnames()
-          for forbidden in ("AGENTS.md", "/private/", "/benchmarks/", "/examples/", "/assets/", "pixi.toml", "pixi.lock"):
+          for forbidden in ("AGENTS.md", "/private/", "/benchmarks/", "/docs/", "/examples/", "/assets/", "pixi.toml", "pixi.lock"):
               bad = [n for n in names if forbidden in n]
               assert not bad, f"unexpected sdist entries for {forbidden}: {bad}"
           for required in ("LICENSE", "NOTICE", "README.md", "src/steiner_tree.rs", "src/shortest_path/dijkstra.rs"):
