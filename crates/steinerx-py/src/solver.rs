@@ -51,11 +51,23 @@ pub(crate) fn py_prize_collecting_tree(
 ) -> PyResult<CoreSolution> {
     let pruning = parse_pruning(pruning)?;
     let graph_arc = graph.inner_arc();
-    let prize_vec = copy_f64_vec(prizes);
+    let num_nodes = graph.num_nodes();
+    let constraint_ok = num_nodes > 0 && required_node.is_none_or(|r| r < num_nodes);
+    let extracted = if constraint_ok {
+        extract_dense_or_sparse_prizes(prizes, num_nodes)?
+    } else {
+        ExtractedPrizes::Dense(copy_f64_vec(prizes))
+    };
     let solution = py
-        .allow_threads(move || {
-            let problem = Problem::tree(graph_arc, prize_vec, required_node)?;
-            solve(&problem, pruning)
+        .allow_threads(move || match extracted {
+            ExtractedPrizes::Sparse(entries) => {
+                let mut solver = Solver::new(graph_arc);
+                solver.prize_collecting_tree_sparse(&entries, required_node, pruning)
+            }
+            ExtractedPrizes::Dense(prize_vec) => {
+                let problem = Problem::tree(graph_arc, prize_vec, required_node)?;
+                solve(&problem, pruning)
+            }
         })
         .map_err(map_solve_err)?;
     Ok(CoreSolution::from_solution(solution))
@@ -98,11 +110,23 @@ pub(crate) fn py_prize_collecting_forest(
 ) -> PyResult<CoreSolution> {
     let pruning = parse_pruning(pruning)?;
     let graph_arc = graph.inner_arc();
-    let prize_vec = copy_f64_vec(prizes);
+    let num_nodes = graph.num_nodes();
+    let constraint_ok = num_nodes > 0 && num_trees >= 1 && num_trees <= num_nodes;
+    let extracted = if constraint_ok {
+        extract_dense_or_sparse_prizes(prizes, num_nodes)?
+    } else {
+        ExtractedPrizes::Dense(copy_f64_vec(prizes))
+    };
     let solution = py
-        .allow_threads(move || {
-            let problem = Problem::forest(graph_arc, prize_vec, num_trees)?;
-            solve(&problem, pruning)
+        .allow_threads(move || match extracted {
+            ExtractedPrizes::Sparse(entries) => {
+                let mut solver = Solver::new(graph_arc);
+                solver.prize_collecting_forest_sparse(&entries, num_trees, pruning)
+            }
+            ExtractedPrizes::Dense(prize_vec) => {
+                let problem = Problem::forest(graph_arc, prize_vec, num_trees)?;
+                solve(&problem, pruning)
+            }
         })
         .map_err(map_solve_err)?;
     Ok(CoreSolution::from_solution(solution))
@@ -194,7 +218,12 @@ impl CoreSolver {
         pruning: &str,
     ) -> PyResult<CoreSolution> {
         let pruning = parse_pruning(pruning)?;
-        let extracted = extract_dense_or_sparse_prizes(prizes, self.num_nodes)?;
+        let constraint_ok = self.num_nodes > 0 && required_node.is_none_or(|r| r < self.num_nodes);
+        let extracted = if constraint_ok {
+            extract_dense_or_sparse_prizes(prizes, self.num_nodes)?
+        } else {
+            ExtractedPrizes::Dense(copy_f64_vec(prizes))
+        };
         let solution = with_locked_gil_released(
             py,
             &self.inner,
@@ -240,7 +269,12 @@ impl CoreSolver {
         pruning: &str,
     ) -> PyResult<CoreSolution> {
         let pruning = parse_pruning(pruning)?;
-        let extracted = extract_dense_or_sparse_prizes(prizes, self.num_nodes)?;
+        let constraint_ok = self.num_nodes > 0 && num_trees >= 1 && num_trees <= self.num_nodes;
+        let extracted = if constraint_ok {
+            extract_dense_or_sparse_prizes(prizes, self.num_nodes)?
+        } else {
+            ExtractedPrizes::Dense(copy_f64_vec(prizes))
+        };
         let solution = with_locked_gil_released(
             py,
             &self.inner,

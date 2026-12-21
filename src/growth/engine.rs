@@ -499,7 +499,12 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
             if !self.clusters.heap_built(other_cluster_index) {
                 let csr =
                     incident_parts.expect("unmaterialized singleton requires CSR incident_parts");
-                self.materialize_inactive_singleton_heap(other_cluster_index, current_time, csr);
+                self.materialize_inactive_singleton_heap(
+                    other_cluster_index,
+                    new_cluster_index,
+                    current_time,
+                    csr,
+                );
             } else {
                 let other = self.clusters.get_mut(other_cluster_index);
                 other
@@ -688,12 +693,17 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
     }
 
     /// Materializes an untouched zero-prize inactive singleton's pairing heap on
-    /// first absorption at `current_time`, directly inserting live incident edge
-    /// parts at `current_time` (equivalent to initial key `0.0` shifted by
-    /// `current_time - active_end_time` with `active_end_time == 0.0`).
+    /// first absorption at `current_time`.
+    ///
+    /// Edges to other untouched zero-prize singletons (or an unmerged root
+    /// singleton) have zero moat on both endpoints and are scheduled directly at
+    /// `current_time + edge_cost`, avoiding immediate pop-and-reschedule churn
+    /// at high-degree hubs. Edges whose opposite endpoint already belongs to
+    /// `new_cluster_index` are now internal and are discarded immediately.
     fn materialize_inactive_singleton_heap(
         &mut self,
         node: usize,
+        new_cluster_index: usize,
         current_time: f64,
         incident_parts: &IncidentParts,
     ) {
@@ -701,12 +711,60 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
         debug_assert!(!self.clusters.heap_built(node));
         debug_assert!(current_time.is_finite());
 
+        let endpoints = self.graph.endpoints();
+        let costs = self.graph.edge_costs();
         let mut heap = PairingHeap::new();
         incident_parts.for_each_part(node, |part| {
-            if !self.edge_parts.is_deleted(part) {
-                let handle = heap.insert(self.heap_arena, current_time, part);
-                self.edge_parts.set(part, false, handle);
+            if self.edge_parts.is_deleted(part) {
+                return;
             }
+            let edge_index = part >> 1;
+            let other_part = part ^ 1;
+            let other_node = endpoints[edge_index][other_part & 1];
+            let key = if !self.clusters.heap_built(other_node) {
+                // Both endpoints are untouched zero-prize inactive singletons
+                // (moat sum 0.0). Fall back to `current_time` on overflow so
+                // `process_edge_event` preserves exact `NonFiniteEventTime`
+                // precedence against simultaneous ties/deactivation.
+                let next_time = current_time + costs[edge_index];
+                if next_time.is_finite() {
+                    next_time
+                } else {
+                    current_time
+                }
+            } else {
+                // Walk up to the current root cluster of `other_node` without
+                // indexing the not-yet-pushed `new_cluster_index`.
+                let mut cur = other_node;
+                loop {
+                    let c = self.clusters.get(cur);
+                    let next = c.merged_into;
+                    if next == NONE {
+                        break;
+                    }
+                    if next == new_cluster_index {
+                        cur = new_cluster_index;
+                        break;
+                    }
+                    cur = if c.skip_up != NONE { c.skip_up } else { next };
+                }
+                if cur == new_cluster_index {
+                    self.edge_parts.mark_deleted(other_part);
+                    return;
+                }
+                if cur == other_node && self.clusters.contains_root(cur) {
+                    let next_time = current_time + costs[edge_index];
+                    if next_time.is_finite() {
+                        next_time
+                    } else {
+                        current_time
+                    }
+                } else {
+                    current_time
+                }
+            };
+            let handle = heap.insert(self.heap_arena, key, part);
+            self.edge_parts.set(part, false, handle);
         });
         let mut cluster = Cluster::inactive_zero_prize(true);
         cluster.edge_parts = heap;

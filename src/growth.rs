@@ -15,7 +15,7 @@ pub(crate) use workspace::GrowthWorkspace;
 use std::{fmt, sync::Arc};
 
 use clusters::{Cluster, DenseClusterStore};
-use edge_parts::OneShotEdgePartTable;
+use edge_parts::{OneShotEdgePartTable, PackedEdgePartTable};
 #[cfg(not(test))]
 use engine::NoopObserver;
 #[cfg(test)]
@@ -219,7 +219,7 @@ pub(crate) fn validate_growth_capacities(
             limit: PairingHeapArena::MAX_HANDLE,
         });
     };
-    if PairingHeapArena::checked_primary_capacity(num_parts).is_none() {
+    if !PairingHeapArena::check_capacity(num_parts) {
         return Err(GrowthError::CapacityExceeded {
             component: "pairing heap",
             requested: num_parts,
@@ -376,13 +376,7 @@ pub(crate) fn grow_moats_with_strategy(
     let id_cap = if use_lazy { num_nodes } else { 2 * num_nodes };
     let mut clusters_deactivation = IndexedMinHeap::with_capacities(num_active_clusters, id_cap);
     let mut clusters_next_edge_event = IndexedMinHeap::with_capacities(num_active_clusters, id_cap);
-    let mut heap_arena =
-        PairingHeapArena::try_with_capacity(num_parts).ok_or(GrowthError::CapacityExceeded {
-            component: "pairing heap",
-            requested: num_parts,
-            limit: PairingHeapArena::MAX_HANDLE,
-        })?;
-    let mut edge_parts = OneShotEdgePartTable::new(num_parts);
+    let mut heap_arena = PairingHeapArena::new();
     let mut phase1_edges = if use_lazy {
         Vec::new()
     } else {
@@ -391,19 +385,37 @@ pub(crate) fn grow_moats_with_strategy(
     let mut inactive_merge_events = Vec::new();
     let mut path_visited = Vec::new();
 
-    let mut engine = GrowthEngine {
-        graph,
-        clusters: &mut clusters,
-        edge_parts: &mut edge_parts,
-        heap_arena: &mut heap_arena,
-        clusters_deactivation: &mut clusters_deactivation,
-        clusters_next_edge_event: &mut clusters_next_edge_event,
-        phase1_edges: &mut phase1_edges,
-        inactive_merge_events: &mut inactive_merge_events,
-        path_visited: &mut path_visited,
-        observer: &mut observer,
+    let current_time = if use_lazy {
+        let mut edge_parts = PackedEdgePartTable::new(num_parts);
+        let mut engine = GrowthEngine {
+            graph,
+            clusters: &mut clusters,
+            edge_parts: &mut edge_parts,
+            heap_arena: &mut heap_arena,
+            clusters_deactivation: &mut clusters_deactivation,
+            clusters_next_edge_event: &mut clusters_next_edge_event,
+            phase1_edges: &mut phase1_edges,
+            inactive_merge_events: &mut inactive_merge_events,
+            path_visited: &mut path_visited,
+            observer: &mut observer,
+        };
+        engine.run(&active_singletons, target_active, true)?
+    } else {
+        let mut edge_parts = OneShotEdgePartTable::new(num_parts);
+        let mut engine = GrowthEngine {
+            graph,
+            clusters: &mut clusters,
+            edge_parts: &mut edge_parts,
+            heap_arena: &mut heap_arena,
+            clusters_deactivation: &mut clusters_deactivation,
+            clusters_next_edge_event: &mut clusters_next_edge_event,
+            phase1_edges: &mut phase1_edges,
+            inactive_merge_events: &mut inactive_merge_events,
+            path_visited: &mut path_visited,
+            observer: &mut observer,
+        };
+        engine.run(&active_singletons, target_active, false)?
     };
-    let current_time = engine.run(&active_singletons, target_active, use_lazy)?;
 
     let mut node_marks = EpochSet::new(num_nodes);
     let mut queue = Vec::new();
@@ -477,7 +489,7 @@ mod capacity_tests {
             })
         ));
 
-        // `2 * num_edges + headroom` exceeding `u32::MAX - 1`.
+        // `2 * num_edges` exceeding `u32::MAX - 1`.
         let half_u32 = (PairingHeapArena::MAX_HANDLE / 2) + 1;
         assert!(matches!(
             validate_growth_capacities(16, half_u32),

@@ -166,6 +166,8 @@ pub(crate) fn extract_dense_or_sparse_prizes(
     array: PyReadonlyArray1<'_, f64>,
     num_nodes: usize,
 ) -> PyResult<ExtractedPrizes> {
+    const SIGN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+
     let view = array.as_array();
     if view.is_standard_layout() {
         if let Some(slice) = view.as_slice() {
@@ -177,19 +179,54 @@ pub(crate) fn extract_dense_or_sparse_prizes(
             }
             let sparse_limit = num_nodes / 4;
             let mut sparse = Vec::new();
-            for (node_index, &val) in slice.iter().enumerate() {
+            let chunks = slice.chunks_exact(8);
+            let rem_start = chunks.len() * 8;
+            for (chunk_idx, chunk) in chunks.enumerate() {
+                let any_nonzero = (chunk[0].to_bits()
+                    | chunk[1].to_bits()
+                    | chunk[2].to_bits()
+                    | chunk[3].to_bits()
+                    | chunk[4].to_bits()
+                    | chunk[5].to_bits()
+                    | chunk[6].to_bits()
+                    | chunk[7].to_bits())
+                    & SIGN_MASK;
+                if any_nonzero == 0 {
+                    continue;
+                }
+                let base = chunk_idx * 8;
+                for (offset, &val) in chunk.iter().enumerate() {
+                    if val == 0.0 {
+                        continue;
+                    }
+                    let node_index = base + offset;
+                    if !val.is_finite() || val < 0.0 {
+                        return Err(map_problem_err(ProblemError::InvalidPrize {
+                            node_index,
+                            prize: val,
+                        }));
+                    }
+                    if sparse.len() >= sparse_limit {
+                        return Ok(ExtractedPrizes::Dense(slice.to_vec()));
+                    }
+                    sparse.push((node_index, val));
+                }
+            }
+            for (offset, &val) in slice[rem_start..].iter().enumerate() {
+                if val == 0.0 {
+                    continue;
+                }
+                let node_index = rem_start + offset;
                 if !val.is_finite() || val < 0.0 {
                     return Err(map_problem_err(ProblemError::InvalidPrize {
                         node_index,
                         prize: val,
                     }));
                 }
-                if val > 0.0 {
-                    if sparse.len() >= sparse_limit {
-                        return Ok(ExtractedPrizes::Dense(slice.to_vec()));
-                    }
-                    sparse.push((node_index, val));
+                if sparse.len() >= sparse_limit {
+                    return Ok(ExtractedPrizes::Dense(slice.to_vec()));
                 }
+                sparse.push((node_index, val));
             }
             return Ok(ExtractedPrizes::Sparse(sparse));
         }

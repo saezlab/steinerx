@@ -1,20 +1,20 @@
-//! Two-tier index-based pairing-heap arena for adaptive Goemans-Williamson growth.
+//! On-demand chunked index-based pairing-heap arena for adaptive Goemans-Williamson growth.
 //!
 //! Adapted from the reference pairing heap in `pcst_fast` (`src/pairing_heap.h`,
 //! commit `25ab31a245b2278848b5a8814924cdb3039b4279`, MIT License).
-//! Uses a non-reallocating contiguous primary slab for single-indirection hot-path
-//! indexing, backed by fixed-size 128 KiB overflow chunks and an intrusive
-//! free-list so stale-node bursts never trigger multi-MiB `Vec` reallocations.
+//! Allocates fixed-size 32 KiB boxed-array chunks on demand with an intrusive
+//! free-list so workspaces never pre-reserve `O(|E|)` memory up front, inner
+//! `h & CHUNK_MASK` indexing requires zero bounds checks, and `clear()` is O(1).
 
 pub(crate) const NONE: usize = usize::MAX;
 const NONE_U32: u32 = u32::MAX;
 
-// 4,096 nodes * 32 bytes = 128 KiB per overflow chunk: well below multi-MiB
-// allocator large-cache thresholds so pathological stale bursts never cause
-// multi-MiB `Vec::realloc` churn across repeated solves.
-const OVERFLOW_SHIFT: usize = 12;
-const OVERFLOW_LEN: usize = 1 << OVERFLOW_SHIFT;
-const OVERFLOW_MASK: usize = OVERFLOW_LEN - 1;
+// 1,024 nodes * 32 bytes = 32 KiB per chunk: fits in L1/L2 cache, stays inside
+// allocator fast paths for tiny sparse queries, and uses 8-byte Box pointers so
+// even multi-million-node dense solves keep the chunk directory in L1 cache.
+const CHUNK_SHIFT: usize = 10;
+const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_LEN - 1;
 
 #[derive(Clone, Copy, Debug)]
 struct HeapNode {
@@ -25,7 +25,16 @@ struct HeapNode {
     payload: u32,
 }
 
+const ZERO_NODE: HeapNode = HeapNode {
+    value: 0.0,
+    child_offset: 0.0,
+    sibling: 0,
+    child: 0,
+    payload: 0,
+};
+
 const _: () = assert!(std::mem::size_of::<HeapNode>() == 32);
+const _: () = assert!(CHUNK_LEN.is_power_of_two());
 
 /// Maximum valid `u32` arena handle (`u32::MAX - 1`, reserving `u32::MAX` as sentinel).
 pub(crate) const MAX_HANDLE: usize = (NONE_U32 as usize) - 1;
@@ -40,29 +49,15 @@ pub(crate) const fn checked_handle(handle: usize) -> Option<u32> {
 }
 
 #[inline]
-pub(crate) const fn checked_primary_capacity(capacity: usize) -> Option<usize> {
-    if capacity == 0 {
-        return Some(0);
-    }
-    let eighth = capacity / 8;
-    let headroom = if eighth > 64 { eighth } else { 64 };
-    match capacity.checked_add(headroom) {
-        Some(primary_cap) if primary_cap < NONE_U32 as usize => Some(primary_cap),
-        _ => None,
-    }
-}
-
-#[inline]
 fn handle_to_u32(handle: usize) -> u32 {
     checked_handle(handle).expect("pairing heap handle exceeds u32::MAX - 1")
 }
 
-/// Shared arena holding all pairing-heap nodes and scratch storage for a solve.
+/// Shared chunked arena holding all pairing-heap nodes and scratch storage for a solve.
 #[derive(Debug)]
 pub(crate) struct PairingHeapArena {
-    primary: Vec<HeapNode>,
-    primary_cap: usize,
-    overflow: Vec<Vec<HeapNode>>,
+    chunks: Vec<Box<[HeapNode; CHUNK_LEN]>>,
+    len: usize,
     free_head: u32,
     scratch: Vec<u32>,
 }
@@ -71,82 +66,48 @@ impl PairingHeapArena {
     pub(crate) const MAX_HANDLE: usize = MAX_HANDLE;
 
     #[inline]
-    pub(crate) const fn checked_primary_capacity(capacity: usize) -> Option<usize> {
-        checked_primary_capacity(capacity)
+    pub(crate) const fn check_capacity(num_parts: usize) -> bool {
+        num_parts <= MAX_HANDLE
     }
 
-    pub(crate) fn try_with_capacity(capacity: usize) -> Option<Self> {
-        let primary_cap = Self::checked_primary_capacity(capacity)?;
-        Some(Self {
-            primary: Vec::with_capacity(primary_cap),
-            primary_cap,
-            overflow: Vec::new(),
+    pub(crate) fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
             free_head: NONE_U32,
             scratch: Vec::new(),
-        })
+        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self::try_with_capacity(capacity)
-            .expect("pairing heap primary capacity exceeds u32::MAX - 1")
-    }
-
+    #[inline]
     pub(crate) fn clear(&mut self) {
-        self.primary.clear();
-        self.overflow.clear();
+        self.len = 0;
         self.free_head = NONE_U32;
         self.scratch.clear();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn overflow_node(&self, handle: usize) -> &HeapNode {
-        debug_assert!(handle >= self.primary_cap);
-        let idx = handle - self.primary_cap;
-        &self.overflow[idx >> OVERFLOW_SHIFT][idx & OVERFLOW_MASK]
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn overflow_node_mut(&mut self, handle: usize) -> &mut HeapNode {
-        debug_assert!(handle >= self.primary_cap);
-        let idx = handle - self.primary_cap;
-        &mut self.overflow[idx >> OVERFLOW_SHIFT][idx & OVERFLOW_MASK]
     }
 
     #[inline(always)]
     fn node(&self, handle: u32) -> &HeapNode {
         let h = handle as usize;
-        match self.primary.get(h) {
-            Some(node) => node,
-            None => self.overflow_node(h),
-        }
+        &self.chunks[h >> CHUNK_SHIFT][h & CHUNK_MASK]
     }
 
     #[inline(always)]
     fn node_mut(&mut self, handle: u32) -> &mut HeapNode {
         let h = handle as usize;
-        if h < self.primary.len() {
-            &mut self.primary[h]
-        } else {
-            self.overflow_node_mut(h)
-        }
+        &mut self.chunks[h >> CHUNK_SHIFT][h & CHUNK_MASK]
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_overflow(&mut self, node: HeapNode) -> u32 {
-        debug_assert_eq!(self.primary.len(), self.primary_cap);
-        if self.overflow.last().is_none_or(|c| c.len() == OVERFLOW_LEN) {
-            self.overflow.push(Vec::with_capacity(OVERFLOW_LEN));
-        }
-        let chunk_idx = self.overflow.len() - 1;
-        let chunk = &mut self.overflow[chunk_idx];
-        let offset = chunk.len();
-        chunk.push(node);
-        let handle = self.primary_cap + ((chunk_idx << OVERFLOW_SHIFT) | offset);
-        handle_to_u32(handle)
+    fn push_chunk(&mut self) {
+        // Zero-initialized heap allocation (`calloc`) converted into a fixed-size
+        // boxed array with zero stack usage; slots are overwritten before read.
+        let chunk: Box<[HeapNode; CHUNK_LEN]> = vec![ZERO_NODE; CHUNK_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("chunk length matches CHUNK_LEN");
+        self.chunks.push(chunk);
     }
 
     fn alloc(&mut self, value: f64, payload: usize) -> u32 {
@@ -165,12 +126,16 @@ impl PairingHeapArena {
             *slot = node;
             self.free_head = next;
             handle
-        } else if self.primary.len() < self.primary_cap {
-            let handle = self.primary.len() as u32;
-            self.primary.push(node);
-            handle
         } else {
-            self.alloc_overflow(node)
+            let handle = self.len;
+            let handle_u32 = handle_to_u32(handle);
+            let chunk_idx = handle >> CHUNK_SHIFT;
+            if chunk_idx == self.chunks.len() {
+                self.push_chunk();
+            }
+            self.chunks[chunk_idx][handle & CHUNK_MASK] = node;
+            self.len = handle + 1;
+            handle_u32
         }
     }
 
@@ -361,11 +326,11 @@ impl PairingHeap {
 
 #[cfg(test)]
 mod tests {
-    use super::{OVERFLOW_LEN, PairingHeap, PairingHeapArena};
+    use super::{CHUNK_LEN, PairingHeap, PairingHeapArena};
 
     #[test]
     fn insert_add_meld_and_pop_in_sorted_order() {
-        let mut arena = PairingHeapArena::with_capacity(8);
+        let mut arena = PairingHeapArena::new();
         let mut h1 = PairingHeap::new();
         let mut h2 = PairingHeap::new();
 
@@ -396,7 +361,7 @@ mod tests {
 
     #[test]
     fn clean_min_discards_invalidated_root_and_preserves_descendant_offsets() {
-        let mut arena = PairingHeapArena::with_capacity(4);
+        let mut arena = PairingHeapArena::new();
         let mut heap = PairingHeap::new();
         let root_handle = heap.insert(&mut arena, 10.0, 0);
         heap.insert(&mut arena, 20.0, 1);
@@ -413,37 +378,39 @@ mod tests {
     }
 
     #[test]
-    fn spills_from_primary_into_overflow_chunks_and_recycles_via_free_head() {
-        // Small primary slab spilling across >2 overflow chunks without ever
-        // reallocating `primary`, exercising boundary handles and cross-tier
-        // intrusive free-list recycling.
-        let mut arena = PairingHeapArena::with_capacity(16);
-        let primary_cap = arena.primary_cap;
-        let primary_ptr = arena.primary.as_ptr();
-        let total = primary_cap + OVERFLOW_LEN * 2 + 17;
+    fn grows_on_demand_across_chunks_recycles_via_free_head_and_reuses_on_clear() {
+        let mut arena = PairingHeapArena::new();
+        assert!(arena.chunks.is_empty());
+
+        // Small allocation creates only 1 chunk.
+        let mut heap = PairingHeap::new();
+        for i in 0..32 {
+            heap.insert(&mut arena, (32 - i) as f64, i);
+        }
+        assert_eq!(arena.chunks.len(), 1);
+        let chunk0_ptr = arena.chunks[0].as_ptr();
+        arena.clear();
+        assert_eq!(arena.len, 0);
+
+        // Allocate across 3 chunks without reallocating chunk 0.
+        let total = CHUNK_LEN * 2 + 17;
         let mut heap = PairingHeap::new();
         let mut handles = Vec::with_capacity(total);
-
         for i in 0..total {
             let key = ((i * 7919) % total) as f64;
             handles.push(heap.insert(&mut arena, key, i));
         }
-        // Primary slab must never reallocate.
-        assert_eq!(arena.primary.len(), primary_cap);
-        assert_eq!(arena.primary.capacity(), primary_cap);
-        assert_eq!(arena.primary.as_ptr(), primary_ptr);
-        assert_eq!(arena.overflow.len(), 3);
-        assert_eq!(arena.overflow[0].len(), OVERFLOW_LEN);
-        assert_eq!(arena.overflow[1].len(), OVERFLOW_LEN);
-        assert_eq!(arena.overflow[2].len(), 17);
+        assert_eq!(arena.chunks.len(), 3);
+        assert_eq!(arena.chunks[0].as_ptr(), chunk0_ptr);
+        let chunk1_ptr = arena.chunks[1].as_ptr();
 
         let boundary_indices = [
             0,
-            primary_cap - 1,
-            primary_cap,
-            primary_cap + OVERFLOW_LEN - 1,
-            primary_cap + OVERFLOW_LEN,
-            primary_cap + OVERFLOW_LEN + 1,
+            CHUNK_LEN - 1,
+            CHUNK_LEN,
+            CHUNK_LEN + 1,
+            CHUNK_LEN * 2 - 1,
+            CHUNK_LEN * 2,
             total - 1,
         ];
         for &idx in &boundary_indices {
@@ -459,61 +426,42 @@ mod tests {
         assert!(popped.windows(2).all(|w| w[0].0 <= w[1].0));
         assert!(heap.is_empty());
 
-        // Re-inserting `total` nodes must reuse both primary and overflow via free_head.
-        let overflow_chunks_before = arena.overflow.len();
-        let tail_len_before = arena.overflow[overflow_chunks_before - 1].len();
+        // Re-inserting `total` nodes must recycle all slots via free_head without
+        // allocating any new chunk.
         for i in 0..total {
             heap.insert(&mut arena, (total - i) as f64, i);
         }
-        assert_eq!(arena.primary.as_ptr(), primary_ptr);
-        assert_eq!(arena.overflow.len(), overflow_chunks_before);
-        assert_eq!(
-            arena.overflow[overflow_chunks_before - 1].len(),
-            tail_len_before
-        );
+        assert_eq!(arena.chunks.len(), 3);
+        assert_eq!(arena.chunks[0].as_ptr(), chunk0_ptr);
+        assert_eq!(arena.chunks[1].as_ptr(), chunk1_ptr);
         assert_eq!(heap.get_min(&arena), Some((1.0, total - 1)));
-    }
 
-    #[test]
-    fn zero_capacity_arena_allocates_directly_in_overflow() {
-        let mut arena = PairingHeapArena::with_capacity(0);
-        assert_eq!(arena.primary_cap, 0);
-        let mut heap = PairingHeap::new();
-        for i in 0..32 {
-            heap.insert(&mut arena, (32 - i) as f64, i);
+        // Clearing and inserting a small batch reuses existing chunk 0 in place.
+        arena.clear();
+        let mut heap2 = PairingHeap::new();
+        for i in 0..10 {
+            heap2.insert(&mut arena, (10 - i) as f64, i);
         }
-        assert!(arena.primary.is_empty());
-        assert_eq!(arena.overflow.len(), 1);
-        assert_eq!(heap.delete_min(&mut arena), Some((1.0, 31)));
+        assert_eq!(arena.len, 10);
+        assert_eq!(arena.chunks[0].as_ptr(), chunk0_ptr);
+        assert_eq!(heap2.delete_min(&mut arena), Some((1.0, 9)));
     }
 
     #[test]
     fn checked_capacity_and_handle_boundaries_match_u32_limits() {
-        use super::{HeapNode, MAX_HANDLE, checked_handle, checked_primary_capacity};
+        use super::{HeapNode, MAX_HANDLE, checked_handle};
 
         assert_eq!(std::mem::size_of::<HeapNode>(), 32);
-        assert_eq!(std::mem::size_of::<HeapNode>() * OVERFLOW_LEN, 128 * 1024);
+        assert_eq!(std::mem::size_of::<HeapNode>() * CHUNK_LEN, 32 * 1024);
 
         assert_eq!(checked_handle(0), Some(0));
         assert_eq!(checked_handle(MAX_HANDLE), Some(u32::MAX - 1));
         assert_eq!(checked_handle(MAX_HANDLE + 1), None);
         assert_eq!(checked_handle(usize::MAX), None);
 
-        assert_eq!(checked_primary_capacity(0), Some(0));
-        assert_eq!(checked_primary_capacity(1), Some(65));
-        assert_eq!(checked_primary_capacity(512), Some(576));
-        assert_eq!(checked_primary_capacity(520), Some(585));
-
-        // Exact upper threshold: largest `c` with `c + c / 8 <= u32::MAX - 1`.
-        let max_valid = (MAX_HANDLE as u64 * 8 / 9) as usize;
-        // Adjust to the exact boundary where primary_cap <= MAX_HANDLE.
-        let mut boundary = max_valid;
-        while checked_primary_capacity(boundary + 1).is_some() {
-            boundary += 1;
-        }
-        assert!(checked_primary_capacity(boundary).is_some());
-        assert_eq!(checked_primary_capacity(boundary + 1), None);
-        assert_eq!(checked_primary_capacity(u32::MAX as usize), None);
-        assert_eq!(checked_primary_capacity(usize::MAX), None);
+        assert!(PairingHeapArena::check_capacity(0));
+        assert!(PairingHeapArena::check_capacity(MAX_HANDLE));
+        assert!(!PairingHeapArena::check_capacity(MAX_HANDLE + 1));
+        assert!(!PairingHeapArena::check_capacity(usize::MAX));
     }
 }

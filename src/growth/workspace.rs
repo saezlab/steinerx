@@ -86,21 +86,11 @@ impl GrowthWorkspace {
         let num_nodes = graph.num_nodes();
         let num_edges = graph.num_edges();
         let num_parts = validate_growth_capacities(num_nodes, num_edges)?;
-        let heap_arena = PairingHeapArena::try_with_capacity(num_parts).ok_or(
-            GrowthError::CapacityExceeded {
-                component: "pairing heap",
-                requested: num_parts,
-                limit: PairingHeapArena::MAX_HANDLE,
-            },
-        )?;
-        // Reserve `2 * num_edges` slots virtually (`Vec::with_capacity` does not
-        // fault untouched pages) so large queries stay on the contiguous primary
-        // slab without hitting `#[cold]` overflow indirection.
         Ok(Self {
             num_nodes,
             clusters: SparseClusterStore::new(num_nodes),
             edge_parts: PackedEdgePartTable::new(num_parts),
-            heap_arena,
+            heap_arena: PairingHeapArena::new(),
             clusters_deactivation: IndexedMinHeap::with_capacities(0, num_nodes),
             clusters_next_edge_event: IndexedMinHeap::with_capacities(0, num_nodes),
             prizes: EpochArray::new(num_nodes),

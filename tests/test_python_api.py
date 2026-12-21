@@ -1198,6 +1198,80 @@ def test_one_shot_sparse_mapping_dispatch_parity_and_validation() -> None:
         prize_collecting_tree(g, prizes={0: True})
     with pytest.raises(KeyError):
         prize_collecting_tree(g, prizes={0: 1.0}, required_node=999)
+
+
+def test_one_shot_sparse_numpy_array_parity_and_validation() -> None:
+    # Non-multiple-of-8 vertex count exercises both 8-wide chunk skipping and tail loop.
+    n = 133
+    edges = np.array(
+        [[i, (i + 1) % n] for i in range(n)] + [[i, (i + 7) % n] for i in range(n)],
+        dtype=np.int64,
+    )
+    costs = np.linspace(0.7, 3.2, len(edges), dtype=np.float64)
+    g = Graph.from_arrays(edges, edge_costs=costs, num_nodes=n)
+    solver = Solver(g)
+
+    sparse_dict = {0: 9.5, 7: 8.0, 15: 7.25, 132: 11.0}
+    sparse_arr = np.full(n, -0.0, dtype=np.float64)
+    for k, v in sparse_dict.items():
+        sparse_arr[k] = v
+    # Non-contiguous view (stride != 1) exercising fallback path.
+    strided_buf = np.zeros(2 * n, dtype=np.float64)
+    strided_buf[::2] = sparse_arr
+    strided_view = strided_buf[::2]
+
+    for pruning in ("strong", "gw"):
+        for req in (None, 0, 132):
+            exp = prize_collecting_tree(
+                g, prizes=sparse_dict, required_node=req, pruning=pruning
+            )
+            for arr in (sparse_arr, strided_view):
+                got_one = prize_collecting_tree(
+                    g, prizes=arr, required_node=req, pruning=pruning
+                )
+                got_reused = solver.prize_collecting_tree(
+                    prizes=arr, required_node=req, pruning=pruning
+                )
+                for sol in (got_one, got_reused):
+                    np.testing.assert_array_equal(sol.node_indices, exp.node_indices)
+                    np.testing.assert_array_equal(sol.edge_indices, exp.edge_indices)
+                    assert sol.objective == exp.objective
+
+        for k in (1, 3):
+            exp_f = prize_collecting_forest(
+                g, prizes=sparse_dict, num_trees=k, pruning=pruning
+            )
+            got_f = prize_collecting_forest(
+                g, prizes=sparse_arr, num_trees=k, pruning=pruning
+            )
+            got_f_reused = solver.prize_collecting_forest(
+                prizes=sparse_arr, num_trees=k, pruning=pruning
+            )
+            for sol in (got_f, got_f_reused):
+                np.testing.assert_array_equal(sol.node_indices, exp_f.node_indices)
+                np.testing.assert_array_equal(sol.edge_indices, exp_f.edge_indices)
+                assert sol.objective == exp_f.objective
+
+    # Invalid prizes detected across 8-wide chunks and tail indices.
+    for bad_idx in (0, 1, 7, 8, 15, 127, 128, 132):
+        for bad_val in (-0.25, math.nan, math.inf):
+            bad = np.zeros(n, dtype=np.float64)
+            bad[bad_idx] = bad_val
+            with pytest.raises(ValueError):
+                prize_collecting_tree(g, prizes=bad)
+            with pytest.raises(ValueError):
+                solver.prize_collecting_tree(prizes=bad)
+
+    # Constraint errors retain precedence over invalid prize values on one-shot and Solver.
+    bad_vals = np.full(n, math.nan, dtype=np.float64)
+    with pytest.raises(ValueError, match="num_trees"):
+        prize_collecting_forest(g, prizes=bad_vals, num_trees=0)
+    with pytest.raises(ValueError, match="num_trees"):
+        solver.prize_collecting_forest(prizes=bad_vals, num_trees=0)
+    with pytest.raises(ValueError, match="num_trees"):
+        prize_collecting_forest(g, prizes=bad_vals, num_trees=n + 1)
+    with pytest.raises(ValueError, match="num_trees"):
+        solver.prize_collecting_forest(prizes=bad_vals, num_trees=n + 1)
     # Error ordering: invalid prize value is raised before invalid required_node.
     with pytest.raises(ValueError):
         prize_collecting_tree(g, prizes={0: -1.0}, required_node=999)

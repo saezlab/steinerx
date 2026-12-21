@@ -1842,3 +1842,156 @@ fn solver_recovers_after_errors_and_handles_generation_wraparound() {
         assert_eq!(got.objective().to_bits(), expected.objective().to_bits());
     }
 }
+
+#[test]
+fn large_sparse_workspace_hub_absorption_wraparound_and_dense_promotion_match_stateless() {
+    // n = 5,000 exceeds DENSE_DIRECT_THRESHOLD across all adaptive workspace
+    // tables (EpochSet, EpochArray, SparsePool, PackedEdgePartTable, IndexedMinHeap).
+    let n = 5_000usize;
+    let mut edges = Vec::with_capacity(n * 2 + 900);
+    let mut costs = Vec::with_capacity(n * 2 + 900);
+
+    // Ring + chord backbone with unique continuous weights.
+    for i in 0..n {
+        edges.push([i, (i + 1) % n]);
+        costs.push(1.0 + (i as f64) * 1.13e-4);
+        edges.push([i, (i + 13) % n]);
+        costs.push(2.3 + (i as f64) * 1.71e-4);
+    }
+    // Hub 0 (400 spokes) and Hub 1 (300 spokes, overlapping spokes create
+    // internal edges upon hub absorption as well as shared triangles).
+    for s in 2..402 {
+        edges.push([0, s]);
+        costs.push(0.4 + (s as f64) * 2.1e-3);
+    }
+    for s in 2..302 {
+        edges.push([1, s]);
+        costs.push(0.55 + (s as f64) * 2.7e-3);
+    }
+    // Direct edge between hubs and to a dedicated root vertex (node 4999).
+    edges.push([0, 1]);
+    costs.push(0.35);
+    edges.push([0, 4999]);
+    costs.push(1.45);
+    edges.push([1, 4999]);
+    costs.push(1.85);
+
+    let graph = Arc::new(Graph::new(n, edges, costs).unwrap());
+    let mut solver = Solver::new(Arc::clone(&graph));
+    solver.force_generation_near_wrap();
+
+    type SparseCase<'a> = (&'a [(usize, f64)], Option<usize>, usize, Pruning);
+    let sparse_cases: &[SparseCase<'_>] = &[
+        // Absorbs hub 0, then hub 1 (internal edges + untouched spokes).
+        (
+            &[(5, 6.0), (250, 6.0), (350, 5.0)],
+            None,
+            1,
+            Pruning::Strong,
+        ),
+        // Rooted at 4999 adjacent to both hubs; triggers GW pruning too.
+        (
+            &[(10, 8.0), (150, 7.0), (380, 6.0)],
+            Some(4999),
+            1,
+            Pruning::Gw,
+        ),
+        // Crosses generation wrap while still in Sparse mode.
+        (
+            &[(1000, 12.0), (1020, 11.0), (3000, 4.0)],
+            None,
+            1,
+            Pruning::Strong,
+        ),
+        // Forest query with 3 components.
+        (
+            &[(20, 5.0), (2000, 5.0), (4000, 5.0), (4005, 5.0)],
+            None,
+            3,
+            Pruning::Gw,
+        ),
+        // Tiny prizes that deactivate immediately without connecting.
+        (
+            &[(50, 0.05), (500, 0.05), (2500, 0.05)],
+            None,
+            1,
+            Pruning::Strong,
+        ),
+    ];
+
+    for &(sparse, req, num_trees, pruning) in sparse_cases {
+        let mut dense = vec![0.0; n];
+        for &(u, p) in sparse {
+            dense[u] = p;
+        }
+        let prob = if num_trees == 1 {
+            Problem::tree(Arc::clone(&graph), dense, req).unwrap()
+        } else {
+            Problem::forest(Arc::clone(&graph), dense, num_trees).unwrap()
+        };
+        let eager = grow_moats_with_strategy(&prob, InitStrategy::Eager).unwrap();
+        let lazy = grow_moats_with_strategy(&prob, InitStrategy::Lazy).unwrap();
+        assert_eq!(
+            lazy.candidate().node_indices(),
+            eager.candidate().node_indices()
+        );
+        assert_eq!(
+            lazy.candidate().edge_indices(),
+            eager.candidate().edge_indices()
+        );
+
+        let expected = solve(&prob, pruning).unwrap();
+        let got = if num_trees == 1 {
+            solver
+                .prize_collecting_tree_sparse(sparse, req, pruning)
+                .unwrap()
+        } else {
+            solver
+                .prize_collecting_forest_sparse(sparse, num_trees, pruning)
+                .unwrap()
+        };
+        assert_eq!(got.node_indices(), expected.node_indices());
+        assert_eq!(got.edge_indices(), expected.edge_indices());
+        assert_eq!(got.objective().to_bits(), expected.objective().to_bits());
+    }
+
+    // Dense query promotes all adaptive workspace tables from Sparse -> Dense.
+    let dense_prizes: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 2 == 0 {
+                1.5 + (i % 17) as f64 * 0.13
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let dense_prob = Problem::tree(Arc::clone(&graph), dense_prizes.clone(), None).unwrap();
+    let dense_expected = solve(&dense_prob, Pruning::Strong).unwrap();
+    let dense_got = solver
+        .prize_collecting_tree(&dense_prizes, None, Pruning::Strong)
+        .unwrap();
+    assert_eq!(dense_got.node_indices(), dense_expected.node_indices());
+    assert_eq!(dense_got.edge_indices(), dense_expected.edge_indices());
+    assert_eq!(
+        dense_got.objective().to_bits(),
+        dense_expected.objective().to_bits()
+    );
+
+    // Sparse query AFTER dense promotion must still match stateless exactly.
+    let post_sparse = &[(5, 6.0), (250, 6.0), (350, 5.0)];
+    let mut post_dense = vec![0.0; n];
+    for &(u, p) in post_sparse {
+        post_dense[u] = p;
+    }
+    let post_prob = Problem::tree(Arc::clone(&graph), post_dense, None).unwrap();
+    let post_expected = solve(&post_prob, Pruning::Strong).unwrap();
+    let post_got = solver
+        .prize_collecting_tree_sparse(post_sparse, None, Pruning::Strong)
+        .unwrap();
+    assert_eq!(post_got.node_indices(), post_expected.node_indices());
+    assert_eq!(post_got.edge_indices(), post_expected.edge_indices());
+    assert_eq!(
+        post_got.objective().to_bits(),
+        post_expected.objective().to_bits()
+    );
+}

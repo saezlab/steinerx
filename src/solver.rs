@@ -5,8 +5,13 @@ use crate::steiner_tree::SteinerTreeStats;
 use crate::{
     Constraint, Forest, Graph, GrowthError, MultiSourceDistances, Problem, ProblemError,
     PruneError, ScoreError, ShortestPathError, SteinerTreeError, grow_moats,
-    growth::GrowthWorkspace, gw_prune, score, shortest_path::DijkstraWorkspace,
-    steiner_tree::MehlhornScratch, strong_prune,
+    growth::{GrowthWorkspace, policy::LAZY_CSR_MIN_EDGES},
+    gw_prune,
+    problem::{validate_and_canonicalize_prize, validate_dense_prize_len},
+    score,
+    shortest_path::DijkstraWorkspace,
+    steiner_tree::MehlhornScratch,
+    strong_prune,
 };
 
 /// Pruning strategy applied after adaptive Goemans-Williamson moat growth.
@@ -331,6 +336,85 @@ pub fn solve(problem: &Problem, pruning: Pruning) -> Result<Solution, SolveError
     Ok(Solution { forest, objective })
 }
 
+/// Extracts sparse positive `(node_index, prize)` entries from a dense slice if
+/// the positive count stays below `num_nodes / 4`, returning `Ok(None)` when
+/// the input is dense. Validates all entries before returning `Ok(Some(_))`.
+fn try_extract_sparse_prizes(
+    num_nodes: usize,
+    prizes: &[f64],
+) -> Result<Option<Vec<(usize, f64)>>, ProblemError> {
+    const SIGN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+
+    validate_dense_prize_len(num_nodes, prizes.len())?;
+    let sparse_limit = num_nodes / 4;
+    let mut sparse = Vec::new();
+    let chunks = prizes.chunks_exact(8);
+    let rem_start = chunks.len() * 8;
+    for (chunk_idx, chunk) in chunks.enumerate() {
+        let any_nonzero = (chunk[0].to_bits()
+            | chunk[1].to_bits()
+            | chunk[2].to_bits()
+            | chunk[3].to_bits()
+            | chunk[4].to_bits()
+            | chunk[5].to_bits()
+            | chunk[6].to_bits()
+            | chunk[7].to_bits())
+            & SIGN_MASK;
+        if any_nonzero == 0 {
+            continue;
+        }
+        let base = chunk_idx * 8;
+        for (offset, &raw) in chunk.iter().enumerate() {
+            if raw == 0.0 {
+                continue;
+            }
+            let prize = validate_and_canonicalize_prize(base + offset, raw)?;
+            if sparse.len() >= sparse_limit {
+                return Ok(None);
+            }
+            sparse.push((base + offset, prize));
+        }
+    }
+    for (offset, &raw) in prizes[rem_start..].iter().enumerate() {
+        if raw == 0.0 {
+            continue;
+        }
+        let prize = validate_and_canonicalize_prize(rem_start + offset, raw)?;
+        if sparse.len() >= sparse_limit {
+            return Ok(None);
+        }
+        sparse.push((rem_start + offset, prize));
+    }
+    Ok(Some(sparse))
+}
+
+fn solve_one_shot(
+    graph: Arc<Graph>,
+    prizes: Vec<f64>,
+    constraint: Constraint,
+) -> Result<Solution, SolveError> {
+    let num_nodes = graph.num_nodes();
+    constraint.validate(num_nodes)?;
+    if graph.num_edges() >= LAZY_CSR_MIN_EDGES {
+        if let Some(sparse) = try_extract_sparse_prizes(num_nodes, &prizes)? {
+            let mut solver = Solver::new(graph);
+            return match constraint {
+                Constraint::Tree { required_node } => {
+                    solver.prize_collecting_tree_sparse(&sparse, required_node, Pruning::Strong)
+                }
+                Constraint::Forest { num_trees } => {
+                    solver.prize_collecting_forest_sparse(&sparse, num_trees, Pruning::Strong)
+                }
+            };
+        }
+    }
+    let problem = match constraint {
+        Constraint::Tree { required_node } => Problem::tree(graph, prizes, required_node)?,
+        Constraint::Forest { num_trees } => Problem::forest(graph, prizes, num_trees)?,
+    };
+    solve(&problem, Pruning::Strong)
+}
+
 /// Solves the prize-collecting Steiner tree problem with adaptive GW growth
 /// followed by strong pruning.
 ///
@@ -352,8 +436,7 @@ pub fn prize_collecting_tree(
     prizes: Vec<f64>,
     required_node: Option<usize>,
 ) -> Result<Solution, SolveError> {
-    let problem = Problem::tree(graph, prizes, required_node)?;
-    solve(&problem, Pruning::Strong)
+    solve_one_shot(graph, prizes, Constraint::Tree { required_node })
 }
 
 /// Solves the prize-collecting Steiner forest problem for exactly `num_trees`
@@ -378,8 +461,7 @@ pub fn prize_collecting_forest(
     prizes: Vec<f64>,
     num_trees: usize,
 ) -> Result<Solution, SolveError> {
-    let problem = Problem::forest(graph, prizes, num_trees)?;
-    solve(&problem, Pruning::Strong)
+    solve_one_shot(graph, prizes, Constraint::Forest { num_trees })
 }
 
 /// Error returned by the high-level Steiner solvers.
@@ -545,6 +627,100 @@ mod tests {
             assert_eq!(reused.node_indices(), fresh.node_indices());
             assert_eq!(reused.edge_indices(), fresh.edge_indices());
             assert_eq!(reused.objective().to_bits(), fresh.objective().to_bits());
+        }
+    }
+
+    #[test]
+    fn one_shot_sparse_fast_path_matches_problem_solve_and_error_precedence() {
+        use super::{SolveError, prize_collecting_forest, prize_collecting_tree, solve};
+        use crate::{Graph, Problem, ProblemError, Pruning};
+
+        // 133 nodes (not a multiple of 8 -> exercises both 8-wide chunks and tail)
+        // and 266 edges (>= LAZY_CSR_MIN_EDGES).
+        let n = 133usize;
+        let mut edges = Vec::with_capacity(2 * n);
+        let mut costs = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            edges.push([i, (i + 1) % n]);
+            costs.push(1.0 + (i as f64) * 0.013);
+            edges.push([i, (i + 7) % n]);
+            costs.push(2.1 + (i as f64) * 0.017);
+        }
+        let graph = Arc::new(Graph::new(n, edges, costs).unwrap());
+
+        // Sparse, all-zero (with -0.0), and dense (> n/4) cases match Problem + solve exactly.
+        let mut sparse_prizes = vec![-0.0; n];
+        for &(u, p) in &[(0, 9.5), (7, 8.0), (15, 7.25), (132, 11.0)] {
+            sparse_prizes[u] = p;
+        }
+        let all_zero = vec![-0.0; n];
+        let dense_prizes: Vec<f64> = (0..n)
+            .map(|i| {
+                if i % 2 == 0 {
+                    2.0 + (i % 5) as f64
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        for prizes in [&sparse_prizes, &all_zero, &dense_prizes] {
+            for req in [None, Some(0), Some(132)] {
+                let expected = solve(
+                    &Problem::tree(Arc::clone(&graph), prizes.clone(), req).unwrap(),
+                    Pruning::Strong,
+                )
+                .unwrap();
+                let got = prize_collecting_tree(Arc::clone(&graph), prizes.clone(), req).unwrap();
+                assert_eq!(got.node_indices(), expected.node_indices());
+                assert_eq!(got.edge_indices(), expected.edge_indices());
+                assert_eq!(got.objective().to_bits(), expected.objective().to_bits());
+            }
+            for k in [1, 3] {
+                let expected = solve(
+                    &Problem::forest(Arc::clone(&graph), prizes.clone(), k).unwrap(),
+                    Pruning::Strong,
+                )
+                .unwrap();
+                let got = prize_collecting_forest(Arc::clone(&graph), prizes.clone(), k).unwrap();
+                assert_eq!(got.node_indices(), expected.node_indices());
+                assert_eq!(got.edge_indices(), expected.edge_indices());
+                assert_eq!(got.objective().to_bits(), expected.objective().to_bits());
+            }
+        }
+
+        // Constraint errors take precedence over prize length mismatch and invalid prizes.
+        assert!(matches!(
+            prize_collecting_tree(Arc::clone(&graph), vec![f64::NAN], Some(n)),
+            Err(SolveError::Problem(ProblemError::RequiredNodeOutOfRange {
+                node: 133,
+                num_nodes: 133
+            }))
+        ));
+        assert!(matches!(
+            prize_collecting_forest(Arc::clone(&graph), vec![-1.0], 0),
+            Err(SolveError::Problem(ProblemError::ZeroTrees))
+        ));
+        assert!(matches!(
+            prize_collecting_forest(Arc::clone(&graph), vec![-1.0], n + 1),
+            Err(SolveError::Problem(ProblemError::TooManyTrees {
+                num_trees: 134,
+                num_nodes: 133
+            }))
+        ));
+        // Invalid prizes detected at every offset inside 8-wide chunks and in the tail.
+        for &bad_idx in &[0usize, 1, 7, 8, 15, 127, 128, 132] {
+            for &bad_val in &[-0.1, f64::NAN, f64::INFINITY] {
+                let mut bad = vec![0.0; n];
+                bad[bad_idx] = bad_val;
+                assert!(matches!(
+                    prize_collecting_tree(Arc::clone(&graph), bad, None),
+                    Err(SolveError::Problem(ProblemError::InvalidPrize {
+                        node_index,
+                        ..
+                    })) if node_index == bad_idx
+                ));
+            }
         }
     }
 }

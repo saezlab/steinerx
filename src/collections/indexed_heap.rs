@@ -1,10 +1,21 @@
 //! Indexed binary min-heap with deterministic `(value, id)` tie-breaking.
 //!
-//! Uses `0` as the absent sentinel in `positions` (`idx + 1` when present) so
-//! large sparse workspaces stay zero-initialized (`calloc`) without faulting
-//! untouched pages and reset in O(|heap|) via [`IndexedMinHeap::clear`].
+//! Uses `0` as the absent sentinel (`idx + 1` when present). For large ID
+//! domains with sparse heap occupancy, tracks `id -> position` in a compact
+//! backward-shift open-addressed table (allocating zero bytes until first
+//! insert) and transparently promotes to a dense `Vec<u32>` if heap occupancy
+//! grows large.
+
+use crate::storage::fib_hash;
 
 const ABSENT: u32 = 0;
+/// ID capacities up to this size start directly in dense `Vec<u32>` mode (<= 8 KiB).
+const DENSE_DIRECT_THRESHOLD: usize = 2048;
+/// Initial power-of-two capacity in sparse position mode (32 * 16 B = 512 B).
+const SPARSE_INIT_CAP: usize = 32;
+/// Maximum power-of-two slot capacity kept in sparse position mode (2,048 * 16 B = 32 KiB,
+/// holding up to 1,024 live heap items in L1/L2 cache before promoting to dense indexing).
+const SPARSE_MAX_CAP: usize = 2048;
 
 #[inline]
 fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
@@ -15,6 +26,64 @@ fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PosSlot {
+    id: usize,
+    pos: u32,
+}
+
+impl Default for PosSlot {
+    fn default() -> Self {
+        Self { id: 0, pos: ABSENT }
+    }
+}
+
+#[derive(Debug)]
+enum Positions {
+    Sparse {
+        slots: Vec<PosSlot>,
+        shift: u32,
+        id_capacity: usize,
+    },
+    Dense(Vec<u32>),
+}
+
+#[inline(always)]
+fn insert_fresh_sparse(slots: &mut [PosSlot], shift: u32, id: usize, pos: u32) {
+    let mask = slots.len() - 1;
+    let mut idx = fib_hash(id, shift);
+    while slots[idx].pos != ABSENT {
+        idx = (idx + 1) & mask;
+    }
+    slots[idx] = PosSlot { id, pos };
+}
+
+#[inline]
+fn remove_sparse(slots: &mut [PosSlot], shift: u32, id: usize) {
+    let mask = slots.len() - 1;
+    let mut idx = fib_hash(id, shift);
+    while slots[idx].pos != ABSENT {
+        if slots[idx].id == id {
+            let mut hole = idx;
+            let mut cur = (hole + 1) & mask;
+            while slots[cur].pos != ABSENT {
+                let ideal = fib_hash(slots[cur].id, shift);
+                let dist_cur = cur.wrapping_sub(ideal) & mask;
+                let dist_hole = hole.wrapping_sub(ideal) & mask;
+                if dist_hole < dist_cur {
+                    slots[hole] = slots[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            slots[hole].pos = ABSENT;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    debug_assert!(false, "id {id} not in sparse position table");
+}
+
 /// An indexed binary min-heap keyed by finite `f64` values with `usize` IDs.
 ///
 /// Ties are broken deterministically by smaller `id`. After warmup, operations
@@ -22,7 +91,7 @@ fn entry_less(a: (f64, usize), b: (f64, usize)) -> bool {
 #[derive(Debug)]
 pub(crate) struct IndexedMinHeap {
     heap: Vec<(f64, usize)>,
-    positions: Vec<u32>,
+    positions: Positions,
 }
 
 impl IndexedMinHeap {
@@ -49,9 +118,20 @@ impl IndexedMinHeap {
     }
 
     pub(crate) fn with_capacities(heap_capacity: usize, id_capacity: usize) -> Self {
+        let positions = if id_capacity <= DENSE_DIRECT_THRESHOLD
+            || heap_capacity.saturating_mul(4) >= id_capacity
+        {
+            Positions::Dense(vec![ABSENT; id_capacity])
+        } else {
+            Positions::Sparse {
+                slots: Vec::new(),
+                shift: 0,
+                id_capacity,
+            }
+        };
         Self {
             heap: Vec::with_capacity(heap_capacity),
-            positions: vec![ABSENT; id_capacity],
+            positions,
         }
     }
 
@@ -63,8 +143,25 @@ impl IndexedMinHeap {
 
     #[inline]
     pub(crate) fn clear(&mut self) {
-        for &(_, id) in &self.heap {
-            self.positions[id] = ABSENT;
+        match &mut self.positions {
+            Positions::Dense(positions) => {
+                for &(_, id) in &self.heap {
+                    positions[id] = ABSENT;
+                }
+            }
+            Positions::Sparse { slots, shift, .. } => {
+                if !slots.is_empty() {
+                    if slots.len() <= self.heap.len().saturating_mul(8) {
+                        for s in slots.iter_mut() {
+                            s.pos = ABSENT;
+                        }
+                    } else {
+                        for &(_, id) in &self.heap {
+                            remove_sparse(slots, *shift, id);
+                        }
+                    }
+                }
+            }
         }
         self.heap.clear();
     }
@@ -74,9 +171,147 @@ impl IndexedMinHeap {
         self.heap.iter().map(|&(_, id)| id)
     }
 
+    #[inline(always)]
+    fn get_pos(&self, id: usize) -> u32 {
+        match &self.positions {
+            Positions::Dense(positions) => {
+                if id < positions.len() {
+                    positions[id]
+                } else {
+                    ABSENT
+                }
+            }
+            Positions::Sparse { slots, shift, .. } => {
+                if slots.is_empty() {
+                    return ABSENT;
+                }
+                let mask = slots.len() - 1;
+                let mut idx = fib_hash(id, *shift);
+                while slots[idx].pos != ABSENT {
+                    if slots[idx].id == id {
+                        return slots[idx].pos;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                ABSENT
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn set_existing_pos(&mut self, id: usize, pos: u32) {
+        debug_assert_ne!(pos, ABSENT);
+        match &mut self.positions {
+            Positions::Dense(positions) => {
+                positions[id] = pos;
+            }
+            Positions::Sparse { slots, shift, .. } => {
+                let mask = slots.len() - 1;
+                let mut idx = fib_hash(id, *shift);
+                while slots[idx].pos != ABSENT {
+                    if slots[idx].id == id {
+                        slots[idx].pos = pos;
+                        return;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                debug_assert!(false, "id {id} missing from sparse position table");
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_pos(&mut self, id: usize) {
+        match &mut self.positions {
+            Positions::Dense(positions) => {
+                positions[id] = ABSENT;
+            }
+            Positions::Sparse { slots, shift, .. } => {
+                remove_sparse(slots, *shift, id);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_pos_for_pushed(&mut self, id: usize, pos: u32) {
+        match &mut self.positions {
+            Positions::Dense(positions) => {
+                if id >= positions.len() {
+                    positions.resize(id + 1, ABSENT);
+                }
+                debug_assert_eq!(positions[id], ABSENT, "id {id} already in heap");
+                positions[id] = pos;
+            }
+            Positions::Sparse { slots, shift, .. } => {
+                if slots.is_empty() || self.heap.len() * 2 > slots.len() {
+                    self.grow_or_promote_positions();
+                } else {
+                    debug_assert!(
+                        {
+                            let mask = slots.len() - 1;
+                            let mut idx = fib_hash(id, *shift);
+                            let mut found = false;
+                            while slots[idx].pos != ABSENT {
+                                if slots[idx].id == id {
+                                    found = true;
+                                    break;
+                                }
+                                idx = (idx + 1) & mask;
+                            }
+                            !found
+                        },
+                        "id {id} already in heap"
+                    );
+                    insert_fresh_sparse(slots, *shift, id, pos);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_or_promote_positions(&mut self) {
+        let Positions::Sparse {
+            slots,
+            shift,
+            id_capacity,
+        } = &mut self.positions
+        else {
+            return;
+        };
+
+        let next_cap = if slots.is_empty() {
+            SPARSE_INIT_CAP
+        } else {
+            slots.len() * 2
+        };
+
+        let max_live_id = self.heap.iter().map(|&(_, id)| id).max().unwrap_or(0);
+        let dense_len = (*id_capacity).max(max_live_id.saturating_add(1));
+
+        // Promote to dense once sparse slots would exceed the L1/L2 cap or
+        // match dense storage (4 B/id).
+        if next_cap > SPARSE_MAX_CAP || next_cap.saturating_mul(4) >= dense_len {
+            let mut dense = vec![ABSENT; dense_len];
+            for (i, &(_, id)) in self.heap.iter().enumerate() {
+                dense[id] = (i + 1) as u32;
+            }
+            self.positions = Positions::Dense(dense);
+            return;
+        }
+
+        let new_shift = 64 - next_cap.trailing_zeros();
+        let mut new_slots = vec![PosSlot::default(); next_cap];
+        for (i, &(_, id)) in self.heap.iter().enumerate() {
+            insert_fresh_sparse(&mut new_slots, new_shift, id, (i + 1) as u32);
+        }
+        *slots = new_slots;
+        *shift = new_shift;
+    }
+
     #[inline]
     pub(crate) fn contains(&self, id: usize) -> bool {
-        id < self.positions.len() && self.positions[id] != ABSENT
+        self.get_pos(id) != ABSENT
     }
 
     #[inline]
@@ -86,11 +321,11 @@ impl IndexedMinHeap {
 
     pub(crate) fn pop_min(&mut self) -> Option<(f64, usize)> {
         let min = self.heap.first().copied()?;
-        self.positions[min.1] = ABSENT;
+        self.remove_pos(min.1);
         let last = self.heap.pop().unwrap();
         if !self.heap.is_empty() {
             self.heap[0] = last;
-            self.positions[last.1] = 1;
+            self.set_existing_pos(last.1, 1);
             self.sift_down(0);
         }
         Some(min)
@@ -98,21 +333,17 @@ impl IndexedMinHeap {
 
     pub(crate) fn insert(&mut self, value: f64, id: usize) {
         debug_assert!(!value.is_nan());
-        if id >= self.positions.len() {
-            self.positions.resize(id + 1, ABSENT);
-        }
-        debug_assert_eq!(self.positions[id], ABSENT, "id {id} already in heap");
         let idx = self.heap.len();
         let pos = Self::checked_position(idx).expect("indexed heap capacity exceeds u32::MAX");
         self.heap.push((value, id));
-        self.positions[id] = pos;
+        self.insert_pos_for_pushed(id, pos);
         self.sift_up(idx);
     }
 
     #[cfg(test)]
     pub(crate) fn decrease_key(&mut self, new_value: f64, id: usize) {
         debug_assert!(!new_value.is_nan());
-        let pos = self.positions[id];
+        let pos = self.get_pos(id);
         debug_assert_ne!(pos, ABSENT, "id {id} not in heap");
         let idx = (pos - 1) as usize;
         debug_assert!(
@@ -127,17 +358,15 @@ impl IndexedMinHeap {
     /// strictly smaller than the current key. Returns `true` if inserted or improved.
     pub(crate) fn push_or_decrease_key(&mut self, value: f64, id: usize) -> bool {
         debug_assert!(!value.is_nan());
-        if id < self.positions.len() {
-            let pos = self.positions[id];
-            if pos != ABSENT {
-                let idx = (pos - 1) as usize;
-                if value < self.heap[idx].0 {
-                    self.heap[idx].0 = value;
-                    self.sift_up(idx);
-                    return true;
-                }
-                return false;
+        let pos = self.get_pos(id);
+        if pos != ABSENT {
+            let idx = (pos - 1) as usize;
+            if value < self.heap[idx].0 {
+                self.heap[idx].0 = value;
+                self.sift_up(idx);
+                return true;
             }
+            return false;
         }
         self.insert(value, id);
         true
@@ -150,15 +379,15 @@ impl IndexedMinHeap {
     }
 
     pub(crate) fn delete(&mut self, id: usize) {
-        let pos = self.positions[id];
+        let pos = self.get_pos(id);
         debug_assert_ne!(pos, ABSENT, "id {id} not in heap");
         let idx = (pos - 1) as usize;
-        self.positions[id] = ABSENT;
+        self.remove_pos(id);
         let last_idx = self.heap.len() - 1;
         let last = self.heap.pop().unwrap();
         if idx < last_idx {
             self.heap[idx] = last;
-            self.positions[last.1] = (idx + 1) as u32;
+            self.set_existing_pos(last.1, (idx + 1) as u32);
             if self.sift_up(idx) == idx {
                 self.sift_down(idx);
             }
@@ -172,14 +401,14 @@ impl IndexedMinHeap {
             let parent_entry = self.heap[parent];
             if entry_less(entry, parent_entry) {
                 self.heap[idx] = parent_entry;
-                self.positions[parent_entry.1] = (idx + 1) as u32;
+                self.set_existing_pos(parent_entry.1, (idx + 1) as u32);
                 idx = parent;
             } else {
                 break;
             }
         }
         self.heap[idx] = entry;
-        self.positions[entry.1] = (idx + 1) as u32;
+        self.set_existing_pos(entry.1, (idx + 1) as u32);
         idx
     }
 
@@ -200,20 +429,20 @@ impl IndexedMinHeap {
             let child_entry = self.heap[best_child];
             if entry_less(child_entry, entry) {
                 self.heap[idx] = child_entry;
-                self.positions[child_entry.1] = (idx + 1) as u32;
+                self.set_existing_pos(child_entry.1, (idx + 1) as u32);
                 idx = best_child;
             } else {
                 break;
             }
         }
         self.heap[idx] = entry;
-        self.positions[entry.1] = (idx + 1) as u32;
+        self.set_existing_pos(entry.1, (idx + 1) as u32);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::IndexedMinHeap;
+    use super::{DENSE_DIRECT_THRESHOLD, IndexedMinHeap, Positions};
 
     #[test]
     fn maintains_order_and_breaks_ties_by_id() {
@@ -270,6 +499,75 @@ mod tests {
         assert_eq!(heap.pop_min(), Some((1.5, 2)));
         assert_eq!(heap.pop_min(), Some((3.0, 0)));
         assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn sparse_mode_handles_churn_merged_ids_clear_and_promotion() {
+        let n = DENSE_DIRECT_THRESHOLD * 4; // 8192 -> starts sparse
+        let mut heap = IndexedMinHeap::with_capacities(0, n);
+        assert!(matches!(
+            heap.positions,
+            Positions::Sparse { ref slots, .. } if slots.is_empty()
+        ));
+
+        // Heavy churn with merged IDs >= n must stay sparse and never resize to 2*n.
+        for round in 0..200 {
+            let id_a = n + round * 2;
+            let id_b = n + round * 2 + 1;
+            heap.insert((200 - round) as f64, id_a);
+            heap.insert((round as f64) * 0.5, id_b);
+            assert!(heap.contains(id_a));
+            assert!(heap.contains(id_b));
+            if round % 3 == 0 {
+                heap.delete(id_a);
+                assert!(!heap.contains(id_a));
+            } else {
+                let _ = heap.pop_min();
+            }
+        }
+        assert!(matches!(heap.positions, Positions::Sparse { .. }));
+
+        // Verify remaining items pop in exact sorted order.
+        let mut prev = (-f64::INFINITY, 0usize);
+        while let Some(item) = heap.pop_min() {
+            assert!(item.0 > prev.0 || (item.0 == prev.0 && item.1 > prev.1));
+            prev = item;
+        }
+        assert!(heap.is_empty());
+
+        // Clear with a few live entries leaves the sparse table clean.
+        for i in 0..10 {
+            heap.insert((10 - i) as f64, i * 100);
+        }
+        heap.clear();
+        assert!(heap.is_empty());
+        assert!(!heap.contains(0));
+        assert!(!heap.contains(900));
+
+        // Inserting enough simultaneous items promotes to Dense cleanly.
+        for i in 0..(n / 2) {
+            heap.insert(((i * 7919) % n) as f64, i * 2);
+        }
+        assert!(matches!(heap.positions, Positions::Dense(_)));
+        let mut count = 0;
+        let mut prev_val = -f64::INFINITY;
+        while let Some((v, id)) = heap.pop_min() {
+            assert!(v >= prev_val);
+            assert!(!heap.contains(id));
+            prev_val = v;
+            count += 1;
+        }
+        assert_eq!(count, n / 2);
+
+        // On a large domain, promotes at the L1/L2 cap (SPARSE_MAX_CAP / 2) well below 25%.
+        let big = 100_000usize;
+        let mut big_heap = IndexedMinHeap::with_capacities(0, big);
+        let limit = super::SPARSE_MAX_CAP / 2;
+        for i in 0..=limit {
+            big_heap.insert((limit - i) as f64, i * 13);
+        }
+        assert!(matches!(big_heap.positions, Positions::Dense(_)));
+        assert_eq!(big_heap.pop_min(), Some((0.0, limit * 13)));
     }
 
     #[test]
