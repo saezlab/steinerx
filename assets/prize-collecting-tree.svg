@@ -1,23 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 378" width="1120" height="378" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 432" width="1120" height="432" role="img" aria-labelledby="title desc">
   <title id="title">How SteinerX selects a prize-collecting tree</title>
   <desc id="desc">Every edge costs one. Six edges connect prizes 6, 7 and 5 through four unprized vertices. Reaching the remaining prize of 1 would require three more edges, so the tree omits it. The objective is 7.</desc>
+  <style>
+    .paper { fill: #f8f9fd }
+    .ink { fill: #19223a }
+    .muted { fill: #53617a }
+    .accent { fill: #5046df }
+    .line { stroke: #645cf2 }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #131829 }
+      .ink { fill: #f1f3ff }
+      .muted { fill: #b4bfd6 }
+      .accent { fill: #adaaff }
+      .line { stroke: #9995ff }
+      #network { stroke: #53617a }
+      #network g { fill: #8996b1; stroke: #131829 }
+      #prize circle { stroke: #131829 }
+      .digits { fill: #131829 }
+    }
+  </style>
   <defs>
-    <radialGradient id="sky" cx="50%" cy="45%" r="68%">
-      <stop stop-color="#192c49"/>
-      <stop offset="1" stop-color="#091327"/>
-    </radialGradient>
-    <linearGradient id="gold" x2=".3" y2="1">
-      <stop stop-color="#ffe699"/>
-      <stop offset="1" stop-color="#ffaf53"/>
-    </linearGradient>
-    <linearGradient id="branch" x2="1" y2=".5">
-      <stop stop-color="#48caff"/>
-      <stop offset="1" stop-color="#55f5c3"/>
-    </linearGradient>
-    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
-      <circle cx="10" cy="10" r="1" fill="#769cc3" opacity=".16"/>
-    </pattern>
-    <g id="network" stroke="#7697bc" stroke-width="2" stroke-linejoin="round">
+    <g id="network" stroke="#bcc6db" stroke-width="1.7" stroke-linejoin="round">
       <!-- Each M starts a new walk along unit-cost edges. -->
       <path fill="none" d="M94 63 L166 107 229 132 298 87 366 36
         M229 132 L248 183 310 227
@@ -38,7 +41,7 @@
         M248 183 L292 154 229 132
         M292 154 L298 87
         M292 154 L353 143"/>
-      <g fill="#9ab6d8" stroke="#14253f" stroke-width="3">
+      <g fill="#8b99b5" stroke="#f8f9fd" stroke-width="3">
         <circle cx="166" cy="107" r="8"/><circle cx="229" cy="132" r="8"/>
         <circle cx="298" cy="87" r="8"/><circle cx="248" cy="183" r="8"/>
         <circle cx="36" cy="124" r="8"/><circle cx="96" cy="149" r="8"/>
@@ -51,47 +54,48 @@
       </g>
     </g>
     <g id="prize">
-      <circle r="28" fill="#ffbd52" opacity=".14"/>
-      <circle r="21" fill="url(#gold)" stroke="#15213a" stroke-width="3"/>
+      <circle r="23" stroke="#f8f9fd" stroke-width="3"/>
     </g>
-    <g id="kept" fill="#251c21" font-size="23" font-weight="700">
-      <use xlink:href="#prize" x="94" y="63"/><text x="94" y="71">6</text>
-      <use xlink:href="#prize" x="366" y="36"/><text x="366" y="44">7</text>
-      <use xlink:href="#prize" x="310" y="227"/><text x="310" y="235">5</text>
+    <g id="kept" font-size="23" font-weight="600">
+      <use xlink:href="#prize" x="94" y="63"/><text class="digits" fill="white" x="94" y="71">6</text>
+      <use xlink:href="#prize" x="366" y="36"/><text class="digits" fill="white" x="366" y="44">7</text>
+      <use xlink:href="#prize" x="310" y="227"/><text class="digits" fill="white" x="310" y="235">5</text>
     </g>
     <path id="tree" d="M94 63 L166 107 229 132 298 87 366 36 M229 132 L248 183 310 227"/>
   </defs>
-  <rect width="1120" height="378" rx="22" fill="url(#sky)"/>
-  <rect width="1120" height="378" rx="22" fill="url(#dots)"/>
-  <g font-family="Inter, -apple-system, Helvetica, Arial, sans-serif" text-anchor="middle" fill="#f4f8ff">
-    <g font-size="26" font-weight="700">
-      <text x="278" y="43">Prize network</text>
-      <text x="842" y="43">Selected tree</text>
+  <rect width="1120" height="432" rx="20" class="paper"/>
+  <g text-anchor="middle" class="ink" font-family="Inter, -apple-system, Helvetica Neue, Helvetica, Arial, sans-serif">
+    <g font-size="27" font-weight="600" letter-spacing="-.7">
+      <text x="278" y="49">Prize network</text>
+      <text class="accent" x="842" y="49">Selected tree</text>
     </g>
-    <g transform="translate(25 62)">
+    <g transform="translate(25 65)">
       <use xlink:href="#network"/>
       <use xlink:href="#kept"/>
       <use xlink:href="#prize" x="470" y="176"/>
-      <text x="470" y="184" fill="#251c21" font-weight="700" font-size="23">1</text>
+      <text x="470" y="184" class="digits" fill="white" font-weight="600" font-size="23">1</text>
     </g>
-    <path d="M535 190 H585 M569 174 L585 190 569 206" fill="none" stroke="#c1d5eb" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"/>
-    <g transform="translate(589 62)">
-      <use xlink:href="#network" opacity=".34"/>
-      <g fill="none" stroke-linejoin="round">
-        <use xlink:href="#tree" stroke="#39eacf" stroke-width="19" opacity=".13"/>
-        <use xlink:href="#tree" stroke="url(#branch)" stroke-width="7"/>
+    <path d="M540 193 H580 M569 182 L580 193 569 204" fill="none" stroke="#8996b1"
+          stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"/>
+    <g transform="translate(589 65)">
+      <use xlink:href="#network" opacity=".42"/>
+      <use xlink:href="#tree" fill="none" class="line" stroke-width="5" stroke-linejoin="round"/>
+      <g class="paper line" stroke-width="4">
+        <circle cx="166" cy="107" r="8"/><circle cx="229" cy="132" r="8"/>
+        <circle cx="298" cy="87" r="8"/><circle cx="248" cy="183" r="8"/>
       </g>
-      <g fill="#12233b" stroke="#69f2db" stroke-width="5">
-        <circle cx="166" cy="107" r="10"/><circle cx="229" cy="132" r="10"/>
-        <circle cx="298" cy="87" r="10"/><circle cx="248" cy="183" r="10"/>
-      </g>
-      <use xlink:href="#kept"/>
-      <circle cx="470" cy="176" r="19" fill="#122038" stroke="#ffc574" stroke-width="2.5" stroke-dasharray="6 4"/>
-      <text x="470" y="184" fill="#ffc574" font-weight="700" font-size="23">1</text>
+      <use xlink:href="#kept" class="accent"/>
+      <circle cx="470" cy="176" r="20" class="paper" stroke="#8996b1" stroke-width="2" stroke-dasharray="5 4"/>
+      <text x="470" y="184" class="muted" font-size="23">1</text>
     </g>
-    <g fill="#ccdbee" font-size="21" font-weight="500">
-      <text x="278" y="350">Each edge costs <tspan fill="#fff" font-weight="700">1</tspan></text>
-      <text x="842" y="350"><tspan fill="#69f2db">6 edges</tspan> + <tspan fill="#ffcb7c">1 omitted prize</tspan> = <tspan fill="#fff" font-weight="700">7</tspan></text>
+    <path d="M60 340 H1060" stroke="#8996b1" opacity=".35"/>
+    <g text-anchor="start" font-size="20">
+      <text x="60" y="377" font-weight="600">Each edge costs 1.</text>
+      <text x="60" y="404" class="muted">Skipping the last prize costs 1 and saves three edges.</text>
+    </g>
+    <g text-anchor="end">
+      <text x="1060" y="377" font-size="20" class="muted">Total cost</text>
+      <text x="1060" y="405" font-size="23" font-weight="600"><tspan class="accent">6 edges</tspan> + 1 skipped prize = 7</text>
     </g>
   </g>
 </svg>

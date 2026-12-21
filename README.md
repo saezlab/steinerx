@@ -9,8 +9,6 @@ Find low-cost trees and forests in weighted networks with Python or Rust. Connec
 
 ![SteinerX selects six edges through four unprized nodes to connect prizes 6, 7 and 5. Omitting prize 1 brings the total cost to 7.](assets/prize-collecting-tree.svg)
 
-Each edge costs 1. Skipping the last prize costs 1 and saves three edges.
-
 [Examples](docs/guide.md) · [API reference](docs/api.md) · [Methods and sources](docs/methods.md) · [Benchmarks](benchmarks/README.md)
 
 ## Quick start
