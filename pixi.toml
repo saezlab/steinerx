@@ -17,6 +17,9 @@ rustworkx = ">=0.15"
 matplotlib-base = ">=3.8"
 scipy = ">=1.12"
 
+[feature.bench-exact.pypi-dependencies]
+steinerpy = ">=0.1"
+
 [feature.examples.dependencies]
 jupyterlab = ">=4.0"
 ipykernel = ">=6.29"
@@ -28,6 +31,7 @@ easydot = { version = ">=0.4", extras = ["pydot", "wasm"] }
 [environments]
 default = { solve-group = "default" }
 bench = { features = ["bench"], solve-group = "default" }
+bench-exact = { features = ["bench", "bench-exact"], solve-group = "default" }
 examples = { features = ["examples"], solve-group = "default" }
 
 [tasks]

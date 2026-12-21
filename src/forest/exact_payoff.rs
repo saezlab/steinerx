@@ -441,6 +441,13 @@ impl NonnegExactSum {
     }
 
     #[inline]
+    pub(crate) fn from_f64(value: f64) -> Self {
+        let mut s = Self::new();
+        s.add(value);
+        s
+    }
+
+    #[inline]
     pub(crate) fn add(&mut self, value: f64) {
         debug_assert!(value.is_finite() && value >= 0.0);
         if value == 0.0 {
@@ -491,6 +498,38 @@ impl NonnegExactSum {
             if half.add_f64(h).is_err() {
                 self.state = SumState::Overflowed;
             }
+        }
+    }
+
+    /// Adds another [`NonnegExactSum`] into `self` exactly.
+    pub(crate) fn add_exact(&mut self, other: &Self) {
+        if matches!(self.state, SumState::Overflowed) {
+            return;
+        }
+        if matches!(other.state, SumState::Overflowed) {
+            self.state = SumState::Overflowed;
+            return;
+        }
+        match (
+            self.try_to_normalized_scaled(),
+            other.try_to_normalized_scaled(),
+        ) {
+            (Some((mut ha, ra)), Some((hb, rb))) => {
+                let res = match hb {
+                    ExactPayoff::One(x) => ha.add_f64(x),
+                    ExactPayoff::Two(lo, hi) => ha.add_f64(lo).and_then(|()| ha.add_f64(hi)),
+                    ExactPayoff::Many(limbs) => limbs.into_iter().try_for_each(|x| ha.add_f64(x)),
+                };
+                if res.is_ok() {
+                    self.state = SumState::Scaled {
+                        half: ha,
+                        odd_lsb_count: i128::from(ra) + i128::from(rb),
+                    };
+                } else {
+                    self.state = SumState::Overflowed;
+                }
+            }
+            _ => self.state = SumState::Overflowed,
         }
     }
 
@@ -547,8 +586,8 @@ impl NonnegExactSum {
             } => (half.clone(), *odd_lsb_count),
             SumState::Overflowed => return None,
         };
-        let carry_units = odd_lsb_count / 2;
-        let rem_bit = (odd_lsb_count % 2) as i8;
+        let carry_units = odd_lsb_count.div_euclid(2);
+        let rem_bit = odd_lsb_count.rem_euclid(2) as i8;
         if carry_units != 0 {
             let mag = carry_units.unsigned_abs();
             let sign = if carry_units < 0 { -1.0 } else { 1.0 };
@@ -632,6 +671,110 @@ impl NonnegExactSum {
             SumState::Overflowed => None,
         }
     }
+
+    /// Finalizes the sum rounded toward $-\infty$, clamped to `f64::MAX` on overflow.
+    ///
+    /// Guarantees `self.finish_floor() <= exact_sum` strictly in real arithmetic.
+    pub(crate) fn finish_floor(&self) -> f64 {
+        let Some(rounded) = self.clone().finish() else {
+            return f64::MAX;
+        };
+        let probe = Self::from_f64(rounded);
+        if probe.cmp_exact(self) == Ordering::Greater {
+            next_down_f64(rounded)
+        } else {
+            rounded
+        }
+    }
+
+    /// Computes a directed-rounding-safe lower bound on `(self + b_last) - m_cut`
+    /// where `self < m_cut <= f64::MAX`, `0.0 <= b_last <= f64::MAX`, and
+    /// `self + b_last >= m_cut`.
+    ///
+    /// Guarantees `0.0 <= result <= (self + b_last) - m_cut` in exact real
+    /// arithmetic without intermediate overflow even when `self + b_last > f64::MAX`.
+    pub(crate) fn floor_excess_over_f64(&self, b_last: f64, m_cut: f64) -> f64 {
+        debug_assert!(b_last.is_finite() && b_last >= 0.0);
+        debug_assert!(m_cut.is_finite() && m_cut >= 0.0);
+        if matches!(self.state, SumState::Unscaled(ExactPayoff::One(x)) if x == 0.0) {
+            return sub_down_f64(b_last, m_cut);
+        }
+
+        let mut total = self.clone();
+        total.add(b_last);
+        let m_sum = Self::from_f64(m_cut);
+        if total.cmp_exact(&m_sum) != Ordering::Greater {
+            return 0.0;
+        }
+
+        let acc_floor = self.finish_floor();
+        let deficit_up = sub_up_f64(m_cut, acc_floor);
+        let mut cand = if b_last <= deficit_up {
+            0.0
+        } else {
+            sub_down_f64(b_last, deficit_up)
+        };
+
+        // Tighten by up to 2 ULPs when exact comparison confirms `m_cut + next <= total`.
+        for _ in 0..2 {
+            let next = next_up_f64(cand);
+            if !next.is_finite() || next > b_last {
+                break;
+            }
+            let mut probe = Self::from_f64(m_cut);
+            probe.add(next);
+            if probe.cmp_exact(&total) != Ordering::Greater {
+                cand = next;
+            } else {
+                break;
+            }
+        }
+
+        debug_assert!({
+            let mut lhs = Self::from_f64(m_cut);
+            lhs.add(cand);
+            lhs.cmp_exact(&total) != Ordering::Greater
+        });
+        cand
+    }
+}
+
+/// Exact round-toward-$-\infty$ subtraction for finite nonnegative `x >= d >= 0.0`.
+///
+/// Returns exact `0.0` when `x <= d`, otherwise guarantees `result <= x - d`
+/// strictly in real arithmetic.
+#[inline]
+pub(crate) fn sub_down_f64(x: f64, d: f64) -> f64 {
+    debug_assert!(x.is_finite() && d.is_finite() && x >= 0.0 && d >= 0.0);
+    if x <= d {
+        return 0.0;
+    }
+    let (hi, lo) = two_sum(x, -d);
+    if lo < 0.0 {
+        let down = next_down_f64(hi);
+        if down <= 0.0 { 0.0 } else { down }
+    } else if hi == 0.0 {
+        0.0
+    } else {
+        hi
+    }
+}
+
+/// Exact round-toward-$+\infty$ subtraction for nonnegative `x >= 0.0`, `y >= 0.0`.
+///
+/// Returns `0.0` when `x <= y`, `f64::INFINITY` when `x` is infinite or `NaN`,
+/// and otherwise guarantees `result >= x - y` strictly in real arithmetic.
+#[inline]
+pub(crate) fn sub_up_f64(x: f64, y: f64) -> f64 {
+    debug_assert!(y.is_finite() && y >= 0.0);
+    if !x.is_finite() {
+        return f64::INFINITY;
+    }
+    if x <= y {
+        return 0.0;
+    }
+    let (hi, lo) = two_sum(x, -y);
+    if lo > 0.0 { next_up_f64(hi) } else { hi }
 }
 
 /// Computes the order-independent exact rounded `f64` sum of finite nonnegative
@@ -1262,5 +1405,46 @@ pub(crate) mod tests {
             sum_nonneg_f64_exact([tiny_sub, half_ulp_max, max_even]),
             Some(f64::MAX)
         );
+    }
+
+    #[test]
+    fn nonneg_exact_sum_canonicalizes_negative_subnormal_carry_across_orders() {
+        // Adding 2*MIN_POSITIVE + 3*2^-1074 rounds up to even with a negative
+        // -2^-1074 roundoff limb; subsequently scaling via 0.3*f64::MAX yields
+        // odd_lsb_count == -1, which must canonicalize identically to rem_bit == +1.
+        let a = 2.0 * f64::MIN_POSITIVE;
+        let b = f64::from_bits(3);
+        let c = 0.3 * f64::MAX;
+
+        let perms = [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ];
+        let sums: Vec<NonnegExactSum> = perms
+            .iter()
+            .map(|p| {
+                let mut s = NonnegExactSum::new();
+                for &x in p {
+                    s.add(x);
+                }
+                s
+            })
+            .collect();
+
+        for i in 0..sums.len() {
+            for j in 0..sums.len() {
+                assert_eq!(
+                    sums[i].cmp_exact(&sums[j]),
+                    Ordering::Equal,
+                    "permutation {i} vs {j} disagreed"
+                );
+            }
+            assert_eq!(sums[i].clone().finish(), sums[0].clone().finish());
+            assert_eq!(sums[i].finish_floor(), sums[0].finish_floor());
+        }
     }
 }

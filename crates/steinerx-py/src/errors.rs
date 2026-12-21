@@ -1,11 +1,23 @@
 use std::sync::{Arc, Mutex};
 
+use pyo3::create_exception;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use steinerx::experimental::{GrowthError, ProblemError, PruneError, ScoreError};
-use steinerx::{
-    BatchError, ForestError, GraphError, ShortestPathError, SolveError, SteinerTreeError,
+use steinerx::experimental::{
+    DirectedProblemError, DirectedPruneError, DirectedScoreError, DualAscentError, ExtractError,
+    GrowthError, ProblemError, PruneError, ScoreError,
 };
+use steinerx::{
+    ArborescenceError, BatchError, DirectedBatchError, DirectedSolveError, ForestError, GraphError,
+    ShortestPathError, SolveError, SteinerTreeError,
+};
+
+create_exception!(
+    steinerx._core,
+    InfeasibleError,
+    PyValueError,
+    "Raised when mandatory terminals cannot be reached in a directed Steiner problem."
+);
 
 fn is_growth_overflow(err: &GrowthError) -> bool {
     matches!(
@@ -96,6 +108,75 @@ pub(crate) fn map_batch_err(err: BatchError) -> PyErr {
             PyOverflowError::new_err(err.to_string())
         }
         BatchError::WorkerPanicked { .. } => PyRuntimeError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+pub(crate) fn map_arborescence_err(err: ArborescenceError) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+pub(crate) fn map_directed_problem_err(err: DirectedProblemError) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+pub(crate) fn map_dual_ascent_err(err: DualAscentError) -> PyErr {
+    match err {
+        DualAscentError::Infeasible { .. } => InfeasibleError::new_err(err.to_string()),
+        DualAscentError::CapacityExceeded { .. } => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+pub(crate) fn map_extract_err(err: ExtractError) -> PyErr {
+    match err {
+        ExtractError::Infeasible { .. } => InfeasibleError::new_err(err.to_string()),
+        ExtractError::CapacityExceeded { .. } => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+pub(crate) fn map_directed_prune_err(err: DirectedPruneError) -> PyErr {
+    match err {
+        DirectedPruneError::PayoffOverflow(_) => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+pub(crate) fn map_directed_score_err(err: DirectedScoreError) -> PyErr {
+    match err {
+        DirectedScoreError::ObjectiveOverflow => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+fn is_directed_solve_overflow(err: &DirectedSolveError) -> bool {
+    matches!(
+        err,
+        DirectedSolveError::ObjectiveOverflow
+            | DirectedSolveError::PayoffOverflow(_)
+            | DirectedSolveError::CapacityExceeded { .. }
+    )
+}
+
+pub(crate) fn map_directed_solve_err(err: DirectedSolveError) -> PyErr {
+    match &err {
+        DirectedSolveError::Infeasible { .. } => InfeasibleError::new_err(err.to_string()),
+        _ if is_directed_solve_overflow(&err) => PyOverflowError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+pub(crate) fn map_directed_batch_err(err: DirectedBatchError) -> PyErr {
+    match &err {
+        DirectedBatchError::QueryFailed {
+            source: DirectedSolveError::Infeasible { .. },
+            ..
+        } => InfeasibleError::new_err(err.to_string()),
+        DirectedBatchError::QueryFailed { source, .. } if is_directed_solve_overflow(source) => {
+            PyOverflowError::new_err(err.to_string())
+        }
+        DirectedBatchError::WorkerPanicked { .. } => PyRuntimeError::new_err(err.to_string()),
         _ => PyValueError::new_err(err.to_string()),
     }
 }

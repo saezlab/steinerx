@@ -1,14 +1,19 @@
-//! Fast Steiner tree, prize-collecting Steiner tree/forest, and multi-source
-//! shortest-path routines on weighted undirected graphs.
+//! Fast Steiner tree, prize-collecting Steiner tree/forest, directed Steiner
+//! arborescence, and multi-source shortest-path routines on weighted undirected
+//! and directed graphs.
 //!
 //! # Quick Start
 //!
-//! Build an immutable [`Graph`] once and run one-shot solves or reuse a [`Solver`]
-//! workspace across repeated queries:
+//! Build an immutable [`Graph`] (undirected) or [`DiGraph`] (directed) once and
+//! run one-shot solves or reuse a [`Solver`] / [`DiSolver`] workspace across
+//! repeated queries:
 //!
 //! ```
 //! use std::sync::Arc;
-//! use steinerx::{Graph, Pruning, Solver, multi_source_distances, steiner_tree};
+//! use steinerx::{
+//!     DiGraph, Graph, Pruning, RootSpec, Solver, multi_source_distances,
+//!     prize_collecting_arborescence, steiner_tree,
+//! };
 //!
 //! let graph = Arc::new(Graph::new(
 //!     4,
@@ -29,27 +34,48 @@
 //! // Multi-source shortest distances and Voronoi nearest-source labels.
 //! let dists = multi_source_distances(&graph, &[0, 3], None, None)?;
 //! assert_eq!(dists.distances(), &[0.0, 1.0, 1.0, 0.0]);
+//!
+//! // Directed prize-collecting Steiner arborescence with certified dual lower bound.
+//! let dg = Arc::new(DiGraph::new(
+//!     4,
+//!     vec![[0, 1], [1, 2], [1, 3]],
+//!     vec![1.0, 1.0, 1.0],
+//! )?);
+//! let arb = prize_collecting_arborescence(
+//!     dg,
+//!     vec![0.0, 0.0, 5.0, 5.0],
+//!     vec![],
+//!     RootSpec::Fixed(0),
+//!     Default::default(),
+//! )?;
+//! assert_eq!(arb.objective(), 3.0);
+//! assert_eq!(arb.dual_bound(), Some(3.0));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # Feature Flags
 //!
 //! - Default build (`default = []`): zero external crate dependencies.
-//! - `petgraph`: enables `PetgraphSnapshot` and `PetgraphMapError` for converting
-//!   undirected `petgraph::Graph` and `petgraph::stable_graph::StableGraph`
-//!   instances into immutable [`Graph`] snapshots and fallibly mapping solutions
+//! - `petgraph`: enables `PetgraphSnapshot`, `PetgraphDiSnapshot`, and
+//!   `PetgraphMapError` for converting undirected and directed
+//!   `petgraph::Graph` and `petgraph::stable_graph::StableGraph` instances into
+//!   immutable [`Graph`] / [`DiGraph`] snapshots and fallibly mapping solutions
 //!   back to source indices.
 //! - `bench-internals`: exposes internal Mehlhorn exploration diagnostics for
 //!   benchmark harnesses.
 //!
-//! Low-level composable prize-collecting stages (`Constraint`, `Problem`,
-//! `grow_moats`, `strong_prune`, `gw_prune`, `score`, `solve`) live in
-//! [`experimental`]. All public error enums are `#[non_exhaustive]`.
+//! Low-level composable undirected (`Constraint`, `Problem`, `grow_moats`,
+//! `strong_prune`, `gw_prune`, `score`, `solve`) and directed (`DirectedProblem`,
+//! `DualAscentResult`, `dual_ascent`, `extract_arborescence`,
+//! `directed_strong_prune`, `score_directed`) stages live in [`experimental`].
+//! All public error enums are `#[non_exhaustive]`.
 
 #![warn(missing_docs)]
 
 mod batch;
 mod collections;
+mod digraph;
+mod directed;
 mod execution;
 mod forest;
 mod graph;
@@ -67,11 +93,20 @@ mod storage;
 mod growth_tests;
 
 pub use batch::{BatchError, BatchSolver, BatchSummary, SparsePrizeBatch, TerminalBatch};
+pub use digraph::{DiGraph, Orientation};
+pub use directed::{
+    Arborescence, ArborescenceError, DiBatchSolver, DiSolver, DirectedBatchError,
+    DirectedBatchSummary, DirectedSolution, DirectedSolveError, DirectedSolveOptions, Extractor,
+    RootSpec, prize_collecting_arborescence, steiner_arborescence,
+};
 pub use forest::{Forest, ForestError};
 pub use graph::{Graph, GraphError};
 #[cfg(feature = "petgraph")]
-pub use petgraph_adapter::{PetgraphMapError, PetgraphSnapshot};
-pub use shortest_path::{MultiSourceDistances, ShortestPathError, multi_source_distances};
+pub use petgraph_adapter::{PetgraphDiSnapshot, PetgraphMapError, PetgraphSnapshot};
+pub use shortest_path::{
+    MultiSourceDistances, ShortestPathError, directed_multi_source_distances,
+    multi_source_distances,
+};
 pub use solver::{
     Pruning, Solution, SolveError, Solver, prize_collecting_forest, prize_collecting_tree,
 };
@@ -116,6 +151,12 @@ pub(crate) use solver::solve;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub mod experimental {
+    pub use crate::directed::{
+        DirectedProblem, DirectedProblemError, DirectedPruneError, DirectedScoreError,
+        DualAscentError, DualAscentResult, ExtractError, directed_strong_prune, dual_ascent,
+        extract_arborescence, score_directed, solve_directed, solve_directed_with_extractor,
+        solve_directed_with_options,
+    };
     pub use crate::forest::{PruneError, gw_prune, strong_prune};
     pub use crate::growth::{GrowthError, GrowthResult, grow_moats};
     pub use crate::problem::{Constraint, Problem, ProblemError};

@@ -3,9 +3,10 @@
 use std::{cmp::Ordering, fmt};
 
 use crate::{
-    Graph,
+    DiGraph, Graph, Orientation,
     collections::NONE,
     forest::{ExactPayoff, NonnegExactSum, next_down_f64, next_up_f64, signed_halve, two_sum},
+    graph::Adjacency,
     storage::{EpochArray, EpochSet},
 };
 
@@ -889,6 +890,62 @@ pub fn multi_source_distances(
     targets: Option<&[usize]>,
     cutoff: Option<f64>,
 ) -> Result<MultiSourceDistances, ShortestPathError> {
+    multi_source_distances_with_adjacency(graph, sources, targets, cutoff)
+}
+
+/// Computes multi-source shortest-path distances and Voronoi nearest-source
+/// labels on a directed [`DiGraph`].
+///
+/// - With [`Orientation::Out`], computes shortest directed path distances
+///   `dist(sources -> v)` and assigns each reachable vertex `v` to the closest
+///   source `s in sources` that can reach `v`.
+/// - With [`Orientation::In`], traverses arcs in reverse to compute shortest
+///   directed path distances `dist(v -> sources)` and assigns each vertex `v`
+///   to the closest target/sink `s in sources` reachable from `v`.
+///
+/// Shares the exact same `targets`, `cutoff`, overflow, and deterministic
+/// tie-breaking contracts as [`multi_source_distances`].
+///
+/// # Examples
+///
+/// ```
+/// use steinerx::{DiGraph, Orientation, directed_multi_source_distances};
+///
+/// let digraph = DiGraph::new(
+///     4,
+///     vec![[0, 1], [1, 2], [2, 3]],
+///     vec![1.0, 2.0, 1.5],
+/// )?;
+/// let out = directed_multi_source_distances(&digraph, &[0], None, None, Orientation::Out)?;
+/// assert_eq!(out.distances(), &[0.0, 1.0, 3.0, 4.5]);
+///
+/// let rev = directed_multi_source_distances(&digraph, &[3], None, None, Orientation::In)?;
+/// assert_eq!(rev.distances(), &[4.5, 3.5, 1.5, 0.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn directed_multi_source_distances(
+    graph: &DiGraph,
+    sources: &[usize],
+    targets: Option<&[usize]>,
+    cutoff: Option<f64>,
+    orientation: Orientation,
+) -> Result<MultiSourceDistances, ShortestPathError> {
+    match orientation {
+        Orientation::Out => {
+            multi_source_distances_with_adjacency(&graph.out_view(), sources, targets, cutoff)
+        }
+        Orientation::In => {
+            multi_source_distances_with_adjacency(&graph.in_view(), sources, targets, cutoff)
+        }
+    }
+}
+
+fn multi_source_distances_with_adjacency<A: Adjacency>(
+    graph: &A,
+    sources: &[usize],
+    targets: Option<&[usize]>,
+    cutoff: Option<f64>,
+) -> Result<MultiSourceDistances, ShortestPathError> {
     let mut workspace = DijkstraWorkspace::try_new(graph.num_nodes())?;
     workspace.search(graph, sources, targets, cutoff, true)?;
     let costs = graph.edge_costs();
@@ -1437,13 +1494,35 @@ impl DijkstraWorkspace {
     ///   vertex when `targets` is `None`, or any target when `targets` is `Some`) is
     ///   reachable exclusively via overflowing paths. Overflowing alternative paths to
     ///   vertices that have a finite shortest path are ignored.
-    pub(crate) fn search(
+    pub(crate) fn search<A: Adjacency>(
         &mut self,
-        graph: &Graph,
+        graph: &A,
         sources: &[usize],
         targets: Option<&[usize]>,
         cutoff: Option<f64>,
         fail_on_unsettled_overflow: bool,
+    ) -> Result<(), ShortestPathError> {
+        self.search_with_source_tie_break(
+            graph,
+            sources,
+            targets,
+            cutoff,
+            fail_on_unsettled_overflow,
+            fail_on_unsettled_overflow,
+        )
+    }
+
+    /// Variant of [`Self::search`] that separates overflow error reporting
+    /// (`fail_on_unsettled_overflow`) from cross-source zero-cost tie-breaking
+    /// (`tie_break_sources`).
+    pub(crate) fn search_with_source_tie_break<A: Adjacency>(
+        &mut self,
+        graph: &A,
+        sources: &[usize],
+        targets: Option<&[usize]>,
+        cutoff: Option<f64>,
+        fail_on_unsettled_overflow: bool,
+        tie_break_sources: bool,
     ) -> Result<(), ShortestPathError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
         self.validate_search_inputs(sources, targets, cutoff)?;
@@ -1467,11 +1546,7 @@ impl DijkstraWorkspace {
 
         let costs = graph.edge_costs();
 
-        let heap_src_mask = if fail_on_unsettled_overflow {
-            u32::MAX
-        } else {
-            0
-        };
+        let heap_src_mask = if tie_break_sources { u32::MAX } else { 0 };
 
         for &s in sources {
             if self.dist_hi.try_insert(s, 0.0) {
@@ -1524,9 +1599,7 @@ impl DijkstraWorkspace {
                         let cur_prop = self.prop_source[v] as usize;
                         let cur_nearest = self.nearest_source.get_or_default(v);
                         let is_original_source = cur_nearest == v;
-                        if prop_src_u < cur_prop
-                            && (!is_original_source || fail_on_unsettled_overflow)
-                        {
+                        if prop_src_u < cur_prop && (!is_original_source || tie_break_sources) {
                             self.prop_source[v] = prop_src_u32;
                             if !is_original_source {
                                 self.nearest_source.set(v, prop_src_u);
@@ -1866,7 +1939,10 @@ impl DijkstraWorkspace {
 
     #[cold]
     #[inline(never)]
-    fn check_overflow_reaches_target(&mut self, graph: &Graph) -> Result<(), ShortestPathError> {
+    fn check_overflow_reaches_target<A: Adjacency>(
+        &mut self,
+        graph: &A,
+    ) -> Result<(), ShortestPathError> {
         self.overflow_visited.reset();
         self.overflow_queue.clear();
         for &(node, edge_index) in &self.overflow_nodes {
@@ -1915,7 +1991,6 @@ impl DijkstraWorkspace {
             .any(|&(node, _)| !self.settled.contains(node))
     }
 
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_settled(&self, node: usize) -> bool {
         self.settled.contains(node)
@@ -1941,11 +2016,47 @@ impl DijkstraWorkspace {
         }
     }
 
-    #[cfg(test)]
+    /// Returns the exact [`NonnegExactSum`] shortest-path length to a settled
+    /// vertex `node`, or `None` if `node` was not settled.
+    #[inline]
+    pub(crate) fn exact_node_sum(&mut self, costs: &[f64], node: usize) -> Option<NonnegExactSum> {
+        if !self.settled.contains(node) {
+            return None;
+        }
+        let d = self.get_dist(node);
+        if d.err == 0.0 && d.lo == 0.0 {
+            return Some(NonnegExactSum::from_f64(d.hi));
+        }
+        Some(
+            self.exact_cache
+                .exact_sum_for_node(
+                    self.num_nodes,
+                    &self.predecessor,
+                    &self.settled,
+                    costs,
+                    node,
+                )
+                .clone(),
+        )
+    }
+
     #[inline(always)]
+    #[allow(dead_code)]
     pub(crate) fn nearest_source(&self, node: usize) -> Option<usize> {
         if self.settled.contains(node) {
             Some(self.nearest_source.get_or_default(node))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the smallest source index reaching `node` at its shortest
+    /// distance (propagated across zero-cost source ties when
+    /// `tie_break_sources` is enabled, even when `node` itself is a source).
+    #[inline(always)]
+    pub(crate) fn smallest_tied_source(&self, node: usize) -> Option<usize> {
+        if self.settled.contains(node) {
+            Some(self.prop_source[node] as usize)
         } else {
             None
         }

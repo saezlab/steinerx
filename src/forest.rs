@@ -6,8 +6,8 @@ mod exact_payoff;
 pub(crate) mod pruning;
 
 pub(crate) use exact_payoff::{
-    ExactPayoff, NonnegExactSum, next_down_f64, next_up_f64, signed_halve, sum_nonneg_f64_exact,
-    two_sum,
+    ExactPayoff, NonnegExactSum, next_down_f64, next_up_f64, signed_halve, sub_down_f64,
+    sub_up_f64, sum_nonneg_f64_exact, two_sum,
 };
 pub use pruning::{PruneError, gw_prune, strong_prune};
 

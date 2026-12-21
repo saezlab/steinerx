@@ -28,6 +28,7 @@ networkx = ["networkx>=3.0"]
 rustworkx = ["rustworkx>=0.15"]
 dev = ["pytest>=7.0", "networkx>=3.0", "rustworkx>=0.15"]
 bench = ["matplotlib>=3.8", "scipy>=1.12"]
+bench-exact = ["matplotlib>=3.8", "scipy>=1.12", "networkx>=3.0", "steinerpy>=0.1"]
 
 [tool.maturin]
 python-source = "python"

@@ -251,3 +251,78 @@ fn mapping_foreign_forest_or_solution_returns_graph_mismatch() {
         Err(PetgraphMapError::GraphMismatch)
     );
 }
+
+#[test]
+fn directed_stable_graph_snapshot_maps_arborescence_and_rejects_foreign() {
+    use petgraph::graph::DiGraph as PetDiGraph;
+    use petgraph::stable_graph::StableDiGraph;
+    use steinerx::{
+        Arborescence, Orientation, PetgraphDiSnapshot, RootSpec, prize_collecting_arborescence,
+        steiner_arborescence,
+    };
+
+    let mut g = StableDiGraph::<&str, f64>::default();
+    let removed = g.add_node("removed");
+    let r = g.add_node("R");
+    let u = g.add_node("U");
+    let t1 = g.add_node("T1");
+    let t2 = g.add_node("T2");
+    let _iso = g.add_node("ISO");
+    let e_ru = g.add_edge(r, u, 1.0);
+    let _e_ru_expensive = g.add_edge(r, u, 9.0);
+    let e_ut1 = g.add_edge(u, t1, 2.0);
+    let e_ut2 = g.add_edge(u, t2, 1.5);
+    g.remove_node(removed);
+
+    let snap = PetgraphDiSnapshot::from_stable_graph(&g, |&w| w).unwrap();
+    assert_eq!(snap.dense_node(removed), None);
+    assert_eq!(snap.graph().num_nodes(), 5);
+
+    let root = snap.dense_node(r).unwrap();
+    let terms = snap.map_terminals([t1, t2]).unwrap();
+    let sol = steiner_arborescence(
+        Arc::clone(snap.graph_arc()),
+        terms,
+        RootSpec::Fixed(root),
+        Orientation::Out,
+    )
+    .unwrap();
+    assert_eq!(sol.objective(), 4.5);
+    assert_eq!(snap.source_node(sol.root()), Some(r));
+
+    let (nodes, mut edges) = snap.map_directed_solution(&sol).unwrap();
+    edges.sort_unstable();
+    assert_eq!(nodes, vec![r, u, t1, t2]);
+    assert_eq!(edges, vec![e_ru, e_ut1, e_ut2]);
+
+    // Also test PetgraphDiSnapshot::from_graph and GraphMismatch.
+    let mut g2 = PetDiGraph::<(), f64>::new();
+    let a = g2.add_node(());
+    let b = g2.add_node(());
+    g2.add_edge(a, b, 2.0);
+    let snap2 = PetgraphDiSnapshot::from_graph(&g2, |&w| w).unwrap();
+    let foreign_arb = Arborescence::new(
+        Arc::clone(snap2.graph_arc()),
+        0,
+        Orientation::Out,
+        vec![0],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        snap.map_arborescence(&foreign_arb),
+        Err(PetgraphMapError::GraphMismatch)
+    );
+    let foreign_sol = prize_collecting_arborescence(
+        Arc::clone(snap2.graph_arc()),
+        vec![0.0, 5.0],
+        vec![],
+        RootSpec::Fixed(0),
+        Orientation::Out,
+    )
+    .unwrap();
+    assert_eq!(
+        snap.map_directed_solution(&foreign_sol),
+        Err(PetgraphMapError::GraphMismatch)
+    );
+}

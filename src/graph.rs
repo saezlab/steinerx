@@ -1,11 +1,20 @@
 use std::{fmt, sync::OnceLock};
 
-trait CsrInt: Copy {
+pub(crate) trait CsrInt: Copy {
     const ZERO: Self;
     fn from_usize(v: usize) -> Self;
     fn to_usize(self) -> usize;
     fn add_one(self) -> Self;
     fn wrapping_add(self, rhs: Self) -> Self;
+}
+
+/// Crate-internal read-only adjacency view shared by [`Graph`] and oriented
+/// [`crate::DiGraph`] views so [`crate::shortest_path::DijkstraWorkspace`]
+/// serves both undirected and directed graphs without code duplication.
+pub(crate) trait Adjacency {
+    fn num_nodes(&self) -> usize;
+    fn edge_costs(&self) -> &[f64];
+    fn for_each_incident(&self, node: usize, f: impl FnMut(usize, usize));
 }
 
 impl CsrInt for u32 {
@@ -281,6 +290,40 @@ impl Graph {
     #[cfg(test)]
     pub(crate) fn has_incident_parts(&self) -> bool {
         self.incident_parts.get().is_some()
+    }
+}
+
+impl Adjacency for Graph {
+    #[inline]
+    fn num_nodes(&self) -> usize {
+        Graph::num_nodes(self)
+    }
+
+    #[inline]
+    fn edge_costs(&self) -> &[f64] {
+        Graph::edge_costs(self)
+    }
+
+    #[inline]
+    fn for_each_incident(&self, node: usize, f: impl FnMut(usize, usize)) {
+        Graph::for_each_incident(self, node, f);
+    }
+}
+
+impl<A: Adjacency> Adjacency for std::sync::Arc<A> {
+    #[inline]
+    fn num_nodes(&self) -> usize {
+        (**self).num_nodes()
+    }
+
+    #[inline]
+    fn edge_costs(&self) -> &[f64] {
+        (**self).edge_costs()
+    }
+
+    #[inline]
+    fn for_each_incident(&self, node: usize, f: impl FnMut(usize, usize)) {
+        (**self).for_each_incident(node, f);
     }
 }
 

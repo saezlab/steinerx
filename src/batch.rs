@@ -77,7 +77,7 @@ impl<'a> SparsePrizeBatch<'a> {
     }
 
     #[inline]
-    fn query_slices(&self, q: usize) -> (&'a [usize], &'a [f64]) {
+    pub(crate) fn query_slices(&self, q: usize) -> (&'a [usize], &'a [f64]) {
         self.inner.query_slices(q)
     }
 }
@@ -130,7 +130,7 @@ impl<'a> TerminalBatch<'a> {
     }
 
     #[inline]
-    fn query_terminals(&self, q: usize) -> &'a [usize] {
+    pub(crate) fn query_terminals(&self, q: usize) -> &'a [usize] {
         &self.terminals[self.offsets[q]..self.offsets[q + 1]]
     }
 }

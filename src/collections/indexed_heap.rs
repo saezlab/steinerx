@@ -125,7 +125,6 @@ impl IndexedMinHeap {
 
     /// Inserts `(value, id)` if absent, or decreases its key if `value` is
     /// strictly smaller than the current key. Returns `true` if inserted or improved.
-    #[cfg(test)]
     pub(crate) fn push_or_decrease_key(&mut self, value: f64, id: usize) -> bool {
         debug_assert!(!value.is_nan());
         if id < self.positions.len() {

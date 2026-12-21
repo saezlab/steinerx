@@ -21,7 +21,7 @@ impl CoreGraph {
     }
 }
 
-fn extract_nonneg_finite_cost<'py>(
+pub(crate) fn extract_nonneg_finite_cost<'py>(
     py: Python<'py>,
     raw: &Bound<'py, PyAny>,
     edge_idx: usize,
@@ -66,7 +66,7 @@ fn extract_nonneg_finite_cost<'py>(
     Ok(cost)
 }
 
-fn intern_label<'py>(
+pub(crate) fn intern_label<'py>(
     label: Bound<'py, PyAny>,
     label_to_index: &Bound<'py, PyDict>,
     labels: &mut Vec<Py<PyAny>>,

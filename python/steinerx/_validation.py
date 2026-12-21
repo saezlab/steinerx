@@ -10,6 +10,8 @@ from typing import Any, Literal, Optional, Tuple, Union
 import numpy as np
 
 PruningMethod = Literal["strong", "gw"]
+OrientationMode = Literal["out", "in"]
+ExtractorMode = Literal["reverse_sph", "edmonds", "shortest_path", "best"]
 
 _INT64_MAX = np.iinfo(np.int64).max
 
@@ -119,6 +121,39 @@ def _validate_pruning(pruning: Any) -> str:
     if pruning not in ("strong", "gw"):
         raise ValueError(f"pruning must be 'strong' or 'gw', got {pruning!r}")
     return pruning
+
+
+def _validate_orientation(orientation: Any) -> str:
+    if not isinstance(orientation, str):
+        raise TypeError(
+            f"orientation must be 'out' or 'in', got {type(orientation).__name__}"
+        )
+    if orientation not in ("out", "in"):
+        raise ValueError(f"orientation must be 'out' or 'in', got {orientation!r}")
+    return orientation
+
+
+def _validate_extractor(extractor: Any) -> str:
+    if not isinstance(extractor, str):
+        raise TypeError(
+            "extractor must be 'reverse_sph', 'edmonds', 'shortest_path', or 'best', "
+            f"got {type(extractor).__name__}"
+        )
+    if extractor not in ("reverse_sph", "edmonds", "shortest_path", "best"):
+        raise ValueError(
+            "extractor must be 'reverse_sph', 'edmonds', 'shortest_path', or 'best', "
+            f"got {extractor!r}"
+        )
+    return extractor
+
+
+def _coerce_optional_top_k_roots(top_k_roots: Any) -> Optional[int]:
+    if top_k_roots is None:
+        return None
+    k = _coerce_nonneg_int(top_k_roots, "top_k_roots")
+    if k == 0:
+        raise ValueError("top_k_roots must be a positive integer or None")
+    return k
 
 
 def iter_validated_prize_items(

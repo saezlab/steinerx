@@ -111,7 +111,15 @@ fn cargo_package_list_contains_only_crate_deliverables() {
         );
     }
 
-    for forbidden_prefix in ["python/", "benchmarks/", "examples/", "assets/", ".github/"] {
+    for forbidden_prefix in [
+        "python/",
+        "benchmarks/",
+        "examples/",
+        "assets/",
+        ".github/",
+        "private/",
+        "docs/",
+    ] {
         assert!(
             !files
                 .iter()

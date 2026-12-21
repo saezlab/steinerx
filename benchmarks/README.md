@@ -1,10 +1,18 @@
 # SteinerX benchmarks
 
-Correctness tests answer whether a result satisfies the problem and has the expected objective. Run those with `cargo test` as the Rust core takes shape. Benchmarks report performance from optimized builds and run separately. [Cargo test documentation](https://doc.rust-lang.org/cargo/commands/cargo-test.html) · [Cargo bench documentation](https://doc.rust-lang.org/cargo/commands/cargo-bench.html)
+[Back to SteinerX](../README.md)
+
+| Workload | Results and reproduction |
+|---|---|
+| Prize-collecting trees and forests | [Python vs C++](#python-solve-times) · [Native runs and memory](#native-solve-times) · [Solution quality](#validate-parity-and-solution-quality) · [Scaling plots](#reproducible-scalability-benchmarks-and-plots) |
+| Mandatory-terminal trees | [NetworkX comparison](#steiner-trees-vs-networkx) · [Localized searches](#measure-localized-mehlhorn-steiner-trees) |
+| Directed trees | [Optimality gaps](#directed-optimality-gaps) · [Exact solver and filtering](#directed-trees-vs-highs) · [Heuristic comparison](#directed-heuristics) · [Larger graphs and batches](#directed-scaling) |
+
+Run commands from the repository root. The results below come from optimized builds. Compare timings within a workload because graph setup, query counts and reference solvers vary.
 
 ## Reproducible scalability benchmarks and plots
 
-The scalability suite decouples measurement (`benchmarks/run_scalability.py`) from figure rendering (`benchmarks/plot_scalability.py`) and uses an optional Pixi `bench` environment (`matplotlib-base` + `scipy`) pinned in `pixi.lock`:
+The scalability suite decouples measurement (`benchmarks/run_scalability.py`) from figure rendering (`benchmarks/plot_scalability.py`) and uses an optional Pixi `bench` environment (`matplotlib-base` + `scipy`) pinned in `pixi.lock`. For exact-MIP quality and optimality-gap comparisons via [`steinerpy`](https://steinerpy.readthedocs.io/en/latest/guide/variants.html) (HiGHS backend), install the optional `bench-exact` environment (`pixi install -e bench-exact`, or `pip install 'steinerx[bench-exact]'`).
 
 ```bash
 # Install the optional bench environment (matplotlib + scipy) once:
@@ -37,6 +45,8 @@ Each run writes `metadata.json` (git commits for SteinerX and `pcst_fast`, `rust
 5. `fig5_modes_summary`: Speedup across problem constraints (`unrooted`, `rooted`, `4-tree forest`, `16-tree forest`) and pruning modes (`strong`, `gw`) for both Rust and Python NumPy.
 
 Both native drivers (`full_solve_cpp_driver.cc` and `benches/full_solve.rs`) accept compact `SXBENCH1` binary fixtures (`--input-bin`) so large graphs load without text-parse overhead or inflated peak RSS, and every continuous-weight measurement asserts 100% exact node/edge/objective parity against `pcst_fast`.
+
+![Runtime and peak memory compared with pcst_fast](../assets/benchmark_overview.png)
 
 ## Compare full solves on identical workloads
 
@@ -80,7 +90,9 @@ If `pcst_fast` is importable in Python, it compares directly against the Python 
 
 Measured on `macOS-27.2.1-arm64-arm-64bit-Mach-O` with `rustc 1.100.1` (`--release` / `bench` profile) and `Apple clang 21.0.0` (`-std=c++11 -O3 -DNDEBUG`).
 
-### Native full solve (`compare_full_solve.py --pruning both`, 7 alternating runs)
+### Native solve times
+
+Run with `compare_full_solve.py --pruning both`, 7 alternating runs.
 
 | Workload | Mode | Nodes / Edges | `pcst_fast` Median (ms) | SteinerX Median (ms) | Speedup | `pcst_fast` RSS (KB) | SteinerX RSS (KB) | `pcst_fast` Obj | SteinerX Obj |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -106,7 +118,9 @@ Note: Small objective differences on integer-weighted grid workloads arise from 
 | `small_candidate` | 65536 / 256 | 0.072 | 0.005 | **15.12x** | 47383.0 |
 | `full_candidate` | 65536 / 65536 | 2.739 | 0.778 | **3.52x** | 35471.0 |
 
-### Python API (`compare_python.py --pruning strong`, Python 3.13.18 / NumPy 2.5.5, native C++ fallback)
+### Python solve times
+
+`compare_python.py --pruning strong` compared warm NumPy queries with native C++ `pcst_fast` using Python 3.13.18 and NumPy 2.5.5. Graph preparation is timed separately.
 
 | Workload | NumPy Prep (ms) | NumPy Warm (ms) | Labeled Warm (ms) | Labeled / NumPy | Native C++ `pcst_fast` (ms) | NumPy vs C++ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -163,6 +177,20 @@ Both timers include candidate adjacency construction, dynamic programming, and r
 
 The runner requires Rust, Python 3, and a GNU-compatible C++ compiler. Set `CXX` to select the compiler or pass `--reference /path/to/pcst_fast` to use a clean checkout of the pinned commit elsewhere.
 
+## Feature comparison with `pcst_fast`
+
+| Capability | SteinerX | `pcst_fast` |
+| :--- | :--- | :--- |
+| Core implementation | Rust ($O(m \log n)$) | C++ ($O(m \log n)$) |
+| Unrooted, rooted & multi-tree forests | Yes (`strong` and `gw` pruning) | Yes (`strong` and `gw` pruning) |
+| Mandatory-terminal Steiner trees | Yes (Mehlhorn 2-approx) | No |
+| Directed Steiner arborescences | Yes (rooted, candidate-root & unrooted, dual bounds) | No |
+| Input representations | Dense NumPy arrays, labeled `(u, v, cost)` edges, NetworkX, rustworkx | Dense `0..n-1` integer arrays only |
+| Graph & workspace reuse | Immutable `Graph` + reusable `Solver` | Rebuilt per call |
+| Parallel batch execution | Built-in `BatchSolver` (GIL-released) | Manual in Python |
+| Peak RSS at 65k nodes | 32–40 MB (-46% to -54%) | 63–81 MB (baseline) |
+| Python & NumPy support | Python 3.11+, NumPy 1.26+ & 2.x | Legacy C++ extension |
+
 ## Run the reference baseline
 
 From the SteinerX repository root, with the workbench's pinned `pcst_fast` checkout next to it, run:
@@ -187,6 +215,22 @@ The benchmark prints CSV with median and p95 latency in nanoseconds and the resu
 
 The timer covers `strong_prune`, including problem validation, candidate adjacency construction, dynamic programming, and result construction. Graph and candidate setup, warmup samples, and result destruction are outside the reported timings. Record the machine and `rustc -Vv` alongside saved results. Compare these numbers against other runs of the pruning benchmark.
 
+## Steiner trees vs NetworkX
+
+On Apple M5, [`bench_mehlhorn.py`](bench_mehlhorn.py) compared the same terminal sets in NetworkX and a warmed SteinerX solver. The single-query medians use all 40 queries on the 2k graph and the first five on each 16k graph. Batch totals cover all 40 queries on each graph.
+
+```bash
+pixi run python benchmarks/bench_mehlhorn.py
+```
+
+![SteinerX mandatory-terminal Steiner tree performance](../assets/benchmark_mehlhorn.png)
+
+| Workload | Nodes / Edges | Terminals | NetworkX (1q) | SteinerX `Solver` (1q) | 1q Speedup | `BatchSolver` 4w (40q) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `er_2k_k10` | 2,044 / 6,144 | 10 | 7.28 ms | 0.060 ms | **121.0x** | 0.94 ms (2.70x vs 1w) |
+| `er_16k_k20` | 16,341 / 49,152 | 20 | 77.37 ms | 0.442 ms | **175.1x** | 7.19 ms (2.91x vs 1w) |
+| `ba_16k_k20` | 16,384 / 32,765 | 20 | 60.31 ms | 0.877 ms | **68.7x** | 9.62 ms (3.01x vs 1w) |
+
 ## Measure localized Mehlhorn Steiner trees
 
 ```bash
@@ -194,7 +238,7 @@ pixi run bench-mehlhorn-local
 # or with JSON output / workload filter:
 cargo bench --bench localized_mehlhorn --features bench-internals -- --bench --json --filter grid_102k
 
-# Re-render the 3-panel README Mehlhorn figure (assets/benchmark_mehlhorn.png):
+# Re-render the 3-panel Mehlhorn figure (assets/benchmark_mehlhorn.png):
 pixi run -e bench plot-mehlhorn
 ```
 
@@ -228,4 +272,149 @@ Selected workloads comparing early-terminating online Kruskal Mehlhorn (`c106724
 | `weights_16k_k5_tied_int` | 16,384 | 5 | 14 (0.09%) | 0.75 µs | 13.25 µs | 1,312.3 µs | ~1,750× | 9.0000 |
 | `weights_16k_k5_zero_mixed` | 16,384 | 5 | 64 (0.39%) | 3.67 µs | 17.12 µs | 1,574.0 µs | ~429× | 3.0000 |
 
-Note: The internal speedups above compare early-terminating Mehlhorn against SteinerX's previous full-traversal implementation on identical workloads (all 34 workloads match objectives). External comparisons against NetworkX (`benchmarks/bench_mehlhorn.py`) are reported separately in the root [README](../README.md) and Panel (a) of `assets/benchmark_mehlhorn.png`.
+Note: The internal speedups above compare early-terminating Mehlhorn against SteinerX's previous full-traversal implementation on identical workloads (all 34 workloads match objectives). External comparisons against NetworkX (`benchmarks/bench_mehlhorn.py`) are reported separately in [Steiner trees vs NetworkX](#steiner-trees-vs-networkx) and Panel (a) of `assets/benchmark_mehlhorn.png`.
+
+## Directed trees vs HiGHS
+
+Directed arborescence quality & MIP reduction vs `steinerpy` (HiGHS)
+
+```bash
+# Install the optional exact-MIP comparison environment once:
+pixi install -e bench-exact
+
+# Run the full cyclic + layered signaling DAG sweep (n = 60, 90, 120; 5 trials each):
+pixi run -e bench-exact python benchmarks/compare_steinerpy.py --sizes 60 90 120 --trials 5
+```
+
+`benchmarks/compare_steinerpy.py` compares SteinerX's directed solvers (`DiSolver`, single-threaded) against [`steinerpy`](https://steinerpy.readthedocs.io/en/latest/guide/variants.html) `1.1.0`'s exact HiGHS MIP backend (`threads=1`) across two directed graph families:
+
+- **`cyclic`:** directed Erdős–Rényi digraphs with a rooted spanning backbone and cycles (average out-degree $\approx 6$).
+- **`layered_dag`:** 5-layer feed-forward signaling cascade DAGs (receptors $\to$ adaptors $\to$ kinases $\to$ downstream transcription factors), with mandatory terminals and prizes concentrated in downstream layers so unrooted solves must identify upstream branching roots.
+
+For every instance, the script independently validates that SteinerX returns a feasible directed arborescence in the source NetworkX `DiGraph` with exact objective matching edge costs plus omitted prizes, verifies dual lower-bound soundness ($\text{LB} \le \text{OPT}$), and on all rooted instances (`DST` with $k = 10$ mandatory terminals and `DPCST` with $\sim 25\%$ prized nodes) applies certified reduced-cost arc elimination (`dual.reduced_costs <= dual.gap_upper_bound(sol.objective)`) before re-solving the pruned graph with HiGHS, asserting exact optimum preservation (`|OPT_pruned - OPT| <= 1e-5`).
+
+### Verified directed exact-MIP results (Apple M5, Python 3.13, `steinerpy 1.1.0` / HiGHS, single-threaded)
+
+| Topology | $n$ | $m$ | Mode | Exact Hits | Median Gap | Max Gap | SteinerX (ms) | HiGHS MIP (ms) | Speedup | Arcs Pruned | Pruned HiGHS (ms) | MIP Gain |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cyclic` | 60 | 345 | `DST(rooted)` | 2/5 | 1.17% | 10.47% | 0.101 | 71.70 | **787x** | 84.2% | 9.47 | **8.41x** |
+| `cyclic` | 60 | 345 | `DPCST(rooted)` | 1/5 | 3.87% | 10.64% | 0.124 | 54.03 | **436x** | 55.8% | 30.31 | **1.53x** |
+| `cyclic` | 60 | 345 | `DPCST(unrooted)` | 4/5 | 0.00% | 1.41% | 2.946 | 61.89 | **24x** | — | — | — |
+| `cyclic` | 90 | 532 | `DST(rooted)` | 3/5 | 0.00% | 10.69% | 0.169 | 111.45 | **597x** | 85.1% | 21.21 | **5.68x** |
+| `cyclic` | 90 | 532 | `DPCST(rooted)` | 2/5 | 0.03% | 0.86% | 0.212 | 134.25 | **687x** | 81.6% | 32.88 | **3.62x** |
+| `cyclic` | 90 | 532 | `DPCST(unrooted)` | 4/5 | 0.00% | 0.58% | 7.076 | 198.48 | **26x** | — | — | — |
+| `cyclic` | 120 | 712 | `DST(rooted)` | 4/5 | 0.00% | 9.88% | 0.104 | 145.63 | **1341x** | 90.8% | 11.36 | **12.27x** |
+| `cyclic` | 120 | 712 | `DPCST(rooted)` | 3/5 | 0.00% | 2.38% | 0.343 | 136.07 | **673x** | 86.8% | 26.53 | **4.73x** |
+| `cyclic` | 120 | 712 | `DPCST(unrooted)` | 2/5 | 0.05% | 1.51% | 14.421 | 478.89 | **31x** | — | — | — |
+| `layered_dag` | 60 | 184 | `DST(rooted)` | 1/5 | 0.49% | 6.12% | 0.075 | 50.33 | **662x** | 68.9% | 15.13 | **4.50x** |
+| `layered_dag` | 60 | 184 | `DPCST(rooted)` | 2/5 | 1.29% | 5.15% | 0.051 | 17.34 | **346x** | 78.1% | 13.31 | **1.11x** |
+| `layered_dag` | 60 | 184 | `DPCST(unrooted)` | **5/5** | 0.00% | 0.00% | 0.274 | 69.74 | **255x** | — | — | — |
+| `layered_dag` | 90 | 285 | `DST(rooted)` | 1/5 | 2.11% | 6.18% | 0.065 | 92.02 | **1424x** | 71.2% | 28.82 | **3.05x** |
+| `layered_dag` | 90 | 285 | `DPCST(rooted)` | 3/5 | 0.00% | 2.49% | 0.066 | 30.89 | **406x** | 79.9% | 17.28 | **1.90x** |
+| `layered_dag` | 90 | 285 | `DPCST(unrooted)` | 4/5 | 0.00% | 0.31% | 0.371 | 132.84 | **306x** | — | — | — |
+| `layered_dag` | 120 | 366 | `DST(rooted)` | 2/5 | 0.07% | 9.80% | 0.064 | 86.76 | **1235x** | 68.7% | 31.35 | **3.90x** |
+| `layered_dag` | 120 | 366 | `DPCST(rooted)` | 2/5 | 0.40% | 4.38% | 0.081 | 52.59 | **636x** | 74.3% | 28.26 | **1.88x** |
+| `layered_dag` | 120 | 366 | `DPCST(unrooted)` | 2/5 | 0.28% | 1.09% | 0.537 | 244.03 | **486x** | — | — | — |
+
+Across all 60 rooted instances, certified reduced-cost arc elimination removed **55.8%–90.8%** of arcs (median) with **0/60** changes to the exact HiGHS optimum, reducing downstream MIP solve times by **1.1x–12.3x**. Across all 30 unrooted instances, SteinerX matched the exact single-tree optimum on **21/30** cases with a maximum optimality gap of **1.51%**.
+
+## Biological PKN & adversarial directed benchmark suite (`bench_directed.py`)
+
+```bash
+# Scaling, extractor tradeoffs, and DiBatchSolver multi-core scaling (no steinerpy required):
+pixi run python benchmarks/bench_directed.py --suites scalability,extractors,batch --preset quick
+
+# Full suite including steinerpy exact HiGHS MIP & Python heuristic (exact=False) comparisons:
+pixi run -e bench-exact python benchmarks/bench_directed.py --suites all --preset quick
+```
+
+`benchmarks/generators.py` provides deterministic pure-NumPy (`PCG64`) directed generators across three realistic biological PKN topologies and two adversarial mathematical stress tests, plus biologically realistic clustered/heavy-tailed readout queries and three arc-cost regimes (`continuous`, OmniPath-style discrete `tiered` confidence costs, and `zero_mixed`):
+
+| Topology | $n$ | $m$ | Avg Out | Max Out | Max In | Bidir % | Largest SCC % | Structural Role |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `bio_bowtie_pkn` | 2,000 | 8,376 | 4.19 | 425 | 197 | 11.1% | 35.1% | OmniPath + CollecTRI bowtie (receptors $\to$ cyclic kinase core $\to$ TFs $\to$ leaf targets) |
+| `bio_signaling_modules` | 1,984 | 5,729 | 2.89 | 16 | 8 | 1.1% | 9.4% | Reactome/SIGNOR parallel signaling cascades with crosstalk, local feedback & decoys |
+| `bio_hybrid_ppi_grn` | 2,000 | 14,842 | 7.42 | 476 | 111 | 53.9% | 100.0% | STRING bidirectional PPI backbone overlaid with directed kinase/TF arcs |
+| `directed_grid` | 1,980 | 7,742 | 3.91 | 4 | 4 | 100.0% | 100.0% | DIMACS-style asymmetric bidirected 2D grid (high dual degeneracy) |
+| `shared_hub_trap` | 2,000 | 5,230 | 2.62 | 1,559 | 3 | 0.0% | 0.1% | Hierarchical shared-hub trap (adversarial worst case for shortest-path extraction) |
+
+### Directed optimality gaps
+
+Suite 1 compares fixed-root solutions against `steinerpy` with HiGHS in exact mode. The quick preset (seed 42) uses three trials for each of six graph and weight combinations per problem type. These are synthetic instances with 88–90 vertices.
+
+| Problem | Matched optimum | Median gap | Worst gap |
+|---|---:|---:|---:|
+| Prize-collecting (DPCST) | 11/18 | 0.00% | 36.44% |
+| Mandatory terminals (DST) | 7/18 | 1.79% | 40.28% |
+| Both, pooled | 18/36 | 0.02% | 40.28% |
+
+For each instance with positive optimal objective $O$, the gap is $100(U-O)/O$, where $U$ is the SteinerX objective. Medians use the individual gaps before rounding. A match means a gap of at most 0.0001%. The largest gap occurred on the shared-hub trap. No exact baseline was computed for the larger graphs in Suite 2.
+
+The **dual gap** in the larger benchmarks uses $100(U-L)/U$, where $L$ is the fixed-root lower bound. It bounds potential savings as a fraction of the returned cost. It can be positive even for an optimal tree. The **objective ratio** compares two heuristics and says nothing by itself about optimality.
+
+### Suite 1 — Biological & adversarial exact-MIP comparison (`n ≈ 90`, single-threaded HiGHS, `gap <= 1e-10` verified)
+
+`Cone%` is the fraction of graph arcs removed structurally outside the causal diamond $V_{\text{cone}}$; `RC%` is the fraction of arcs *inside* $V_{\text{cone}}$ removed by certified reduced-cost filtering (`reduced_costs <= gap_upper_bound(ub)`); `E2EGain` includes SteinerX solving, dual export, filtering, reduced-graph construction, and the pruned HiGHS solve.
+
+| Topology (weights) | $n$ | Mode | Exact | Med Gap | Max Gap | SteinerX (ms) | HiGHS (ms) | Speedup | Cone% | RC% | Tot Pruned | RedMIP (ms) | E2E Gain |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bio_bowtie_pkn (continuous)` | 90 | `DPCST` | 2/3 | 0.00% | 0.86% | 0.073 | 33.20 | **329x** | 29.7% | 79.0% | 85.3% | 18.52 | **3.18x** |
+| `bio_bowtie_pkn (continuous)` | 90 | `DST` | 1/3 | 0.05% | 3.57% | 0.051 | 44.84 | **907x** | 38.2% | 74.3% | 84.1% | 8.57 | **5.15x** |
+| `bio_bowtie_pkn (tiered)` | 90 | `DPCST` | **3/3** | 0.00% | 0.00% | 0.066 | 30.58 | **533x** | 29.2% | 74.0% | 81.4% | 10.18 | **2.96x** |
+| `bio_bowtie_pkn (tiered)` | 90 | `DST` | 2/3 | 0.00% | 2.09% | 0.054 | 82.68 | **1525x** | 37.0% | 77.6% | 85.9% | 8.44 | **9.12x** |
+| `bio_signaling_modules (continuous)` | 88 | `DPCST` | 1/3 | 1.03% | 1.46% | 0.047 | 16.15 | **326x** | 39.7% | 48.6% | 66.4% | 11.13 | **1.43x** |
+| `bio_signaling_modules (continuous)` | 88 | `DST` | 1/3 | 2.64% | 22.58% | 0.035 | 31.80 | **855x** | 58.2% | 13.0% | 70.0% | 17.17 | **1.84x** |
+| `bio_hybrid_ppi_grn (continuous)` | 90 | `DPCST` | 1/3 | 0.27% | 1.28% | 0.108 | 33.90 | **407x** | 0.0% | 88.5% | 88.5% | 15.22 | **3.71x** |
+| `bio_hybrid_ppi_grn (continuous)` | 90 | `DST` | 2/3 | 0.00% | 3.89% | 0.061 | 91.35 | **1615x** | 0.0% | 81.9% | 81.9% | 20.28 | **4.47x** |
+| `directed_grid (continuous)` | 90 | `DPCST` | **3/3** | 0.00% | 0.00% | 0.078 | 31.38 | **325x** | 0.0% | 69.6% | 69.6% | 17.37 | **1.63x** |
+| `directed_grid (continuous)` | 90 | `DST` | 1/3 | 1.48% | 2.89% | 0.084 | 76.91 | **911x** | 0.0% | 40.1% | 40.1% | 48.72 | **1.25x** |
+| `shared_hub_trap (continuous)` | 90 | `DPCST` | 1/3 | 21.52% | 36.44% | 0.049 | 26.17 | **539x** | 53.1% | 0.0% | 53.1% | 22.88 | **1.11x** |
+| `shared_hub_trap (continuous)` | 90 | `DST` | 0/3 | 36.53% | 40.28% | 0.031 | 25.88 | **727x** | 73.9% | 0.0% | 73.9% | 17.98 | **1.43x** |
+
+### Directed heuristics
+
+Suite 2 compares SteinerX and `steinerpy` (`exact=False`) on the same synthetic graphs. Speedup is the median of the per-trial time ratios. An objective ratio below 1 favors SteinerX. Each quick-preset row summarizes three trials.
+
+| Topology | $n$ | $m$ | Mode | SteinerX (ms) | `steinerpy` (ms) | Speedup | `SX / SP` Obj | SX Dual Gap |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| `bio_bowtie_pkn` | 1,000 | 4,114 | `DPCST` | 0.866 | 31.48 | **42x** | **0.8698** | 0.37% |
+| `bio_bowtie_pkn` | 1,000 | 4,101 | `DST` | 0.451 | 12.75 | **27x** | **0.9157** | 0.00% |
+| `bio_signaling_modules` | 992 | 2,575 | `DPCST` | 0.095 | 7.67 | **81x** | **0.9532** | 0.00% |
+| `bio_signaling_modules` | 992 | 2,585 | `DST` | 0.068 | 5.69 | **71x** | **0.9064** | 2.02% |
+| `bio_hybrid_ppi_grn` | 1,000 | 7,351 | `DPCST` | 1.133 | 40.63 | **36x** | **0.8772** | 1.44% |
+| `bio_hybrid_ppi_grn` | 1,000 | 7,369 | `DST` | 1.093 | 24.16 | **24x** | **0.9116** | 4.40% |
+| `directed_grid` | 992 | 3,842 | `DPCST` | 0.467 | 38.55 | **74x** | **1.0000** | 0.00% |
+| `directed_grid` | 992 | 3,842 | `DST` | 1.094 | 49.01 | **45x** | **0.6904** | 9.88% |
+| `shared_hub_trap` | 1,000 | 2,611 | `DPCST` | 0.128 | 11.17 | **85x** | **0.7193** | 18.68% |
+| `shared_hub_trap` | 1,000 | 2,611 | `DST` | 0.104 | 2.95 | **39x** | **0.7901** | 5.16% |
+
+### Directed scaling
+
+Suite 3 — Biological PKN scalability (`n = 1k..15k`, warm `DiSolver`, 50 heavy-tailed prizes, 3 unrooted reps)
+
+| Topology | $n$ | $m$ | Prep (ms) | `DPCST` med/max (ms) | `DST` (ms) | `In`-Arb (ms) | `Cand(8)` (ms) | `Any(16)` (ms) | Dual Gap | Cone% | RC% |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bio_bowtie_pkn` | 1,000 | 4,136 | 0.15 | 0.72 / 1.6 | 0.834 | 0.771 | 4.54 | 8.00 | 0.34% | 42.1% | 86.2% |
+| `bio_bowtie_pkn` | 5,000 | 21,146 | 0.22 | 3.48 / 7.4 | 3.807 | 12.621 | 54.28 | 76.40 | 0.05% | 49.1% | 93.1% |
+| `bio_bowtie_pkn` | 15,000 | 64,437 | 0.50 | 68.19 / 69.1 | 67.744 | 101.324 | 442.75 | 709.42 | 1.86% | 50.8% | 38.5% |
+| `bio_signaling_modules` | 992 | 2,576 | 0.10 | 0.05 / 0.1 | 0.041 | 0.028 | 0.12 | 0.34 | 0.46% | 91.3% | 54.0% |
+| `bio_signaling_modules` | 4,992 | 15,488 | 0.13 | 0.12 / 0.1 | 0.176 | 0.096 | 0.66 | 1.55 | 0.00% | 93.5% | 77.0% |
+| `bio_signaling_modules` | 14,976 | 48,388 | 0.48 | 0.28 / 0.4 | 1.024 | 0.278 | 1.76 | 4.13 | 0.00% | 94.4% | 88.3% |
+| `bio_hybrid_ppi_grn` | 1,000 | 7,334 | 0.09 | 3.63 / 9.1 | 1.657 | 4.936 | 23.82 | 69.12 | 1.33% | 0.0% | 76.3% |
+| `bio_hybrid_ppi_grn` | 5,000 | 37,173 | 0.32 | 55.21 / 110.2 | 20.450 | 122.539 | 404.48 | 1,569.85 | 0.56% | 0.0% | 91.3% |
+
+### Suite 4 & 5 — Extractor tradeoffs (`n = 1,000`), hysteresis sweep & `DiBatchSolver` scaling (`bio_bowtie_pkn`, `n = 5,000`)
+
+- **Extractors (`reverse_sph` vs. `edmonds` vs. `best` vs. `shortest_path`):** On `shared_hub_trap`, `shortest_path` incurs **+29.0%** worse objective than `reverse_sph`; on `bio_hybrid_ppi_grn` and `directed_grid (tiered)`, `reverse_sph` also outperforms `edmonds` (**+6.2%–10.7%** worse). Portfolio mode `extractor="best"` (`Extractor::Best`) evaluates `reverse_sph` and `edmonds` against the same dual-ascent result (skipping `edmonds` automatically when `reverse_sph` already matches the dual bound), strictly dominating both extractors at negligible overhead (`0.04–3.48 ms` vs. `0.05–3.70 ms`) and lowering mean biological optimality gap across 60 exact HiGHS instances from **0.60%** to **0.32%** (`41/60` exact vs. `38/60`).
+- **Dual-ascent scheduling hysteresis sweep (60 exact HiGHS refs + large PKN latencies):**
+
+| Hysteresis | `reverse_sph` Exact | `reverse_sph` Bio Mean Gap | `best` Exact | `best` Bio Mean Gap | Bowtie 5k | Bowtie 15k | Hybrid 5k (med / max) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1.0` | 38/60 | 0.76% | 41/60 | 0.48% | 13.11 ms | 60.5 ms | 220.7 / 254.1 ms |
+| **`1.1` (default)** | **38/60** | **0.60%** | **41/60** | **0.32%** | **5.78 ms** | **29.1 ms** | **45.8 / 86.1 ms** |
+| `1.25` | 35/60 | 0.76% | 39/60 | 0.40% | 5.82 ms | 40.0 ms | 47.0 / 88.0 ms |
+| `1.5` | 36/60 | 0.84% | 40/60 | 0.53% | 6.41 ms | 26.8 ms | 45.6 / 78.1 ms |
+
+- **Parallel batches (`bio_bowtie_pkn`, `n = 5,000`, `m = 21,254`):**
+  - `Rooted DPCST (Q=64)`: `436.5 ms` (1w) $\to$ `240.8 ms` (2w, **1.81x**) $\to$ `136.2 ms` (4w, **3.21x**) $\to$ `94.3 ms` (8w, **4.63x**, **`678.6 QPS`**), bit-for-bit identical objectives.
+  - `Cand(8) DPCST (Q=16)`: `908.8 ms` (1w) $\to$ `523.9 ms` (2w, **1.73x**) $\to$ `314.8 ms` (4w, **2.89x**) $\to$ `201.7 ms` (8w, **4.51x**, **`79.3 QPS`**).

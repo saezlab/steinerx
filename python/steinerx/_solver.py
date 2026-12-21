@@ -8,11 +8,14 @@ from typing import Any, Optional, Tuple, Union
 import numpy as np
 
 from steinerx import _core
+from steinerx._directed import DiGraph
 from steinerx._graph import Graph, _use_one_shot_sparse_mapping
 from steinerx._results import Solution
 from steinerx._validation import (
+    OrientationMode,
     PruningMethod,
     _coerce_nonneg_int,
+    _validate_orientation,
     _validate_pruning,
     prepare_distance_inputs,
 )
@@ -184,28 +187,38 @@ def steiner_tree(
 
 
 def multi_source_distances(
-    graph: Graph,
+    graph: Union[Graph, DiGraph],
     *,
     sources: Iterable[Any],
     targets: Optional[Iterable[Any]] = None,
     cutoff: Optional[float] = None,
+    orientation: Optional[OrientationMode] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute shortest distances and nearest-source (Voronoi) dense indices from ``sources``.
 
-    Distances are resolved using exact path-cost ordering and exported as
-    correctly rounded IEEE-754 ``float64`` values (matching two-terminal
-    :func:`steiner_tree` objectives). When ``targets`` is omitted, returns
-    read-only ``(distances, nearest_sources)`` NumPy arrays of length
-    ``graph.num_nodes``. When ``targets`` is provided, terminates early once
-    all targets settle and returns arrays aligned with ``targets``. When
-    ``cutoff`` is provided, vertices are included if and only if
-    ``rounded_distance <= cutoff`` so a returned distance round-trips cleanly
-    as a subsequent ``cutoff``. Unreachable or cutoff-excluded vertices have
-    ``distances[i] == inf`` and ``nearest_sources[i] == -1``.
+    Accepts either an undirected :class:`Graph` or a directed :class:`DiGraph`.
+    For :class:`DiGraph`, ``orientation=None`` defaults to ``"out"`` (forward
+    paths from ``sources``); pass ``orientation="in"`` for reverse distances to
+    ``sources``. Passing a non-``None`` ``orientation`` for an undirected
+    :class:`Graph` raises ``ValueError``.
     """
-    if not isinstance(graph, Graph):
-        raise TypeError(f"graph must be a Graph, got {type(graph).__name__}")
-    src_arr, tgt_arr, limit = prepare_distance_inputs(
-        graph, sources=sources, targets=targets, cutoff=cutoff
+    if isinstance(graph, Graph):
+        if orientation is not None:
+            raise ValueError(
+                "orientation is only supported for DiGraph, not undirected Graph"
+            )
+        src_arr, tgt_arr, limit = prepare_distance_inputs(
+            graph, sources=sources, targets=targets, cutoff=cutoff
+        )
+        return _core.multi_source_distances(graph._core, src_arr, tgt_arr, limit)
+    if isinstance(graph, DiGraph):
+        orient = "out" if orientation is None else _validate_orientation(orientation)
+        src_arr, tgt_arr, limit = prepare_distance_inputs(
+            graph, sources=sources, targets=targets, cutoff=cutoff
+        )
+        return _core.directed_multi_source_distances(
+            graph._core, src_arr, tgt_arr, limit, orient
+        )
+    raise TypeError(
+        f"graph must be a Graph or DiGraph, got {type(graph).__name__}"
     )
-    return _core.multi_source_distances(graph._core, src_arr, tgt_arr, limit)

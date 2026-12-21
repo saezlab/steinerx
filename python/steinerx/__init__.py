@@ -3,6 +3,17 @@
 from __future__ import annotations
 
 from steinerx._batch import BatchSolver
+from steinerx._directed import (
+    Arborescence,
+    DiBatchSolver,
+    DiGraph,
+    DiSolver,
+    DirectedBatchSummary,
+    DirectedSolution,
+    InfeasibleError,
+    prize_collecting_arborescence,
+    steiner_arborescence,
+)
 from steinerx._graph import Graph, _use_one_shot_sparse_mapping
 from steinerx._results import BatchSummary, Forest, Solution
 from steinerx._solver import (
@@ -12,17 +23,26 @@ from steinerx._solver import (
     prize_collecting_tree,
     steiner_tree,
 )
-from steinerx._validation import PruningMethod
+from steinerx._validation import ExtractorMode, OrientationMode, PruningMethod
 
 __all__ = [
+    "Arborescence",
     "BatchSolver",
     "BatchSummary",
+    "DiBatchSolver",
+    "DiGraph",
+    "DiSolver",
+    "DirectedBatchSummary",
+    "DirectedSolution",
     "Forest",
     "Graph",
+    "InfeasibleError",
     "Solution",
     "Solver",
     "multi_source_distances",
+    "prize_collecting_arborescence",
     "prize_collecting_forest",
     "prize_collecting_tree",
+    "steiner_arborescence",
     "steiner_tree",
 ]
