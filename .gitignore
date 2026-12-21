@@ -13,4 +13,7 @@ dist/
 /private/
 /docs/*
 !/docs/releases/
+!/docs/guide.md
+!/docs/api.md
+!/docs/methods.md
 /benchmarks/results/
