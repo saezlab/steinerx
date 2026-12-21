@@ -9,7 +9,7 @@ use crate::{
 /// Finds the exact optimal feasible sub-arborescence of `candidate` for `problem`.
 ///
 /// Runs in $O(|V_H|)$ time using exact Shewchuk expansion arithmetic
-/// ([`ExactPayoff`] and [`NonnegExactSum`]) so decisions are immune to
+/// (`ExactPayoff` and `NonnegExactSum`) so decisions are immune to
 /// floating-point cancellation across arbitrary prize/cost scales:
 ///
 /// - For [`RootSpec::Fixed`], keeps `candidate.root()` fixed, retains all
@@ -23,7 +23,7 @@ use crate::{
 ///   - When `required_terminals` is non-empty, slides the root along allowed
 ///     vertices on the unique spine `candidate.root() -> ... -> LCA_H(T)`,
 ///     comparing raw nonnegative saved arc costs against raw nonnegative lost
-///     prizes via [`NonnegExactSum::cmp_exact`].
+///     prizes via `NonnegExactSum::cmp_exact`.
 pub fn directed_strong_prune(
     candidate: &Arborescence,
     problem: &DirectedProblem,

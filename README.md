@@ -68,7 +68,7 @@ For [directed trees](docs/guide.md#directed-trees), use `DiGraph` and choose pat
 
 [Notebook](examples/quickstart.ipynb) · [NetworkX](docs/guide.md#networkx-integration) · [rustworkx](docs/guide.md#rustworkx-integration) · [Rust and petgraph](docs/guide.md#rust-and-petgraph) · [Development](docs/guide.md#development) · [How to cite](docs/methods.md#how-to-cite)
 
-Early alpha (`0.1.2`). APIs may change before `1.0`.
+Early alpha (`0.2.0`). APIs may change before `1.0`.
 
 Developed at EMBL-EBI for [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) (`OTAR3096`). Undirected growth and pruning are adapted from [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast). [MIT License](LICENSE) · [Attribution](NOTICE)
 

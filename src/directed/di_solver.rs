@@ -9,7 +9,7 @@ use crate::{DiGraph, MultiSourceDistances, Orientation, ShortestPathError};
 
 /// Reusable directed solver workspace bound to a shared immutable [`DiGraph`].
 ///
-/// Lazily allocates one [`DirectedWorkspace`] and reuses its generation-stamped
+/// Lazily allocates one `DirectedWorkspace` and reuses its generation-stamped
 /// scratch buffers (`EpochSet`, `EpochArray`, `IndexedMinHeap`,
 /// `DijkstraWorkspace`) across repeated directed prize-collecting arborescence,
 /// mandatory-terminal Steiner arborescence, and directed multi-source distance

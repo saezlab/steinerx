@@ -317,14 +317,14 @@ dependencies = [
 
 [[package]]
 name = "steinerx"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "petgraph",
 ]
 
 [[package]]
 name = "steinerx-py"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "numpy",
  "pyo3",

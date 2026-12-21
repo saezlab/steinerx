@@ -153,7 +153,7 @@ impl std::error::Error for DirectedBatchError {
 /// Multi-worker parallel batch solver sharing one immutable [`Arc<DiGraph>`].
 ///
 /// Owns `workers` independent [`DiSolver`] workspaces behind the zero-dependency
-/// `std::thread::scope` [`BatchExecutor`]. Guarantees exact input-order output
+/// `std::thread::scope` `BatchExecutor`. Guarantees exact input-order output
 /// and deterministic lowest-index error reporting across all worker counts.
 ///
 /// # Example

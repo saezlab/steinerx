@@ -8,7 +8,7 @@ use crate::{Orientation, forest::NonnegExactSum, storage::EpochSet};
 ///
 /// The objective is the sum of selected arc costs plus the prizes of all
 /// omitted vertices, accumulated together via exact Shewchuk expansion
-/// arithmetic ([`NonnegExactSum`]). Returns
+/// arithmetic (`NonnegExactSum`). Returns
 /// [`DirectedScoreError::ObjectiveOverflow`] if and only if the exact
 /// mathematical sum exceeds the finite `f64` rounding threshold.
 ///

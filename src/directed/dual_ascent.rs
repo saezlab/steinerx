@@ -10,7 +10,7 @@ use crate::{
 ///
 /// All reduced costs $\hat{\bar{c}}_a$ and `dual_bound` ($\widehat{\mathrm{LB}}$)
 /// are computed with directed-rounding-safe arithmetic (`two_sum` +
-/// `next_down_f64` + [`NonnegExactSum::finish_floor`]), guaranteeing:
+/// `next_down_f64` + `NonnegExactSum::finish_floor`), guaranteeing:
 /// - `reduced_costs[a] >= 0.0` on all arcs inside the causal diamond $V_{\text{cone}}$
 ///   (`f64::INFINITY` outside $V_{\text{cone}}$),
 /// - `dual_bound <= exact_optimum` strictly in `f64` (zero epsilon slack),
