@@ -460,7 +460,7 @@ class DirectedSolution:
 
     @property
     def dual_bound(self) -> Optional[float]:
-        """Certified lower bound for fixed-root or exact ``|T| <= 2`` solves, else ``None``."""
+        """Certified lower bound for fixed-root, exact ``|T| <= 2``, or exhaustive unrooted solves, else ``None``."""
         return self._core.dual_bound
 
     @property

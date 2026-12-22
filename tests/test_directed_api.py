@@ -89,10 +89,15 @@ def test_high_level_directed_solvers_and_polymorphic_distances():
     assert not sol_fixed.edge_indices.flags.writeable
 
     # Unrooted over entire graph selects deepest branching LCA kinase_2 (not receptor)
+    # and certifies the global dual bound because all non-stem roots fit within top_k_roots=64.
     sol_any = prize_collecting_arborescence(digraph, prizes=prizes, top_k_roots=64)
     assert sol_any.root == "kinase_2"
     assert sol_any.objective == pytest.approx(2.0)
-    assert sol_any.dual_bound is None
+    assert sol_any.dual_bound == pytest.approx(2.0)
+
+    # Truncating top_k_roots below the non-stem candidate count omits the global dual bound.
+    sol_any_trunc = prize_collecting_arborescence(digraph, prizes=prizes, top_k_roots=1)
+    assert sol_any_trunc.dual_bound is None
 
     # Mandatory terminals exact |T| == 2 unrooted & candidate roots
     sol_st_any = steiner_arborescence(digraph, terminals=["tf_1", "tf_2"])

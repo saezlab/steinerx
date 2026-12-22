@@ -4,6 +4,17 @@ use crate::{DiGraph, Orientation};
 /// Default number of top-ranked candidate roots evaluated for [`crate::RootSpec::Any`].
 pub(crate) const DEFAULT_TOP_K_ROOTS: usize = 64;
 
+/// Maximum number of mandatory terminals sampled for backward stem-distance
+/// scoring during [`crate::RootSpec::Any`] screening.
+pub(crate) const MAX_SAMPLED_TERMINALS: usize = 32;
+
+/// Candidate roots selected by [`screen_any_roots`] together with whether the
+/// candidate list covers every non-dominated feasible root (`exhaustive == true`).
+pub(crate) struct ScreenedRoots {
+    pub(crate) candidates: Vec<usize>,
+    pub(crate) exhaustive: bool,
+}
+
 /// Localized $V_{\text{anc}}(K)$ screening for [`crate::RootSpec::Any`]:
 ///
 /// 1. Computes the backward ancestor cone $V_{\text{anc}}(K)$ for
@@ -28,9 +39,12 @@ pub(crate) fn screen_any_roots(
     required_terminals: &[usize],
     top_k_roots: Option<usize>,
     ws: &mut DirectedWorkspace,
-) -> Result<Vec<usize>, DirectedSolveError> {
+) -> Result<ScreenedRoots, DirectedSolveError> {
     if graph.num_nodes() == 0 {
-        return Ok(Vec::new());
+        return Ok(ScreenedRoots {
+            candidates: Vec::new(),
+            exhaustive: true,
+        });
     }
 
     // 1. Backward ancestor cone V_anc(K).
@@ -51,7 +65,10 @@ pub(crate) fn screen_any_roots(
 
     if ws.bfs_queue.is_empty() {
         // K = ∅ -> optimal unrooted arborescence is singleton [0] with objective 0.0.
-        return Ok(vec![0]);
+        return Ok(ScreenedRoots {
+            candidates: vec![0],
+            exhaustive: true,
+        });
     }
 
     let mut cursor = 0usize;
@@ -317,14 +334,20 @@ pub(crate) fn screen_any_roots(
         candidates_local = (0..k).filter(|&lu| scc_feasible[scc_of[lu]]).collect();
     }
 
-    // 6. Optional backward stem-distance scoring when T != ∅ (up to 8 evenly spaced terminals).
+    // 6. Optional backward stem-distance scoring when T != ∅ (all terminals up to
+    //    `MAX_SAMPLED_TERMINALS`, or evenly spaced endpoints-inclusive samples otherwise).
     let mut stem_penalty = vec![0.0_f64; k];
     if !required_terminals.is_empty() {
         let rev = orientation.reversed();
-        let sample_count = required_terminals.len().min(8);
-        let step = required_terminals.len() / sample_count;
+        let num_req = required_terminals.len();
+        let sample_count = num_req.min(MAX_SAMPLED_TERMINALS);
         for s_idx in 0..sample_count {
-            let t = required_terminals[s_idx * step];
+            let t_idx = if sample_count == num_req || sample_count <= 1 {
+                s_idx
+            } else {
+                ((s_idx as u64 * (num_req - 1) as u64) / (sample_count - 1) as u64) as usize
+            };
+            let t = required_terminals[t_idx];
             let _ = search_oriented(&mut ws.dijkstra, graph, costs, rev, &[t], None, None, false);
             for &lu in &candidates_local {
                 let gv = anc_nodes[lu];
@@ -367,6 +390,7 @@ pub(crate) fn screen_any_roots(
             .then_with(|| a.3.cmp(&b.3))
     });
 
+    let truncated = top_k_roots.is_some_and(|limit| ranked.len() > limit.max(1));
     if let Some(limit) = top_k_roots {
         ranked.truncate(limit.max(1));
     }
@@ -389,5 +413,8 @@ pub(crate) fn screen_any_roots(
         }
     }
 
-    Ok(selected)
+    Ok(ScreenedRoots {
+        candidates: selected,
+        exhaustive: !truncated,
+    })
 }

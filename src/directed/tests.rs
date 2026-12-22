@@ -1666,8 +1666,24 @@ fn unrooted_signaling_cascade_prefers_deepest_branching_lca_over_dag_source() {
     .unwrap();
     assert_eq!(sol_pc.root(), 2);
     assert_eq!(sol_pc.objective(), 2.0);
-    assert_eq!(sol_pc.dual_bound(), None);
+    assert_eq!(sol_pc.dual_bound(), Some(2.0));
     assert_eq!(sol_pc.node_indices(), &[2, 3, 4]);
+
+    // Truncating `top_k_roots` below the 3 non-stem candidates drops the global bound.
+    let prob_pc = DirectedProblem::new(
+        Arc::clone(&g),
+        vec![0.0, 0.0, 0.0, 5.0, 4.0],
+        vec![],
+        RootSpec::Any,
+        Orientation::Out,
+    )
+    .unwrap();
+    let sol_pc_trunc = solve_directed_with_options(
+        &prob_pc,
+        DirectedSolveOptions::default().with_top_k_roots(Some(1)),
+    )
+    .unwrap();
+    assert_eq!(sol_pc_trunc.dual_bound(), None);
 }
 
 #[test]
@@ -1913,7 +1929,19 @@ fn unrooted_pipeline_matches_brute_force_oracle_and_worker_determinism() {
                             std::cmp::Ordering::Greater
                         );
                     } else {
-                        assert_eq!(s1.dual_bound(), None);
+                        let lb = s1
+                            .dual_bound()
+                            .expect("exhaustive unrooted sweep must emit certified dual_bound");
+                        assert_ne!(
+                            NonnegExactSum::from_f64(lb).cmp_exact(&opt_sum),
+                            std::cmp::Ordering::Greater,
+                            "trial {trial}, spec {spec:?}: dual_bound {lb} > exact opt {opt_f64}"
+                        );
+                        assert!(
+                            lb <= s1.objective(),
+                            "trial {trial}, spec {spec:?}: dual_bound {lb} > obj {}",
+                            s1.objective()
+                        );
                     }
 
                     // Orientation symmetry: Out on D equals In on D^rev.
@@ -2964,4 +2992,414 @@ fn edmonds_contraction_preserves_exact_cost_order_across_extreme_scales() {
         arb3.edge_indices().contains(&2),
         "expected inner cycle arc 1->2"
     );
+}
+
+#[test]
+fn original_cost_spt_safeguard_fixes_tight_chain_shortcut_for_all_extractors() {
+    // 3 mandatory terminals on a DAG where Wong dual ascent tightens the entire
+    // unit-cost chain (cost n) while leaving the direct shortcut [0, z] at rc = delta.
+    // The original-cost SPT uses 0 -> v(1) -> 1 (cost 1.0) and 0 -> z -> w (cost 1 + delta),
+    // bounding the objective at 2 + delta (< k * OPT = 3 * (1 + delta)) for any chain length n.
+    for n in [50usize, 200usize] {
+        let delta = 0.001_f64;
+        let v = |i: usize| 2 * i;
+        let z = v(n);
+        let w = z + 1;
+
+        let mut edges = vec![[0, v(1)], [0, z], [z, w], [w, 1]];
+        let mut costs = vec![1.0, 1.0 + delta, 0.0, 0.0];
+        for i in 1..n {
+            let u = v(i) + 1;
+            edges.extend([[v(i), u], [u, v(i + 1)], [v(i), 1], [v(i), z], [v(i), w]]);
+            costs.extend([0.0, 1.0, 0.0, n as f64 + 10.0, n as f64 + 10.0]);
+        }
+        let g = Arc::new(DiGraph::new(w + 1, edges, costs).unwrap());
+        let p = DirectedProblem::new(
+            g,
+            vec![0.0; w + 1],
+            vec![1, z, w],
+            RootSpec::Fixed(0),
+            Orientation::Out,
+        )
+        .unwrap();
+
+        let dual = dual_ascent(&p).unwrap();
+        assert_eq!(dual.dual_bound(), 1.0);
+        assert!(dual.reduced_costs()[1] > 0.0);
+
+        let expected_spt = 2.0 + delta;
+        for ext in [
+            Extractor::ReverseSph,
+            Extractor::Edmonds,
+            Extractor::ShortestPath,
+            Extractor::Best,
+        ] {
+            let sol = solve_directed_with_extractor(&p, ext).unwrap();
+            assert_eq!(sol.dual_bound(), Some(1.0));
+            assert!(
+                (sol.objective() - expected_spt).abs() <= 1e-12,
+                "n={n}, {ext:?} objective {} expected {expected_spt}",
+                sol.objective(),
+            );
+            assert!(sol.objective() <= 3.0 * (1.0 + delta));
+        }
+    }
+}
+
+#[test]
+fn original_cost_spt_safeguard_prunes_unprofitable_prize_collecting_branches() {
+    // Same chain-vs-shortcut structure with optional prized terminals (pi = 100.0)
+    // plus an extra unprofitable priced leaf (cost 50.0, prize 2.0) that strong pruning
+    // on the SPT must discard.
+    let n = 20usize;
+    let delta = 0.01_f64;
+    let v = |i: usize| 2 * i;
+    let z = v(n);
+    let w = z + 1;
+    let decoy = w + 1;
+
+    let mut edges = vec![[0, v(1)], [0, z], [z, w], [w, 1], [0, decoy]];
+    let mut costs = vec![1.0, 1.0 + delta, 0.0, 0.0, 50.0];
+    for i in 1..n {
+        let u = v(i) + 1;
+        edges.extend([[v(i), u], [u, v(i + 1)], [v(i), 1], [v(i), z], [v(i), w]]);
+        costs.extend([0.0, 1.0, 0.0, n as f64 + 10.0, n as f64 + 10.0]);
+    }
+    let mut prizes = vec![0.0; decoy + 1];
+    prizes[1] = 100.0;
+    prizes[z] = 100.0;
+    prizes[w] = 100.0;
+    prizes[decoy] = 2.0;
+
+    let g = Arc::new(DiGraph::new(decoy + 1, edges, costs).unwrap());
+    let p = DirectedProblem::new(g, prizes, vec![], RootSpec::Fixed(0), Orientation::Out).unwrap();
+    let sol = solve_directed(&p).unwrap();
+
+    // Pruned SPT takes 0 -> v(1) -> 1 (1.0) + 0 -> z -> w (1 + delta) and omits decoy (+2.0),
+    // instead of the 20-edge chain (20.0 + 2.0).
+    let expected = 2.0 + delta + 2.0;
+    assert!((sol.objective() - expected).abs() <= 1e-12);
+    assert!(!sol.node_indices().contains(&decoy));
+    assert!(sol.dual_bound().unwrap() <= sol.objective());
+}
+
+#[test]
+fn unrooted_screening_handles_all_terminals_up_to_32_and_includes_trailing_endpoint() {
+    // Test both 9 terminals (all sampled exactly) and 40 terminals (> 32, where
+    // endpoint-inclusive sampling must still include the last terminal index 39).
+    for num_terminals in [9usize, 40usize] {
+        let num_roots = 65usize;
+        let penalty = 1_000_000.0;
+        let n = num_roots + num_terminals;
+        let last_t = n - 1;
+
+        let mut edges = Vec::with_capacity(num_roots * num_terminals);
+        let mut costs = Vec::with_capacity(num_roots * num_terminals);
+        for r in 0..num_roots {
+            for t in num_roots..n {
+                let c = if r == num_roots - 1 {
+                    1.0
+                } else if t == last_t {
+                    penalty
+                } else {
+                    0.0
+                };
+                edges.push([r, t]);
+                costs.push(c);
+            }
+        }
+        let g = Arc::new(DiGraph::new(n, edges, costs).unwrap());
+        let p = DirectedProblem::new(
+            g,
+            vec![0.0; n],
+            (num_roots..n).collect(),
+            RootSpec::Any,
+            Orientation::Out,
+        )
+        .unwrap();
+
+        // Default top_k_roots = 64 truncates 65 -> 64, so dual_bound must be None,
+        // yet the optimal root 64 must be ranked first and selected.
+        let sol_default =
+            solve_directed_with_options(&p, DirectedSolveOptions::default().with_workers(Some(1)))
+                .unwrap();
+        assert_eq!(sol_default.root(), num_roots - 1);
+        assert_eq!(sol_default.objective(), num_terminals as f64);
+        assert_eq!(sol_default.dual_bound(), None);
+
+        // Exhaustive top_k_roots = None certifies a valid global dual bound.
+        let sol_all_w1 = solve_directed_with_options(
+            &p,
+            DirectedSolveOptions::default()
+                .with_top_k_roots(None)
+                .with_workers(Some(1)),
+        )
+        .unwrap();
+        let sol_all_w4 = solve_directed_with_options(
+            &p,
+            DirectedSolveOptions::default()
+                .with_top_k_roots(None)
+                .with_workers(Some(4)),
+        )
+        .unwrap();
+        assert_eq!(sol_all_w1.root(), num_roots - 1);
+        assert_eq!(sol_all_w1.objective(), num_terminals as f64);
+        assert_eq!(sol_all_w1.dual_bound(), Some(num_terminals as f64));
+        assert_eq!(sol_all_w1.root(), sol_all_w4.root());
+        assert_eq!(sol_all_w1.objective(), sol_all_w4.objective());
+        assert_eq!(sol_all_w1.dual_bound(), sol_all_w4.dual_bound());
+    }
+}
+
+#[test]
+fn exhaustive_unrooted_dual_bound_and_root_sliding_determinism() {
+    // 1. Root-sliding graph where starting from root 1 (fixed-root LB 21.25) slides to
+    //    root 2 with objective 1.25, while exhaustive evaluation certifies min_r L_r = 1.00.
+    let g = Arc::new(
+        DiGraph::new(
+            8,
+            vec![
+                [2, 4],
+                [2, 6],
+                [6, 7],
+                [7, 3],
+                [0, 6],
+                [1, 2],
+                [1, 3],
+                [4, 5],
+                [5, 6],
+                [4, 3],
+                [4, 6],
+                [4, 7],
+            ],
+            vec![
+                1.0, 1.25, 0.0, 0.0, 1.75, 20.0, 100.0, 0.0, 1.0, 0.0, 100.0, 100.0,
+            ],
+        )
+        .unwrap(),
+    );
+    let p = DirectedProblem::new(
+        Arc::clone(&g),
+        vec![0.0; 8],
+        vec![3, 6, 7],
+        RootSpec::Candidates(vec![0, 1, 2]),
+        Orientation::Out,
+    )
+    .unwrap();
+    let s1 =
+        solve_directed_with_options(&p, DirectedSolveOptions::new().with_workers(Some(1))).unwrap();
+    let s4 =
+        solve_directed_with_options(&p, DirectedSolveOptions::new().with_workers(Some(4))).unwrap();
+    assert_eq!(s1.objective(), 1.25);
+    assert_eq!(s1.root(), 2);
+    assert_eq!(s1.dual_bound(), Some(1.0));
+    assert_eq!(s1.objective(), s4.objective());
+    assert_eq!(s1.root(), s4.root());
+    assert_eq!(s1.dual_bound(), s4.dual_bound());
+
+    // 2. If a candidate root errors with ObjectiveOverflow while another candidate succeeds,
+    //    the global dual bound must remain None (not all feasible roots were certified).
+    let g_ov = Arc::new(
+        DiGraph::new(
+            5,
+            vec![[0, 2], [0, 3], [0, 4], [1, 2], [1, 3], [1, 4]],
+            vec![1.0, 1.0, 1.0, f64::MAX, f64::MAX, f64::MAX],
+        )
+        .unwrap(),
+    );
+    let p_ov = DirectedProblem::new(
+        g_ov,
+        vec![0.0; 5],
+        vec![2, 3, 4],
+        RootSpec::Candidates(vec![0, 1]),
+        Orientation::Out,
+    )
+    .unwrap();
+    let sol_ov = solve_directed(&p_ov).unwrap();
+    assert_eq!(sol_ov.root(), 0);
+    assert_eq!(sol_ov.objective(), 3.0);
+    assert_eq!(sol_ov.dual_bound(), None);
+}
+
+#[test]
+fn spt_safeguard_survives_f64_max_sibling_payoff_overflow_and_mixed_scale_rounding() {
+    // 1. Two free optional leaves carrying f64::MAX prizes under a shared vertex 2
+    //    cause PayoffOverflow in exact strong pruning of the SPT; the overflow-free
+    //    direct SPT fallback must still enforce the p-approximation bound.
+    for n in [10usize, 40usize, 200usize] {
+        let z = 2 * n + 4;
+        let w = z + 1;
+        let v = |i: usize| 2 * i + 4;
+        let opt = 1.001_f64;
+
+        let mut arcs = vec![
+            ([0, 2], 0.0),
+            ([2, 3], 0.0),
+            ([2, 4], 0.0),
+            ([0, 3], 0.0),
+            ([0, 4], 0.0),
+            ([0, v(1)], 1.0),
+            ([0, z], opt),
+            ([z, w], 0.0),
+            ([w, 1], 0.0),
+        ];
+        for i in 1..n {
+            let u = v(i) + 1;
+            arcs.extend([
+                ([v(i), u], 0.0),
+                ([u, v(i + 1)], 1.0),
+                ([v(i), 1], 0.0),
+                ([v(i), z], 1000.0),
+                ([v(i), w], 1000.0),
+            ]);
+        }
+        let (edges, costs) = arcs.into_iter().unzip();
+        let g = Arc::new(DiGraph::new(w + 1, edges, costs).unwrap());
+        let mut prizes = vec![0.0; w + 1];
+        prizes[3] = f64::MAX;
+        prizes[4] = f64::MAX;
+        let p = DirectedProblem::new(
+            g,
+            prizes,
+            vec![1, z, w],
+            RootSpec::Fixed(0),
+            Orientation::Out,
+        )
+        .unwrap();
+
+        for ext in [
+            Extractor::ReverseSph,
+            Extractor::Edmonds,
+            Extractor::ShortestPath,
+            Extractor::Best,
+        ] {
+            let sol = solve_directed_with_extractor(&p, ext).unwrap();
+            assert!(
+                sol.objective() <= 5.0 * opt,
+                "n={n} {ext:?} objective {} exceeded 5 * opt = {}",
+                sol.objective(),
+                5.0 * opt
+            );
+            assert!((sol.objective() - (2.0 + 0.001)).abs() <= 1e-12);
+        }
+    }
+
+    // 2. Mixed-scale sub-ULP edge costs (1.5 + 8 * 0.5 * f64::EPSILON vs direct 1.5 + f64::EPSILON):
+    //    exact double-double Dijkstra inside V_cone must distinguish them and stay strictly <= 3 * OPT.
+    let n = 40usize;
+    let z = 2 * n + 20;
+    let w = z + 1;
+    let v = |i: usize| 2 * i + 20;
+    let m = 1.5_f64;
+    let opt = m + f64::EPSILON;
+
+    let mut arcs = Vec::new();
+    for (a, t) in [(2usize, z), (12usize, w)] {
+        arcs.push(([0, a], m));
+        for i in a..a + 8 {
+            arcs.push(([i, i + 1], f64::EPSILON * 0.5));
+        }
+        arcs.push(([a + 8, t], 0.0));
+    }
+    arcs.extend([([0, v(1)], m), ([0, z], opt), ([z, w], 0.0), ([w, 1], 0.0)]);
+    for i in 1..n {
+        let u = v(i) + 1;
+        arcs.extend([
+            ([v(i), u], 0.0),
+            ([u, v(i + 1)], m),
+            ([v(i), 1], 0.0),
+            ([v(i), z], 100.0),
+            ([v(i), w], 100.0),
+        ]);
+    }
+    for _ in 0..4 {
+        arcs.extend([([v(1), z], 200.0), ([v(1), w], 200.0)]);
+    }
+    let (edges, costs) = arcs.into_iter().unzip();
+    let g = Arc::new(DiGraph::new(w + 1, edges, costs).unwrap());
+    let p = DirectedProblem::new(
+        g,
+        vec![0.0; w + 1],
+        vec![1, z, w],
+        RootSpec::Fixed(0),
+        Orientation::Out,
+    )
+    .unwrap();
+
+    for ext in [
+        Extractor::ReverseSph,
+        Extractor::Edmonds,
+        Extractor::ShortestPath,
+        Extractor::Best,
+    ] {
+        let sol = solve_directed_with_extractor(&p, ext).unwrap();
+        assert!(
+            sol.objective() <= 3.0 * opt,
+            "{ext:?} objective {} exceeded 3 * opt = {}",
+            sol.objective(),
+            3.0 * opt
+        );
+    }
+}
+
+#[test]
+fn spt_safeguard_not_disabled_by_extra_zero_cost_terminals_inflating_target_count() {
+    // Adding 8 zero-cost terminals directly off the root inflates cone_target_count
+    // from 3 to 11 without changing OPT = 1.001 or LB = 1.0. The 1% certified relative
+    // gap cap ensures the SPT safeguard still runs and keeps objective at 2.001 (not 10.0).
+    let n = 10usize;
+    let delta = 0.001_f64;
+    let v = |i: usize| 2 * i;
+    let z = v(n);
+    let w = z + 1;
+
+    for extra in [0usize, 8usize] {
+        let mut arcs = vec![
+            ([0, v(1)], 1.0),
+            ([0, z], 1.0 + delta),
+            ([z, w], 0.0),
+            ([w, 1], 0.0),
+        ];
+        for i in 1..n {
+            let u = v(i) + 1;
+            arcs.extend([
+                ([v(i), u], 0.0),
+                ([u, v(i + 1)], 1.0),
+                ([v(i), 1], 0.0),
+                ([v(i), z], n as f64 + 10.0),
+                ([v(i), w], n as f64 + 10.0),
+            ]);
+        }
+        for j in 1..=extra {
+            arcs.push(([0, w + j], 0.0));
+        }
+        let (edges, costs) = arcs.into_iter().unzip();
+        let num_nodes = w + 1 + extra;
+        let g = Arc::new(DiGraph::new(num_nodes, edges, costs).unwrap());
+        let terminals: Vec<usize> = [1, z, w].into_iter().chain((w + 1)..=(w + extra)).collect();
+        let p = DirectedProblem::new(
+            g,
+            vec![0.0; num_nodes],
+            terminals,
+            RootSpec::Fixed(0),
+            Orientation::Out,
+        )
+        .unwrap();
+
+        for ext in [
+            Extractor::ReverseSph,
+            Extractor::Edmonds,
+            Extractor::ShortestPath,
+            Extractor::Best,
+        ] {
+            let sol = solve_directed_with_extractor(&p, ext).unwrap();
+            assert_eq!(sol.dual_bound(), Some(1.0));
+            assert!(
+                (sol.objective() - (2.0 + delta)).abs() <= 1e-12,
+                "extra={extra} {ext:?} objective {} expected {}",
+                sol.objective(),
+                2.0 + delta
+            );
+        }
+    }
 }

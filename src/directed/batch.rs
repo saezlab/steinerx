@@ -68,7 +68,8 @@ impl DirectedBatchMasks {
         &self.objectives
     }
 
-    /// Returns the per-query certified dual bounds (`None` for heuristic unrooted solves).
+    /// Returns the per-query certified dual bounds (`None` when an unrooted
+    /// sweep was truncated by `top_k_roots` or a candidate root errored).
     #[inline]
     pub fn dual_bounds(&self) -> &[Option<f64>] {
         &self.dual_bounds
@@ -126,7 +127,8 @@ impl DirectedBatchSummary {
         &self.objectives
     }
 
-    /// Returns the per-query certified dual bounds (`None` for heuristic unrooted solves).
+    /// Returns the per-query certified dual bounds (`None` when an unrooted
+    /// sweep was truncated by `top_k_roots` or a candidate root errored).
     #[inline]
     pub fn dual_bounds(&self) -> &[Option<f64>] {
         &self.dual_bounds

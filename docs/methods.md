@@ -58,16 +58,17 @@ flowchart TD
 | `"reverse_sph"` (default) | Uses the order in which dual ascent processed targets to trace low-cost paths back to the growing tree along tight arcs. Switches to a forward search if repeated searches become expensive. |
 | `"edmonds"` | Uses [Chu–Liu–Edmonds](https://www.cs.princeton.edu/~wayne/kleinberg-tardos/pdf/04GreedyAlgorithmsII-2x2.pdf#page=21) to span the useful tight subgraph at minimum cost before pruning. |
 | `"shortest_path"` | Runs one forward search, preferring lower reduced cost and breaking ties by original path cost. |
+| `"best"` | Evaluates both `"reverse_sph"` and `"edmonds"` on the same dual-ascent output (skipping `"edmonds"` when `"reverse_sph"` already matches a fixed-root dual bound) and keeps the lower-cost tree. |
 
-**Pruning and bounds.** SteinerX finds the best feasible subtree of each candidate, including a cheaper allowed root when possible. This step is exact within the candidate. The full heuristic can still miss the global optimum.
+**Pruning and bounds.** SteinerX finds the best feasible subtree of each candidate, including a cheaper allowed root when possible. This step is exact within the candidate. When a dual-guided candidate leaves a meaningful gap above the dual lower bound, SteinerX also checks an original-cost shortest-path arborescence inside the active cone and keeps it if it improves the objective. The full heuristic can still miss the global optimum.
 
 ### How close is my directed solution to optimal?
 
-The general heuristic has no promised worst-case approximation factor. For a fixed root, let $U$ be `solution.objective` and $L$ be `solution.dual_bound`. The optimal cost lies between them. The most you could save is $U-L$. For $L>0$, the percentage above optimum is at most $100(U-L)/L$.
+The general heuristic has no promised worst-case approximation factor. When `solution.dual_bound` is present, let $U$ be `solution.objective` and $L$ be `solution.dual_bound`. The optimal cost lies between them. The most you could save is $U-L$. For $L>0$, the percentage above optimum is at most $100(U-L)/L$.
 
 For example, a tree costing 105 with a lower bound of 100 is at most 5% above optimal. It could already be optimal. If the bound is zero, use the absolute difference. If the bounds coincide, the objective is optimal.
 
-A bound for one root applies only to that root. Heuristic searches with candidate or automatic roots return `None` for the bound. If you need to prove optimality and the bounds leave a gap, use an exact solver. For a fixed root, [`steinerx.experimental.dual_ascent`](../python/steinerx/experimental.py) exposes reduced costs and a gap threshold for filtering arcs before that solve. See [measured gaps against HiGHS](../benchmarks/README.md#directed-optimality-gaps).
+For a fixed root, the bound applies to that root. When all non-dominated candidate roots are evaluated without error (`candidate_roots`, `top_k_roots=None`, or automatic root selection whose candidate set fits within `top_k_roots`), SteinerX returns the minimum per-root dual bound as a global lower bound; truncated shortlists return `None`. If you need to prove optimality and the bounds leave a gap, use an exact solver. For a fixed root, [`steinerx.experimental.dual_ascent`](../python/steinerx/experimental.py) exposes reduced costs and a gap threshold for filtering arcs before that solve. See [measured gaps against HiGHS](../benchmarks/README.md#directed-optimality-gaps).
 
 ## How to cite
 

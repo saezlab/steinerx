@@ -45,7 +45,7 @@ To require all three vertices, pass them as **terminals** with `steiner_tree(gra
 | Find a fixed number of disjoint trees | `prize_collecting_forest` | [2-approximation](docs/methods.md#prize-collecting-trees-and-forests) for the requested count |
 | Connect all $k$ terminals | `steiner_tree` | [Mehlhorn](docs/methods.md#mandatory-terminals-and-distances), at most $2(1-1/k)$ times optimal for $k \ge 2$, exact for two |
 | Connect terminals along directed paths | `steiner_arborescence` | [Exact for up to two terminals](docs/methods.md#how-directed-solves-work), heuristic in general |
-| Combine prizes and required terminals on a directed graph | `prize_collecting_arborescence` | [Heuristic](docs/methods.md#how-directed-solves-work) with a lower bound for a fixed root |
+| Combine prizes and required terminals on a directed graph | `prize_collecting_arborescence` | [Heuristic](docs/methods.md#how-directed-solves-work) with a lower bound for fixed-root and exhaustive unrooted solves |
 | Find distances and nearest sources | `multi_source_distances` | [Exact shortest distances](docs/methods.md#mandatory-terminals-and-distances) on either graph type |
 
 For [directed trees](docs/guide.md#directed-trees), use `DiGraph` and choose paths out from a root or in toward a sink. For [repeated queries](docs/guide.md#repeated-queries), reuse a `Solver` or `DiSolver`. Their [batch counterparts](docs/guide.md#parallel-batches) run independent queries in parallel.
@@ -85,4 +85,4 @@ Early alpha (`0.2.0`). APIs may change before `1.0`.
 
 Developed at EMBL-EBI for [Open Targets](https://www.opentargets.org/) [NetworkCommons](https://github.com/saezlab/networkcommons) (`OTAR3096`). Undirected growth and pruning are adapted from [`pcst_fast`](https://github.com/fraenkel-lab/pcst_fast). [MIT License](LICENSE) · [Attribution](NOTICE)
 
-*Developed with Gemini 4 (accessed via Google's Gemini for Science program) and ChatGPT Astra 6.3.*
+<sub>*Developed primarily with Gemini 4 (with thanks to Google's Gemini for Science program for access), with additional assistance from ChatGPT Astra 6.3.*</sub>

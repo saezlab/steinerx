@@ -100,6 +100,7 @@ impl DualAscentResult {
 /// dense `O(m)` `reduced_costs` export.
 pub(crate) struct DualAscentRun {
     pub(crate) dual_bound: f64,
+    pub(crate) cone_target_count: usize,
     pub(crate) satisfied_terminals: Vec<usize>,
     pub(crate) deactivated_terminals: Vec<usize>,
 }
@@ -249,6 +250,7 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
         ws.cone_nodes.push(root);
         return Ok(DualAscentRun {
             dual_bound: 0.0,
+            cone_target_count: 0,
             satisfied_terminals: Vec::new(),
             deactivated_terminals: Vec::new(),
         });
@@ -284,6 +286,7 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
         ws.cone_nodes.push(root);
         return Ok(DualAscentRun {
             dual_bound: omitted.finish_floor(),
+            cone_target_count: 0,
             satisfied_terminals: Vec::new(),
             deactivated_terminals: Vec::new(),
         });
@@ -346,10 +349,12 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
 
     // Initialize mandatory flags, finite budgets, omitted-prize bound offset, and active heap.
     let mut dual_bound_sum = NonnegExactSum::new();
+    let mut cone_target_count = 0usize;
     for &t in required_terminals {
         if t != root {
             ws.mandatory_marks.mark(t);
             ws.active_flags.set(t, true);
+            cone_target_count += 1;
         }
     }
     for &(v, p) in positive_prizes {
@@ -358,6 +363,7 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
         } else if v != root && !ws.mandatory_marks.contains(v) {
             ws.budgets.set(v, p);
             ws.active_flags.set(v, true);
+            cone_target_count += 1;
         }
     }
 
@@ -725,6 +731,7 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
 
     Ok(DualAscentRun {
         dual_bound: dual_bound_sum.finish_floor(),
+        cone_target_count,
         satisfied_terminals,
         deactivated_terminals,
     })

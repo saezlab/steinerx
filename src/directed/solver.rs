@@ -16,9 +16,10 @@ use super::{
 use crate::{
     DiGraph, Orientation, ShortestPathError,
     execution::{BatchExecutor, BatchRunError},
-    forest::{NonnegExactSum, next_up_f64},
+    forest::{NonnegExactSum, next_down_f64, next_up_f64},
+    graph::Adjacency,
     shortest_path::DijkstraWorkspace,
-    storage::EpochArray,
+    storage::{EpochArray, EpochSet},
 };
 
 /// Configuration options for directed Steiner arborescence solves.
@@ -157,9 +158,12 @@ impl DirectedSolution {
         self.objective
     }
 
-    /// Returns a certified lower bound on the optimal objective when available
-    /// (`Some(lb)` for fixed-root solves and exact `|T| <= 2` solves; `None`
-    /// for heuristic unrooted solves).
+    /// Returns a certified lower bound on the optimal objective when available:
+    /// `Some(lb)` for fixed-root solves, exact `|T| <= 2` solves, and exhaustive
+    /// unrooted sweeps where every non-dominated feasible root was evaluated
+    /// (`RootSpec::Candidates`, `RootSpec::Any` with `top_k_roots = None`, or
+    /// untruncated `RootSpec::Any`); `None` when `top_k_roots` truncated the
+    /// candidate set or a candidate root errored.
     #[inline]
     pub fn dual_bound(&self) -> Option<f64> {
         self.dual_bound
@@ -391,6 +395,7 @@ pub(crate) fn solve_directed_sparse_core(
                 graph_arc,
                 costs,
                 candidates,
+                true,
                 positive_prizes,
                 required_terminals,
                 root_spec,
@@ -412,7 +417,7 @@ pub(crate) fn solve_directed_sparse_core(
                     ws,
                 );
             }
-            let candidates = screen_any_roots(
+            let screened = screen_any_roots(
                 graph,
                 costs,
                 orientation,
@@ -424,7 +429,8 @@ pub(crate) fn solve_directed_sparse_core(
             evaluate_candidate_roots(
                 graph_arc,
                 costs,
-                &candidates,
+                &screened.candidates,
+                screened.exhaustive,
                 positive_prizes,
                 required_terminals,
                 root_spec,
@@ -441,6 +447,7 @@ fn evaluate_candidate_roots(
     graph_arc: &Arc<DiGraph>,
     costs: &[f64],
     candidates: &[usize],
+    exhaustive: bool,
     positive_prizes: &[(usize, f64)],
     required_terminals: &[usize],
     root_spec: &RootSpec,
@@ -543,13 +550,27 @@ fn evaluate_candidate_roots(
     // Deterministic reduction in exact input order of `candidates`:
     // strictly better (objective, root) replaces `best`, guaranteeing identical
     // output across all worker counts (1, 2, 4, 8...).
+    // When every non-dominated feasible root was evaluated without error
+    // (`exhaustive && first_error.is_none()`), `min_r dual_bound(r)` is a
+    // certified global lower bound on `OPT_free = min_r OPT_r`.
     let mut best: Option<DirectedSolution> = None;
     let mut first_error: Option<DirectedSolveError> = None;
     let mut first_infeasible_terminal: Option<usize> = None;
+    let mut min_dual_bound: Option<f64> = None;
+    let mut all_solved_have_bound = true;
 
     for outcome in outcomes {
         match outcome {
             RootOutcome::Solved(mut sol) => {
+                match sol.dual_bound {
+                    Some(lb) => {
+                        min_dual_bound = Some(match min_dual_bound {
+                            None => lb,
+                            Some(cur) => cur.min(lb),
+                        });
+                    }
+                    None => all_solved_have_bound = false,
+                }
                 sol.dual_bound = None;
                 let better = match &best {
                     None => true,
@@ -576,7 +597,10 @@ fn evaluate_candidate_roots(
         }
     }
 
-    if let Some(sol) = best {
+    if let Some(mut sol) = best {
+        if exhaustive && first_error.is_none() && all_solved_have_bound {
+            sol.dual_bound = min_dual_bound;
+        }
         return Ok(sol);
     }
     if let Some(err) = first_error {
@@ -660,24 +684,9 @@ fn solve_single_root_in_workspace(
     let rc_table = std::mem::replace(&mut ws.reduced_costs, EpochArray::new(0));
     let prize_table = std::mem::replace(&mut ws.prize_table, EpochArray::new(0));
 
-    let extract_and_prune = |ext: Extractor,
-                             ws: &mut DirectedWorkspace|
+    let prune_and_score = |candidate: Arborescence,
+                           ws: &mut DirectedWorkspace|
      -> Result<(Arborescence, f64), DirectedSolveError> {
-        let candidate = extract_arborescence_in_workspace(
-            graph_arc,
-            costs,
-            root,
-            orientation,
-            |v| prize_table.get(v).copied().unwrap_or(0.0),
-            required_terminals,
-            |arc_id| rc_table.get(arc_id).copied().unwrap_or(f64::INFINITY),
-            &run.satisfied_terminals,
-            &run.deactivated_terminals,
-            ext,
-            ws,
-        )
-        .map_err(map_extract_error)?;
-
         let nodes = candidate.node_indices();
         let root_local = nodes
             .binary_search(&candidate.root())
@@ -708,7 +717,28 @@ fn solve_single_root_in_workspace(
         Ok((pruned, objective))
     };
 
-    let result = if extractor == Extractor::Best {
+    let extract_and_prune = |ext: Extractor,
+                             ws: &mut DirectedWorkspace|
+     -> Result<(Arborescence, f64), DirectedSolveError> {
+        let candidate = extract_arborescence_in_workspace(
+            graph_arc,
+            costs,
+            root,
+            orientation,
+            |v| prize_table.get(v).copied().unwrap_or(0.0),
+            required_terminals,
+            |arc_id| rc_table.get(arc_id).copied().unwrap_or(f64::INFINITY),
+            &run.satisfied_terminals,
+            &run.deactivated_terminals,
+            ext,
+            ws,
+        )
+        .map_err(map_extract_error)?;
+        prune_and_score(candidate, ws)
+    };
+
+    let mut needs_spt_safeguard = false;
+    let primary_result = if extractor == Extractor::Best {
         let rev_res = extract_and_prune(Extractor::ReverseSph, ws);
         match rev_res {
             Ok((pruned_rev, obj_rev))
@@ -717,16 +747,107 @@ fn solve_single_root_in_workspace(
                 // Already certified optimal against the fixed-root dual lower bound; skip Edmonds.
                 Ok((pruned_rev, obj_rev))
             }
-            Ok((pruned_rev, obj_rev)) => match extract_and_prune(Extractor::Edmonds, ws) {
-                Ok((pruned_edm, obj_edm)) if obj_edm < obj_rev => Ok((pruned_edm, obj_edm)),
-                Ok(_) | Err(DirectedSolveError::ObjectiveOverflow) => Ok((pruned_rev, obj_rev)),
-                Err(err) => Err(err),
-            },
-            Err(DirectedSolveError::ObjectiveOverflow) => extract_and_prune(Extractor::Edmonds, ws),
+            Ok((pruned_rev, obj_rev)) => {
+                if !can_skip_spt_safeguard(obj_rev, run.dual_bound, run.cone_target_count) {
+                    needs_spt_safeguard = true;
+                }
+                match extract_and_prune(Extractor::Edmonds, ws) {
+                    Ok((pruned_edm, obj_edm)) => {
+                        if !can_skip_spt_safeguard(obj_edm, run.dual_bound, run.cone_target_count) {
+                            needs_spt_safeguard = true;
+                        }
+                        if obj_edm < obj_rev {
+                            Ok((pruned_edm, obj_edm))
+                        } else {
+                            Ok((pruned_rev, obj_rev))
+                        }
+                    }
+                    Err(
+                        DirectedSolveError::ObjectiveOverflow
+                        | DirectedSolveError::PayoffOverflow(_),
+                    ) => {
+                        needs_spt_safeguard = true;
+                        Ok((pruned_rev, obj_rev))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(DirectedSolveError::ObjectiveOverflow | DirectedSolveError::PayoffOverflow(_)) => {
+                needs_spt_safeguard = true;
+                extract_and_prune(Extractor::Edmonds, ws)
+            }
             Err(err) => Err(err),
         }
     } else {
-        extract_and_prune(extractor, ws)
+        let res = extract_and_prune(extractor, ws);
+        match &res {
+            Ok((_, obj)) => {
+                needs_spt_safeguard =
+                    !can_skip_spt_safeguard(*obj, run.dual_bound, run.cone_target_count);
+            }
+            Err(DirectedSolveError::ObjectiveOverflow | DirectedSolveError::PayoffOverflow(_)) => {
+                needs_spt_safeguard = true;
+            }
+            Err(_) => {}
+        }
+        res
+    };
+
+    // Original-cost shortest-path safeguard inside the causal diamond V_cone:
+    // skipped only when the primary solution is already certified within both
+    // the formal `cone_target_count`-approximation factor and a tight 1%
+    // certified relative gap against `run.dual_bound`; otherwise runs exact
+    // double-double Dijkstra inside V_cone + strong pruning (falling back to
+    // overflow-free exact distance-vs-prize trimming on PayoffOverflow).
+    let eval_spt_safeguard =
+        |ws: &mut DirectedWorkspace| -> Result<(Arborescence, f64), DirectedSolveError> {
+            let spt = extract_original_cost_spt_in_cone(
+                graph_arc,
+                costs,
+                root,
+                orientation,
+                required_terminals,
+                ws,
+            )?;
+            match prune_and_score(spt, ws) {
+                Ok(res) => Ok(res),
+                Err(DirectedSolveError::PayoffOverflow(_)) => {
+                    let direct = trim_spt_direct_from_dijkstra(
+                        graph_arc,
+                        costs,
+                        root,
+                        orientation,
+                        required_terminals,
+                        |v| prize_table.get(v).copied().unwrap_or(0.0),
+                        ws,
+                    );
+                    let objective = score_directed_sparse_validated(
+                        &direct,
+                        costs,
+                        positive_prizes,
+                        &mut ws.score_marks,
+                    )
+                    .map_err(map_score_error)?;
+                    Ok((direct, objective))
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+    let result = match primary_result {
+        Ok((pruned_prim, obj_prim)) if !needs_spt_safeguard => Ok((pruned_prim, obj_prim)),
+        Ok((pruned_prim, obj_prim)) => match eval_spt_safeguard(ws) {
+            Ok((pruned_spt, obj_spt)) if obj_spt < obj_prim => Ok((pruned_spt, obj_spt)),
+            Ok(_)
+            | Err(DirectedSolveError::ObjectiveOverflow | DirectedSolveError::PayoffOverflow(_)) => {
+                Ok((pruned_prim, obj_prim))
+            }
+            Err(err) => Err(err),
+        },
+        Err(DirectedSolveError::ObjectiveOverflow | DirectedSolveError::PayoffOverflow(_)) => {
+            eval_spt_safeguard(ws)
+        }
+        Err(err) => Err(err),
     };
 
     ws.reduced_costs = rc_table;
@@ -739,6 +860,216 @@ fn solve_single_root_in_workspace(
         objective,
         dual_bound: Some(run.dual_bound),
     })
+}
+
+/// Maximum certified objective-to-dual ratio (`1.01`, i.e. 1% certified relative gap)
+/// at which the SPT safeguard may be skipped while also satisfying the formal
+/// `factor`-approximation check.
+const SPT_SKIP_MAX_RATIO: f64 = 1.01;
+
+/// Returns `true` when `obj` is already provably within both `factor * dual_bound`
+/// and `SPT_SKIP_MAX_RATIO * dual_bound` (with directed-rounding-safe bounds),
+/// so skipping the SPT safeguard preserves both the formal approximation guarantee
+/// and practical solution quality when extra zero-cost terminals inflate `factor`.
+#[inline]
+fn can_skip_spt_safeguard(obj: f64, dual_bound: f64, factor: usize) -> bool {
+    if obj <= dual_bound {
+        return true;
+    }
+    if factor <= 1 || dual_bound == 0.0 || !obj.is_finite() {
+        return false;
+    }
+    let obj_ub = next_up_f64(obj);
+    if !obj_ub.is_finite() {
+        return false;
+    }
+    let effective_factor = (factor as f64).min(SPT_SKIP_MAX_RATIO);
+    let prod = effective_factor * dual_bound;
+    if !prod.is_finite() {
+        return true;
+    }
+    obj_ub <= next_down_f64(prod)
+}
+
+/// Zero-cost adjacency wrapper restricting forward traversal strictly to
+/// vertices marked inside the causal diamond `cone_marks`.
+struct ConeFilteredAdjacency<'a, A: ?Sized> {
+    inner: &'a A,
+    costs: &'a [f64],
+    cone_marks: &'a EpochSet,
+}
+
+impl<A: Adjacency + ?Sized> Adjacency for ConeFilteredAdjacency<'_, A> {
+    #[inline]
+    fn num_nodes(&self) -> usize {
+        self.inner.num_nodes()
+    }
+
+    #[inline]
+    fn edge_costs(&self) -> &[f64] {
+        self.costs
+    }
+
+    #[inline]
+    fn for_each_incident(&self, node: usize, mut f: impl FnMut(usize, usize)) {
+        self.inner.for_each_incident(node, |arc_id, neighbor| {
+            if self.cone_marks.contains(neighbor) {
+                f(arc_id, neighbor);
+            }
+        });
+    }
+}
+
+/// Computes an exact original-cost shortest-path arborescence rooted at `root`
+/// restricted strictly to the causal diamond `ws.cone_marks` using
+/// [`DijkstraWorkspace`]'s double-double / exact-sum distance arithmetic.
+///
+/// Leaves `ws.dijkstra` populated with the settled SPT and exact path sums so
+/// [`trim_spt_direct_from_dijkstra`] can build an overflow-free guaranteed
+/// sub-arborescence if strong pruning encounters intermediate `PayoffOverflow`.
+fn extract_original_cost_spt_in_cone(
+    graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
+    root: usize,
+    orientation: Orientation,
+    required_terminals: &[usize],
+    ws: &mut DirectedWorkspace,
+) -> Result<Arborescence, DirectedSolveError> {
+    let graph = graph_arc.as_ref();
+    match orientation {
+        Orientation::Out => {
+            let base = graph.out_view();
+            let view = ConeFilteredAdjacency {
+                inner: &base,
+                costs,
+                cone_marks: &ws.cone_marks,
+            };
+            ws.dijkstra
+                .search_with_source_tie_break(&view, &[root], None, None, false, false)
+        }
+        Orientation::In => {
+            let base = graph.in_view();
+            let view = ConeFilteredAdjacency {
+                inner: &base,
+                costs,
+                cone_marks: &ws.cone_marks,
+            };
+            ws.dijkstra
+                .search_with_source_tie_break(&view, &[root], None, None, false, false)
+        }
+    }
+    .map_err(map_sp_error)?;
+
+    // Every required terminal is reachable inside V_cone; if it remained
+    // unsettled, its exact shortest path from `root` overflowed f64::MAX.
+    for &t in required_terminals {
+        if !ws.dijkstra.is_settled(t) {
+            return Err(DirectedSolveError::ObjectiveOverflow);
+        }
+    }
+
+    let mut reached_nodes = ws.dijkstra.settled_nodes().to_vec();
+    reached_nodes.sort_unstable();
+    let mut edge_indices = Vec::with_capacity(reached_nodes.len().saturating_sub(1));
+    for &node in &reached_nodes {
+        if node != root {
+            edge_indices.push(
+                ws.dijkstra
+                    .predecessor(node)
+                    .expect("settled non-root vertex in V_cone has parent arc")
+                    .1,
+            );
+        }
+    }
+
+    Ok(Arborescence::new_unchecked(
+        Arc::clone(graph_arc),
+        root,
+        orientation,
+        reached_nodes,
+        edge_indices,
+    ))
+}
+
+/// Overflow-free fallback trimming of the settled SPT in `ws.dijkstra`: keeps
+/// `root`, all `required_terminals`, every settled vertex `v` whose exact
+/// shortest-path distance `d(root, v)` is strictly less than its prize `π_v`,
+/// and their SPT ancestor paths to `root`.
+///
+/// Never sums sibling subtree payoffs, so it cannot hit `PayoffOverflow`, and
+/// its exact objective is provably `<= sum_v C_v(root) <= p * OPT_root`.
+fn trim_spt_direct_from_dijkstra<P>(
+    graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
+    root: usize,
+    orientation: Orientation,
+    required_terminals: &[usize],
+    mut prize_of: P,
+    ws: &mut DirectedWorkspace,
+) -> Arborescence
+where
+    P: FnMut(usize) -> f64,
+{
+    ws.tree_marks.reset();
+    ws.tree_marks.mark(root);
+    let mut kept_nodes = vec![root];
+
+    let mark_path = |start: usize,
+                     tree_marks: &mut EpochSet,
+                     kept_nodes: &mut Vec<usize>,
+                     dijkstra: &DijkstraWorkspace| {
+        let mut cur = start;
+        while tree_marks.insert(cur) {
+            kept_nodes.push(cur);
+            cur = dijkstra
+                .predecessor(cur)
+                .expect("settled non-root vertex has predecessor")
+                .0;
+        }
+    };
+
+    for &t in required_terminals {
+        mark_path(t, &mut ws.tree_marks, &mut kept_nodes, &ws.dijkstra);
+    }
+
+    let num_settled = ws.dijkstra.settled_nodes().len();
+    for i in 0..num_settled {
+        let v = ws.dijkstra.settled_nodes()[i];
+        if v == root || ws.tree_marks.contains(v) {
+            continue;
+        }
+        let p = prize_of(v);
+        if p > 0.0 {
+            let d_sum = ws
+                .dijkstra
+                .exact_node_sum(costs, v)
+                .expect("settled vertex has exact path sum");
+            if d_sum.cmp_exact(&NonnegExactSum::from_f64(p)) == Ordering::Less {
+                mark_path(v, &mut ws.tree_marks, &mut kept_nodes, &ws.dijkstra);
+            }
+        }
+    }
+
+    kept_nodes.sort_unstable();
+    let mut edge_indices = Vec::with_capacity(kept_nodes.len().saturating_sub(1));
+    for &node in &kept_nodes {
+        if node != root {
+            edge_indices.push(
+                ws.dijkstra
+                    .predecessor(node)
+                    .expect("kept non-root vertex has predecessor")
+                    .1,
+            );
+        }
+    }
+
+    Arborescence::new_unchecked(
+        Arc::clone(graph_arc),
+        root,
+        orientation,
+        kept_nodes,
+        edge_indices,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
