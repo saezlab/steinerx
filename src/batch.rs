@@ -7,11 +7,12 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-    Graph, Pruning, Solution, SolveError, Solver,
+    Constraint, EdgeCosts, Forest, Graph, Pruning, Solution, SolveError, Solver,
     execution::{
         BatchExecutor, BatchRunError, SparseBatch, SparseBatchError, validate_csr_offsets,
     },
-    growth::policy::LAZY_CSR_MIN_EDGES,
+    graph::{CostSlice, EdgeCostError, validate_shared_edge_costs},
+    growth::{RawSelection, policy::lazy_csr_eligible},
 };
 
 /// Compact sparse batch of prize queries in compressed sparse row (CSR) layout.
@@ -179,6 +180,86 @@ impl BatchSummary {
     }
 }
 
+/// Dense row-major binary indicator masks and per-query objectives returned
+/// directly from [`BatchSolver`] without allocating per-query [`Solution`]
+/// objects.
+///
+/// - `node_mask()` has row-major shape `(len(), num_nodes())` with `1` for
+///   selected vertices and `0` otherwise.
+/// - `edge_mask()` has row-major shape `(len(), num_edges())` with `1` for
+///   selected edges and `0` otherwise.
+#[derive(Debug, PartialEq)]
+pub struct BatchMasks {
+    num_queries: usize,
+    num_nodes: usize,
+    num_edges: usize,
+    node_mask: Vec<u8>,
+    edge_mask: Vec<u8>,
+    objectives: Vec<f64>,
+    component_counts: Vec<usize>,
+}
+
+impl BatchMasks {
+    /// Returns the number of solved queries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.num_queries
+    }
+
+    /// Returns `true` if the batch contained zero queries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_queries == 0
+    }
+
+    /// Returns the number of vertices per row (`graph.num_nodes()`).
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
+    }
+
+    /// Returns the number of edges per row (`graph.num_edges()`).
+    #[inline]
+    pub fn num_edges(&self) -> usize {
+        self.num_edges
+    }
+
+    /// Returns the flat row-major `(len(), num_nodes())` binary node indicator mask.
+    #[inline]
+    pub fn node_mask(&self) -> &[u8] {
+        &self.node_mask
+    }
+
+    /// Returns the flat row-major `(len(), num_edges())` binary edge indicator mask.
+    #[inline]
+    pub fn edge_mask(&self) -> &[u8] {
+        &self.edge_mask
+    }
+
+    /// Returns the per-query objective values in input order.
+    #[inline]
+    pub fn objectives(&self) -> &[f64] {
+        &self.objectives
+    }
+
+    /// Returns the per-query connected component counts in input order.
+    #[inline]
+    pub fn component_counts(&self) -> &[usize] {
+        &self.component_counts
+    }
+
+    /// Consumes `self` and returns owned `(node_mask, edge_mask, objectives, component_counts)`
+    /// buffers for zero-copy transfer into external array containers.
+    pub fn into_parts(self) -> (Vec<u8>, Vec<u8>, Vec<f64>, Vec<usize>) {
+        (
+            self.node_mask,
+            self.edge_mask,
+            self.objectives,
+            self.component_counts,
+        )
+    }
+}
+
 /// Error returned when constructing a [`BatchSolver`] or validating/executing batch inputs.
 ///
 /// When multiple queries fail during parallel execution, [`BatchSolver`] always
@@ -205,6 +286,21 @@ pub enum BatchError {
         received: usize,
         /// Number of vertices in the graph.
         num_nodes: usize,
+    },
+    /// Edge-cost override length did not match `num_edges` (for [`EdgeCosts::Shared`])
+    /// or `num_queries * num_edges` (for [`EdgeCosts::PerQuery`]).
+    EdgeCostLengthMismatch {
+        /// Length of the provided edge-cost slice.
+        received: usize,
+        /// Expected edge-cost slice length.
+        expected: usize,
+    },
+    /// A shared edge-cost override contained a negative, `NaN`, or infinite entry.
+    InvalidSharedEdgeCost {
+        /// Edge index carrying the invalid cost.
+        edge_index: usize,
+        /// Invalid edge cost value.
+        cost: f64,
     },
     /// An individual query failed with a solver error.
     QueryFailed {
@@ -242,6 +338,14 @@ impl fmt::Display for BatchError {
             } => write!(
                 formatter,
                 "dense prize matrix length ({received}) is not a multiple of num_nodes ({num_nodes})"
+            ),
+            Self::EdgeCostLengthMismatch { received, expected } => write!(
+                formatter,
+                "edge-cost override length ({received}) did not match expected length ({expected})"
+            ),
+            Self::InvalidSharedEdgeCost { edge_index, cost } => write!(
+                formatter,
+                "shared edge {edge_index} has cost {cost}, which must be finite and nonnegative"
             ),
             Self::QueryFailed {
                 query_index,
@@ -320,7 +424,7 @@ pub struct BatchSolver {
 trait BatchOutput: Sized {
     type Item: Send;
 
-    fn project(solution: Solution) -> Self::Item;
+    fn project(graph: &Arc<Graph>, raw: RawSelection<'_>) -> Self::Item;
     fn collect(items: Vec<Self::Item>) -> Self;
 }
 
@@ -328,8 +432,10 @@ impl BatchOutput for Vec<Solution> {
     type Item = Solution;
 
     #[inline]
-    fn project(solution: Solution) -> Self::Item {
-        solution
+    fn project(graph: &Arc<Graph>, raw: RawSelection<'_>) -> Self::Item {
+        let forest =
+            Forest::new_unchecked(Arc::clone(graph), raw.nodes.to_vec(), raw.edges.to_vec());
+        Solution::from_parts(forest, raw.objective)
     }
 
     #[inline]
@@ -342,12 +448,12 @@ impl BatchOutput for BatchSummary {
     type Item = (f64, usize, usize, usize);
 
     #[inline]
-    fn project(solution: Solution) -> Self::Item {
+    fn project(_graph: &Arc<Graph>, raw: RawSelection<'_>) -> Self::Item {
         (
-            solution.objective(),
-            solution.node_indices().len(),
-            solution.edge_indices().len(),
-            solution.num_components(),
+            raw.objective,
+            raw.nodes.len(),
+            raw.edges.len(),
+            raw.num_components,
         )
     }
 
@@ -388,7 +494,24 @@ impl BatchSolver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Vec<Solution>, BatchError> {
-        self.exec_trees_sparse(batch, required_node, pruning)
+        self.prize_collecting_trees_sparse_with_edge_costs(
+            batch,
+            EdgeCosts::Default,
+            required_node,
+            pruning,
+        )
+    }
+
+    /// Solves a sparse batch of prize-collecting Steiner tree problems with
+    /// optional shared or per-query edge-cost overrides.
+    pub fn prize_collecting_trees_sparse_with_edge_costs(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Vec<Solution>, BatchError> {
+        self.exec_trees_sparse(batch, edge_costs, required_node, pruning)
     }
 
     /// Solves a sparse batch of prize-collecting Steiner tree problems, returning compact summaries.
@@ -398,7 +521,41 @@ impl BatchSolver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<BatchSummary, BatchError> {
-        self.exec_trees_sparse(batch, required_node, pruning)
+        self.summarize_trees_sparse_with_edge_costs(
+            batch,
+            EdgeCosts::Default,
+            required_node,
+            pruning,
+        )
+    }
+
+    /// Summarizes a sparse batch of prize-collecting Steiner tree problems with
+    /// optional shared or per-query edge-cost overrides.
+    pub fn summarize_trees_sparse_with_edge_costs(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<BatchSummary, BatchError> {
+        self.exec_trees_sparse(batch, edge_costs, required_node, pruning)
+    }
+
+    /// Solves a sparse batch of prize-collecting Steiner tree problems, writing
+    /// binary indicator masks directly into contiguous dense buffers.
+    pub fn prize_collecting_trees_sparse_masks(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<BatchMasks, BatchError> {
+        self.exec_pcst_sparse_masks(
+            batch,
+            edge_costs,
+            Constraint::Tree { required_node },
+            pruning,
+        )
     }
 
     /// Solves a dense `(num_queries, num_nodes)` row-major prize matrix of tree problems.
@@ -409,7 +566,26 @@ impl BatchSolver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Vec<Solution>, BatchError> {
-        self.exec_trees_dense(prizes_flat, num_queries, required_node, pruning)
+        self.prize_collecting_trees_dense_with_edge_costs(
+            prizes_flat,
+            num_queries,
+            EdgeCosts::Default,
+            required_node,
+            pruning,
+        )
+    }
+
+    /// Solves a dense `(num_queries, num_nodes)` row-major prize matrix of tree
+    /// problems with optional shared or per-query edge-cost overrides.
+    pub fn prize_collecting_trees_dense_with_edge_costs(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Vec<Solution>, BatchError> {
+        self.exec_trees_dense(prizes_flat, num_queries, edge_costs, required_node, pruning)
     }
 
     /// Summarizes a dense `(num_queries, num_nodes)` row-major prize matrix of tree problems.
@@ -420,7 +596,45 @@ impl BatchSolver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<BatchSummary, BatchError> {
-        self.exec_trees_dense(prizes_flat, num_queries, required_node, pruning)
+        self.summarize_trees_dense_with_edge_costs(
+            prizes_flat,
+            num_queries,
+            EdgeCosts::Default,
+            required_node,
+            pruning,
+        )
+    }
+
+    /// Summarizes a dense `(num_queries, num_nodes)` row-major prize matrix of tree
+    /// problems with optional shared or per-query edge-cost overrides.
+    pub fn summarize_trees_dense_with_edge_costs(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<BatchSummary, BatchError> {
+        self.exec_trees_dense(prizes_flat, num_queries, edge_costs, required_node, pruning)
+    }
+
+    /// Solves a dense `(num_queries, num_nodes)` prize matrix of tree problems,
+    /// writing binary indicator masks directly into contiguous dense buffers.
+    pub fn prize_collecting_trees_dense_masks(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<BatchMasks, BatchError> {
+        self.exec_pcst_dense_masks(
+            prizes_flat,
+            num_queries,
+            edge_costs,
+            Constraint::Tree { required_node },
+            pruning,
+        )
     }
 
     /// Solves a sparse batch of prize-collecting Steiner forest problems, returning full solutions.
@@ -430,7 +644,24 @@ impl BatchSolver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Vec<Solution>, BatchError> {
-        self.exec_forests_sparse(batch, num_trees, pruning)
+        self.prize_collecting_forests_sparse_with_edge_costs(
+            batch,
+            EdgeCosts::Default,
+            num_trees,
+            pruning,
+        )
+    }
+
+    /// Solves a sparse batch of prize-collecting Steiner forest problems with
+    /// optional shared or per-query edge-cost overrides.
+    pub fn prize_collecting_forests_sparse_with_edge_costs(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<Vec<Solution>, BatchError> {
+        self.exec_forests_sparse(batch, edge_costs, num_trees, pruning)
     }
 
     /// Solves a sparse batch of prize-collecting Steiner forest problems, returning compact summaries.
@@ -440,7 +671,31 @@ impl BatchSolver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<BatchSummary, BatchError> {
-        self.exec_forests_sparse(batch, num_trees, pruning)
+        self.summarize_forests_sparse_with_edge_costs(batch, EdgeCosts::Default, num_trees, pruning)
+    }
+
+    /// Summarizes a sparse batch of prize-collecting Steiner forest problems with
+    /// optional shared or per-query edge-cost overrides.
+    pub fn summarize_forests_sparse_with_edge_costs(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<BatchSummary, BatchError> {
+        self.exec_forests_sparse(batch, edge_costs, num_trees, pruning)
+    }
+
+    /// Solves a sparse batch of prize-collecting Steiner forest problems, writing
+    /// binary indicator masks directly into contiguous dense buffers.
+    pub fn prize_collecting_forests_sparse_masks(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<BatchMasks, BatchError> {
+        self.exec_pcst_sparse_masks(batch, edge_costs, Constraint::Forest { num_trees }, pruning)
     }
 
     /// Solves a dense `(num_queries, num_nodes)` row-major prize matrix of forest problems.
@@ -451,7 +706,26 @@ impl BatchSolver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Vec<Solution>, BatchError> {
-        self.exec_forests_dense(prizes_flat, num_queries, num_trees, pruning)
+        self.prize_collecting_forests_dense_with_edge_costs(
+            prizes_flat,
+            num_queries,
+            EdgeCosts::Default,
+            num_trees,
+            pruning,
+        )
+    }
+
+    /// Solves a dense `(num_queries, num_nodes)` row-major prize matrix of forest
+    /// problems with optional shared or per-query edge-cost overrides.
+    pub fn prize_collecting_forests_dense_with_edge_costs(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<Vec<Solution>, BatchError> {
+        self.exec_forests_dense(prizes_flat, num_queries, edge_costs, num_trees, pruning)
     }
 
     /// Summarizes a dense `(num_queries, num_nodes)` row-major prize matrix of forest problems.
@@ -462,12 +736,60 @@ impl BatchSolver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<BatchSummary, BatchError> {
-        self.exec_forests_dense(prizes_flat, num_queries, num_trees, pruning)
+        self.summarize_forests_dense_with_edge_costs(
+            prizes_flat,
+            num_queries,
+            EdgeCosts::Default,
+            num_trees,
+            pruning,
+        )
+    }
+
+    /// Summarizes a dense `(num_queries, num_nodes)` row-major prize matrix of forest
+    /// problems with optional shared or per-query edge-cost overrides.
+    pub fn summarize_forests_dense_with_edge_costs(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<BatchSummary, BatchError> {
+        self.exec_forests_dense(prizes_flat, num_queries, edge_costs, num_trees, pruning)
+    }
+
+    /// Solves a dense `(num_queries, num_nodes)` prize matrix of forest problems,
+    /// writing binary indicator masks directly into contiguous dense buffers.
+    pub fn prize_collecting_forests_dense_masks(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<BatchMasks, BatchError> {
+        self.exec_pcst_dense_masks(
+            prizes_flat,
+            num_queries,
+            edge_costs,
+            Constraint::Forest { num_trees },
+            pruning,
+        )
     }
 
     /// Solves a batch of mandatory-terminal Steiner tree problems via Mehlhorn's algorithm.
     pub fn steiner_trees(&mut self, batch: TerminalBatch<'_>) -> Result<Vec<Solution>, BatchError> {
-        self.exec_steiner_trees(batch)
+        self.steiner_trees_with_edge_costs(batch, EdgeCosts::Default)
+    }
+
+    /// Solves a batch of mandatory-terminal Steiner tree problems with optional
+    /// shared or per-query edge-cost overrides.
+    pub fn steiner_trees_with_edge_costs(
+        &mut self,
+        batch: TerminalBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+    ) -> Result<Vec<Solution>, BatchError> {
+        self.exec_steiner_trees(batch, edge_costs)
     }
 
     /// Solves a batch of mandatory-terminal Steiner tree problems, returning compact summaries.
@@ -475,20 +797,246 @@ impl BatchSolver {
         &mut self,
         batch: TerminalBatch<'_>,
     ) -> Result<BatchSummary, BatchError> {
-        self.exec_steiner_trees(batch)
+        self.summarize_steiner_trees_with_edge_costs(batch, EdgeCosts::Default)
+    }
+
+    /// Summarizes a batch of mandatory-terminal Steiner tree problems with optional
+    /// shared or per-query edge-cost overrides.
+    pub fn summarize_steiner_trees_with_edge_costs(
+        &mut self,
+        batch: TerminalBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+    ) -> Result<BatchSummary, BatchError> {
+        self.exec_steiner_trees(batch, edge_costs)
+    }
+
+    /// Solves a batch of mandatory-terminal Steiner tree problems, writing
+    /// binary indicator masks directly into contiguous dense buffers.
+    pub fn steiner_trees_masks(
+        &mut self,
+        batch: TerminalBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+    ) -> Result<BatchMasks, BatchError> {
+        let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let num_nodes = self.graph.num_nodes();
+        let num_edges = self.graph.num_edges();
+        if self.executor.workers() > 1 && num_queries > 1 {
+            let _ = self.graph.incident_parts();
+        }
+        let (mut node_mask, mut edge_mask) = alloc_mask_buffers(num_queries, num_nodes, num_edges);
+        let mut scalars = vec![(0.0_f64, 0usize); num_queries];
+
+        self.executor
+            .run_into_masks(
+                num_queries,
+                &mut node_mask,
+                num_nodes,
+                &mut edge_mask,
+                num_edges,
+                &mut scalars,
+                |solver, q, n_row, e_row, scalar| {
+                    let raw = solver
+                        .steiner_tree_to_scratch(
+                            batch.query_terminals(q),
+                            resolved_costs.for_query(q),
+                        )
+                        .map_err(SolveError::from)?;
+                    for &v in raw.nodes {
+                        n_row[v] = 1;
+                    }
+                    for &e in raw.edges {
+                        e_row[e] = 1;
+                    }
+                    *scalar = (raw.objective, raw.num_components);
+                    Ok(())
+                },
+            )
+            .map_err(map_batch_run_err)?;
+
+        let (objectives, component_counts) = split_mask_scalars(scalars);
+        Ok(BatchMasks {
+            num_queries,
+            num_nodes,
+            num_edges,
+            node_mask,
+            edge_mask,
+            objectives,
+            component_counts,
+        })
+    }
+
+    fn resolve_batch_edge_costs<'a>(
+        &self,
+        edge_costs: EdgeCosts<'a>,
+        num_queries: usize,
+    ) -> Result<ResolvedBatchEdgeCosts<'a>, BatchError> {
+        let num_edges = self.graph.num_edges();
+        match edge_costs {
+            EdgeCosts::Default => Ok(ResolvedBatchEdgeCosts::Default),
+            EdgeCosts::Shared(slice) => match validate_shared_edge_costs(slice, num_edges) {
+                Ok(None) => Ok(ResolvedBatchEdgeCosts::SharedBorrowed(slice)),
+                Ok(Some(canonical)) => Ok(ResolvedBatchEdgeCosts::SharedOwned(canonical)),
+                Err(EdgeCostError::LengthMismatch {
+                    num_edges: expected,
+                    num_costs: received,
+                }) => Err(BatchError::EdgeCostLengthMismatch { received, expected }),
+                Err(EdgeCostError::InvalidCost { edge_index, cost }) => {
+                    Err(BatchError::InvalidSharedEdgeCost { edge_index, cost })
+                }
+            },
+            EdgeCosts::PerQuery(flat) => {
+                let expected = num_queries.checked_mul(num_edges).ok_or(
+                    BatchError::EdgeCostLengthMismatch {
+                        received: flat.len(),
+                        expected: usize::MAX,
+                    },
+                )?;
+                if flat.len() != expected {
+                    return Err(BatchError::EdgeCostLengthMismatch {
+                        received: flat.len(),
+                        expected,
+                    });
+                }
+                Ok(ResolvedBatchEdgeCosts::PerQuery { flat, num_edges })
+            }
+        }
+    }
+
+    fn exec_pcst_sparse_masks(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        constraint: Constraint,
+        pruning: Pruning,
+    ) -> Result<BatchMasks, BatchError> {
+        let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let num_nodes = self.graph.num_nodes();
+        let num_edges = self.graph.num_edges();
+        self.prepare_parallel_csr(num_queries, true);
+
+        let (mut node_mask, mut edge_mask) = alloc_mask_buffers(num_queries, num_nodes, num_edges);
+        let mut scalars = vec![(0.0_f64, 0usize); num_queries];
+
+        self.executor
+            .run_into_masks(
+                num_queries,
+                &mut node_mask,
+                num_nodes,
+                &mut edge_mask,
+                num_edges,
+                &mut scalars,
+                |solver, q, n_row, e_row, scalar| {
+                    let (nodes, prizes) = batch.query_slices(q);
+                    let raw = solver.prize_collecting_sparse_slices_to_scratch(
+                        resolved_costs.for_query(q),
+                        nodes,
+                        prizes,
+                        constraint,
+                        pruning.into(),
+                    )?;
+                    for &v in raw.nodes {
+                        n_row[v] = 1;
+                    }
+                    for &e in raw.edges {
+                        e_row[e] = 1;
+                    }
+                    *scalar = (raw.objective, raw.num_components);
+                    Ok(())
+                },
+            )
+            .map_err(map_batch_run_err)?;
+
+        let (objectives, component_counts) = split_mask_scalars(scalars);
+        Ok(BatchMasks {
+            num_queries,
+            num_nodes,
+            num_edges,
+            node_mask,
+            edge_mask,
+            objectives,
+            component_counts,
+        })
+    }
+
+    fn exec_pcst_dense_masks(
+        &mut self,
+        prizes_flat: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        constraint: Constraint,
+        pruning: Pruning,
+    ) -> Result<BatchMasks, BatchError> {
+        let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let num_edges = self.graph.num_edges();
+        self.prepare_parallel_csr(num_queries, false);
+
+        let (mut node_mask, mut edge_mask) = alloc_mask_buffers(num_queries, num_nodes, num_edges);
+        let mut scalars = vec![(0.0_f64, 0usize); num_queries];
+
+        self.executor
+            .run_into_masks(
+                num_queries,
+                &mut node_mask,
+                num_nodes,
+                &mut edge_mask,
+                num_edges,
+                &mut scalars,
+                |solver, q, n_row, e_row, scalar| {
+                    let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
+                    let raw = solver.prize_collecting_dense_to_scratch(
+                        resolved_costs.for_query(q),
+                        row,
+                        constraint,
+                        pruning.into(),
+                    )?;
+                    for &v in raw.nodes {
+                        n_row[v] = 1;
+                    }
+                    for &e in raw.edges {
+                        e_row[e] = 1;
+                    }
+                    *scalar = (raw.objective, raw.num_components);
+                    Ok(())
+                },
+            )
+            .map_err(map_batch_run_err)?;
+
+        let (objectives, component_counts) = split_mask_scalars(scalars);
+        Ok(BatchMasks {
+            num_queries,
+            num_nodes,
+            num_edges,
+            node_mask,
+            edge_mask,
+            objectives,
+            component_counts,
+        })
     }
 
     fn exec_trees_sparse<O: BatchOutput>(
         &mut self,
         batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<O, BatchError> {
         let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let graph = Arc::clone(&self.graph);
         self.prepare_parallel_csr(num_queries, true);
-        self.run_projected(num_queries, |solver, q| {
+        self.run_projected::<O, _>(num_queries, |solver, q| {
             let (nodes, prizes) = batch.query_slices(q);
-            solver.prize_collecting_tree_sparse_slices(nodes, prizes, required_node, pruning)
+            let raw = solver.prize_collecting_sparse_slices_to_scratch(
+                resolved_costs.for_query(q),
+                nodes,
+                prizes,
+                Constraint::Tree { required_node },
+                pruning.into(),
+            )?;
+            Ok(O::project(&graph, raw))
         })
     }
 
@@ -496,28 +1044,47 @@ impl BatchSolver {
         &mut self,
         prizes_flat: &[f64],
         num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<O, BatchError> {
         let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let graph = Arc::clone(&self.graph);
         self.prepare_parallel_csr(num_queries, false);
-        self.run_projected(num_queries, |solver, q| {
+        self.run_projected::<O, _>(num_queries, |solver, q| {
             let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
-            solver.prize_collecting_tree(row, required_node, pruning)
+            let raw = solver.prize_collecting_dense_to_scratch(
+                resolved_costs.for_query(q),
+                row,
+                Constraint::Tree { required_node },
+                pruning.into(),
+            )?;
+            Ok(O::project(&graph, raw))
         })
     }
 
     fn exec_forests_sparse<O: BatchOutput>(
         &mut self,
         batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<O, BatchError> {
         let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let graph = Arc::clone(&self.graph);
         self.prepare_parallel_csr(num_queries, true);
-        self.run_projected(num_queries, |solver, q| {
+        self.run_projected::<O, _>(num_queries, |solver, q| {
             let (nodes, prizes) = batch.query_slices(q);
-            solver.prize_collecting_forest_sparse_slices(nodes, prizes, num_trees, pruning)
+            let raw = solver.prize_collecting_sparse_slices_to_scratch(
+                resolved_costs.for_query(q),
+                nodes,
+                prizes,
+                Constraint::Forest { num_trees },
+                pruning.into(),
+            )?;
+            Ok(O::project(&graph, raw))
         })
     }
 
@@ -525,29 +1092,42 @@ impl BatchSolver {
         &mut self,
         prizes_flat: &[f64],
         num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<O, BatchError> {
         let num_nodes = self.validate_dense_matrix(prizes_flat, num_queries)?;
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let graph = Arc::clone(&self.graph);
         self.prepare_parallel_csr(num_queries, false);
-        self.run_projected(num_queries, |solver, q| {
+        self.run_projected::<O, _>(num_queries, |solver, q| {
             let row = &prizes_flat[q * num_nodes..(q + 1) * num_nodes];
-            solver.prize_collecting_forest(row, num_trees, pruning)
+            let raw = solver.prize_collecting_dense_to_scratch(
+                resolved_costs.for_query(q),
+                row,
+                Constraint::Forest { num_trees },
+                pruning.into(),
+            )?;
+            Ok(O::project(&graph, raw))
         })
     }
 
     fn exec_steiner_trees<O: BatchOutput>(
         &mut self,
         batch: TerminalBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
     ) -> Result<O, BatchError> {
         let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let graph = Arc::clone(&self.graph);
         if self.executor.workers() > 1 && num_queries > 1 {
             let _ = self.graph.incident_parts();
         }
-        self.run_projected(num_queries, |solver, q| {
-            solver
-                .steiner_tree(batch.query_terminals(q))
-                .map_err(SolveError::from)
+        self.run_projected::<O, _>(num_queries, |solver, q| {
+            let raw = solver
+                .steiner_tree_to_scratch(batch.query_terminals(q), resolved_costs.for_query(q))
+                .map_err(SolveError::from)?;
+            Ok(O::project(&graph, raw))
         })
     }
 
@@ -579,7 +1159,7 @@ impl BatchSolver {
         if is_sparse_batch
             && self.executor.workers() > 1
             && num_queries > 1
-            && self.graph.num_edges() >= LAZY_CSR_MIN_EDGES
+            && lazy_csr_eligible(self.graph.num_nodes(), self.graph.num_edges())
         {
             let _ = self.graph.incident_parts();
         }
@@ -588,25 +1168,72 @@ impl BatchSolver {
     fn run_projected<O, F>(&mut self, num_queries: usize, f: F) -> Result<O, BatchError>
     where
         O: BatchOutput,
-        F: Fn(&mut Solver, usize) -> Result<Solution, SolveError> + Sync,
+        F: Fn(&mut Solver, usize) -> Result<O::Item, SolveError> + Sync,
     {
         let items = self
             .executor
-            .run(num_queries, |solver, q| f(solver, q).map(O::project))
-            .map_err(|err| match err {
-                BatchRunError::Query {
-                    query_index,
-                    source,
-                } => BatchError::QueryFailed {
-                    query_index,
-                    source,
-                },
-                BatchRunError::WorkerPanicked { query_index } => {
-                    BatchError::WorkerPanicked { query_index }
-                }
-            })?;
+            .run(num_queries, f)
+            .map_err(map_batch_run_err)?;
         Ok(O::collect(items))
     }
+}
+
+fn alloc_mask_buffers(
+    num_queries: usize,
+    num_nodes: usize,
+    num_edges: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let node_len = num_queries
+        .checked_mul(num_nodes)
+        .expect("batch node mask size exceeds usize::MAX");
+    let edge_len = num_queries
+        .checked_mul(num_edges)
+        .expect("batch edge mask size exceeds usize::MAX");
+    (vec![0u8; node_len], vec![0u8; edge_len])
+}
+
+fn map_batch_run_err(err: BatchRunError<SolveError>) -> BatchError {
+    match err {
+        BatchRunError::Query {
+            query_index,
+            source,
+        } => BatchError::QueryFailed {
+            query_index,
+            source,
+        },
+        BatchRunError::WorkerPanicked { query_index } => BatchError::WorkerPanicked { query_index },
+    }
+}
+
+enum ResolvedBatchEdgeCosts<'a> {
+    Default,
+    SharedBorrowed(&'a [f64]),
+    SharedOwned(Vec<f64>),
+    PerQuery { flat: &'a [f64], num_edges: usize },
+}
+
+impl ResolvedBatchEdgeCosts<'_> {
+    #[inline]
+    fn for_query(&self, q: usize) -> CostSlice<'_> {
+        match self {
+            Self::Default => CostSlice::Default,
+            Self::SharedBorrowed(s) => CostSlice::Validated(s),
+            Self::SharedOwned(v) => CostSlice::Validated(v.as_slice()),
+            Self::PerQuery { flat, num_edges } => {
+                CostSlice::Unvalidated(&flat[q * *num_edges..(q + 1) * *num_edges])
+            }
+        }
+    }
+}
+
+fn split_mask_scalars(scalars: Vec<(f64, usize)>) -> (Vec<f64>, Vec<usize>) {
+    let mut objectives = Vec::with_capacity(scalars.len());
+    let mut component_counts = Vec::with_capacity(scalars.len());
+    for (obj, cc) in scalars {
+        objectives.push(obj);
+        component_counts.push(cc);
+    }
+    (objectives, component_counts)
 }
 
 fn rows_to_summary(rows: Vec<(f64, usize, usize, usize)>) -> BatchSummary {
@@ -960,5 +1587,221 @@ mod tests {
             assert_eq!(sum4.edge_counts()[q], exp.edge_indices().len());
             assert_eq!(sum4.component_counts()[q], 1);
         }
+    }
+
+    #[test]
+    fn batch_edge_cost_overrides_and_masks_match_solutions_across_workers() {
+        use crate::EdgeCosts;
+
+        let graph = make_test_graph();
+        let n = graph.num_nodes();
+        let m = graph.num_edges();
+        let num_queries = 20usize;
+
+        let mut dense_prizes = vec![0.0; num_queries * n];
+        let mut offsets = vec![0usize];
+        let mut nodes = Vec::new();
+        let mut prizes = Vec::new();
+        let mut term_offsets = vec![0usize];
+        let mut terminals = Vec::new();
+        let mut per_query_costs = Vec::with_capacity(num_queries * m);
+
+        for q in 0..num_queries {
+            for k in 0..5 {
+                let u = (q * 7 + k * 11) % n;
+                let p = 1.5 + (k as f64) * 1.25;
+                dense_prizes[q * n + u] = p;
+                nodes.push(u);
+                prizes.push(p);
+            }
+            offsets.push(nodes.len());
+            for k in 0..3 {
+                terminals.push((q * 5 + k * 13) % n);
+            }
+            term_offsets.push(terminals.len());
+            for e in 0..m {
+                let c = if (e + q) % 19 == 0 {
+                    -0.0
+                } else {
+                    0.5 + ((e * 3 + q * 7) % 13) as f64 * 0.4
+                };
+                per_query_costs.push(c);
+            }
+        }
+        let shared_costs: Vec<f64> = (0..m)
+            .map(|e| {
+                if e % 17 == 0 {
+                    -0.0
+                } else {
+                    1.0 + (e % 9) as f64 * 0.35
+                }
+            })
+            .collect();
+
+        let sp_batch = SparsePrizeBatch::new(&offsets, &nodes, &prizes).unwrap();
+        let term_batch = TerminalBatch::new(&term_offsets, &terminals).unwrap();
+
+        let mut single = Solver::new(Arc::clone(&graph));
+        for workers in [1, 2, 4] {
+            let mut bs = BatchSolver::new(Arc::clone(&graph), workers).unwrap();
+
+            // Shared edge costs (sparse + dense + masks)
+            let sols_shared = bs
+                .prize_collecting_trees_sparse_with_edge_costs(
+                    sp_batch,
+                    EdgeCosts::Shared(&shared_costs),
+                    None,
+                    Pruning::Strong,
+                )
+                .unwrap();
+            let masks_shared = bs
+                .prize_collecting_trees_sparse_masks(
+                    sp_batch,
+                    EdgeCosts::Shared(&shared_costs),
+                    None,
+                    Pruning::Strong,
+                )
+                .unwrap();
+            assert_eq!(masks_shared.len(), num_queries);
+            assert_eq!(masks_shared.num_nodes(), n);
+            assert_eq!(masks_shared.num_edges(), m);
+
+            for q in 0..num_queries {
+                let exp = single
+                    .prize_collecting_tree_with_edge_costs(
+                        &dense_prizes[q * n..(q + 1) * n],
+                        Some(&shared_costs),
+                        None,
+                        Pruning::Strong,
+                    )
+                    .unwrap();
+                assert_eq!(sols_shared[q].node_indices(), exp.node_indices());
+                assert_eq!(sols_shared[q].edge_indices(), exp.edge_indices());
+                assert_eq!(
+                    sols_shared[q].objective().to_bits(),
+                    exp.objective().to_bits()
+                );
+                assert_eq!(
+                    masks_shared.objectives()[q].to_bits(),
+                    exp.objective().to_bits()
+                );
+                assert_eq!(masks_shared.component_counts()[q], exp.num_components());
+
+                let n_row = &masks_shared.node_mask()[q * n..(q + 1) * n];
+                let e_row = &masks_shared.edge_mask()[q * m..(q + 1) * m];
+                let got_nodes: Vec<usize> = n_row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| (b == 1).then_some(i))
+                    .collect();
+                let mut got_edges: Vec<usize> = e_row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| (b == 1).then_some(i))
+                    .collect();
+                let mut exp_edges = exp.edge_indices().to_vec();
+                got_edges.sort_unstable();
+                exp_edges.sort_unstable();
+                assert_eq!(got_nodes, exp.node_indices());
+                assert_eq!(got_edges, exp_edges);
+            }
+
+            // Per-query edge costs (dense forest masks + steiner tree masks)
+            let forest_masks = bs
+                .prize_collecting_forests_dense_masks(
+                    &dense_prizes,
+                    num_queries,
+                    EdgeCosts::PerQuery(&per_query_costs),
+                    2,
+                    Pruning::Gw,
+                )
+                .unwrap();
+            let st_masks = bs
+                .steiner_trees_masks(term_batch, EdgeCosts::PerQuery(&per_query_costs))
+                .unwrap();
+            for q in 0..num_queries {
+                let row_costs = &per_query_costs[q * m..(q + 1) * m];
+                let exp_f = single
+                    .prize_collecting_forest_with_edge_costs(
+                        &dense_prizes[q * n..(q + 1) * n],
+                        Some(row_costs),
+                        2,
+                        Pruning::Gw,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    forest_masks.objectives()[q].to_bits(),
+                    exp_f.objective().to_bits()
+                );
+                assert_eq!(forest_masks.component_counts()[q], 2);
+
+                let exp_st = single
+                    .steiner_tree_with_edge_costs(
+                        &terminals[term_offsets[q]..term_offsets[q + 1]],
+                        Some(row_costs),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    st_masks.objectives()[q].to_bits(),
+                    exp_st.objective().to_bits()
+                );
+                let n_row = &st_masks.node_mask()[q * n..(q + 1) * n];
+                let got_nodes: Vec<usize> = n_row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| (b == 1).then_some(i))
+                    .collect();
+                assert_eq!(got_nodes, exp_st.node_indices());
+            }
+
+            // Deterministic lowest failing query index on invalid per-query edge cost.
+            let mut bad_per_query = per_query_costs.clone();
+            bad_per_query[3 * m + 2] = f64::NAN;
+            bad_per_query[9 * m + 1] = -1.0;
+            let err = bs
+                .prize_collecting_trees_dense_masks(
+                    &dense_prizes,
+                    num_queries,
+                    EdgeCosts::PerQuery(&bad_per_query),
+                    None,
+                    Pruning::Strong,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, BatchError::QueryFailed { query_index: 3, .. }),
+                "workers={workers} returned {err:?}"
+            );
+
+            // Empty batch (B=0) and zero-edge graph (E=0) edge cases.
+            let empty_masks = bs
+                .prize_collecting_trees_dense_masks(
+                    &[],
+                    0,
+                    EdgeCosts::Default,
+                    None,
+                    Pruning::Strong,
+                )
+                .unwrap();
+            assert!(empty_masks.is_empty());
+            assert!(empty_masks.node_mask().is_empty());
+            assert!(empty_masks.edge_mask().is_empty());
+        }
+
+        let no_edge_graph = Arc::new(Graph::new(4, vec![], vec![]).unwrap());
+        let mut no_edge_bs = BatchSolver::new(no_edge_graph, 2).unwrap();
+        let masks_e0 = no_edge_bs
+            .prize_collecting_trees_dense_masks(
+                &[1.0, 5.0, 2.0, 0.0, 4.0, 0.0, 1.0, 0.0],
+                2,
+                EdgeCosts::Shared(&[]),
+                None,
+                Pruning::Strong,
+            )
+            .unwrap();
+        assert_eq!(masks_e0.len(), 2);
+        assert_eq!(masks_e0.num_edges(), 0);
+        assert!(masks_e0.edge_mask().is_empty());
+        assert_eq!(masks_e0.node_mask(), &[0, 1, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(masks_e0.objectives(), &[3.0, 1.0]);
     }
 }

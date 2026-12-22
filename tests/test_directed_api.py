@@ -408,3 +408,180 @@ def test_extractor_best_portfolio_mode_in_python():
     dual = dual_ascent(prob)
     arb = extract_arborescence(dual, problem=prob, extractor="best")
     assert arb.root == 0
+
+
+def test_directed_edge_cost_overrides_and_batch_masks():
+    arcs = np.array([[0, 1], [0, 2], [1, 3], [2, 3], [3, 4]], dtype=np.int64)
+    default_costs = np.array([10.0, 10.0, 10.0, 10.0, 10.0], dtype=np.float64)
+    alt_costs = np.array([1.0, 3.0, 1.0, 0.5, 1.5], dtype=np.float64)
+    neg_zero_costs = np.array([-0.0, 3.0, 1.0, 0.5, 1.5], dtype=np.float64)
+    pos_zero_costs = np.array([0.0, 3.0, 1.0, 0.5, 1.5], dtype=np.float64)
+
+    dg_base = DiGraph.from_arrays(arcs, edge_costs=default_costs, num_nodes=5)
+    dg_alt = DiGraph.from_arrays(arcs, edge_costs=alt_costs, num_nodes=5)
+    dg_zero = DiGraph.from_arrays(arcs, edge_costs=pos_zero_costs, num_nodes=5)
+
+    ds_base = DiSolver(dg_base)
+    ds_alt = DiSolver(dg_alt)
+    ds_zero = DiSolver(dg_zero)
+
+    prizes = {3: 5.0, 4: 4.0}
+    for costs, ref_solver in ((alt_costs, ds_alt), (neg_zero_costs, ds_zero)):
+        got = ds_base.prize_collecting_arborescence(
+            prizes=prizes, root=0, edge_costs=costs
+        )
+        exp = ref_solver.prize_collecting_arborescence(prizes=prizes, root=0)
+        assert got.root == exp.root
+        assert np.array_equal(got.node_indices, exp.node_indices)
+        assert np.array_equal(got.edge_indices, exp.edge_indices)
+        assert got.objective == exp.objective
+        assert got.dual_bound == exp.dual_bound
+
+        got_st = ds_base.steiner_arborescence(
+            terminals=[3, 4], root=0, edge_costs=costs
+        )
+        exp_st = ref_solver.steiner_arborescence(terminals=[3, 4], root=0)
+        assert got_st.objective == exp_st.objective
+        assert np.array_equal(got_st.edge_indices, exp_st.edge_indices)
+
+        d_got, v_got = ds_base.multi_source_distances(sources=[0], edge_costs=costs)
+        d_exp, v_exp = ref_solver.multi_source_distances(sources=[0])
+        assert np.array_equal(d_got, d_exp)
+        assert np.array_equal(v_got, v_exp)
+
+    # DiBatchSolver with per-query 2D edge_costs and DirectedBatchMasks
+    prize_mat = np.array(
+        [
+            [0.0, 0.0, 0.0, 5.0, 4.0],
+            [0.0, 0.0, 3.0, 0.0, 6.0],
+        ],
+        dtype=np.float64,
+    )
+    per_query_costs = np.array(
+        [
+            [1.0, 3.0, 1.0, 0.5, 1.5],
+            [4.0, 0.5, 2.0, 0.5, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    for workers in (1, 2):
+        dbs = DiBatchSolver(dg_base, workers=workers)
+        sols = dbs.prize_collecting_arborescence(
+            prizes=prize_mat, root=0, edge_costs=per_query_costs
+        )
+        masks = dbs.prize_collecting_arborescence(
+            prizes=prize_mat, root=0, edge_costs=per_query_costs, return_masks=True
+        )
+        assert isinstance(masks, steinerx.DirectedBatchMasks)
+        assert len(masks) == 2
+        assert masks.node_mask.shape == (2, 5)
+        assert masks.edge_mask.shape == (2, 5)
+        assert masks.node_mask.dtype == np.uint8
+        assert masks.edge_mask.dtype == np.uint8
+        assert not masks.node_mask.flags.writeable
+        assert not masks.edge_mask.flags.writeable
+        for q, sol in enumerate(sols):
+            assert masks.objectives[q] == sol.objective
+            assert masks.dual_bounds[q] == sol.dual_bound
+            assert masks.roots[q] == sol.root
+            assert np.array_equal(np.flatnonzero(masks.node_mask[q]), sol.node_indices)
+            assert np.array_equal(
+                np.flatnonzero(masks.edge_mask[q]), np.sort(sol.edge_indices)
+            )
+
+        st_sols = dbs.steiner_arborescence(
+            terminals=[[3], [3, 4]], root=0, edge_costs=alt_costs
+        )
+        st_masks = dbs.steiner_arborescence(
+            terminals=[[3], [3, 4]], root=0, edge_costs=alt_costs, return_masks=True
+        )
+        assert st_masks.node_mask.shape == (2, 5)
+        for q, sol in enumerate(st_sols):
+            assert st_masks.objectives[q] == sol.objective
+            assert np.array_equal(
+                np.flatnonzero(st_masks.node_mask[q]), sol.node_indices
+            )
+
+        with pytest.raises(ValueError):
+            dbs.prize_collecting_arborescence(
+                prizes=prize_mat,
+                root=0,
+                edge_costs=np.ones((3, 5), dtype=np.float64),
+                return_masks=True,
+            )
+
+
+def test_directed_overridden_edge_costs_propagated_to_edges_and_exports() -> None:
+    import math
+
+    dg = DiGraph.from_edges(
+        [("r", "m", 10.0), ("m", "t", 10.0), ("r", "t", 1.0)],
+    )
+    ds = DiSolver(dg)
+
+    mutable_costs = np.array([0.5, -0.0, 20.0], dtype=np.float64)
+    sol_st = ds.steiner_arborescence(
+        terminals=["t"], root="r", edge_costs=mutable_costs
+    )
+    sol_pc = ds.prize_collecting_arborescence(
+        prizes={"t": 5.0}, root="r", edge_costs=mutable_costs
+    )
+    mutable_costs[:] = 999.0
+
+    for sol in (sol_st, sol_pc):
+        edges = sol.edges
+        assert edges == (("r", "m", 0.5), ("m", "t", 0.0)) or set(edges) == {
+            ("r", "m", 0.5),
+            ("m", "t", 0.0),
+        }
+        edge_map = {(u, v): cost for u, v, cost in edges}
+        assert math.copysign(1.0, edge_map[("m", "t")]) > 0.0
+        assert sum(c for _, _, c in edges) == pytest.approx(sol.objective)
+
+    dbs = DiBatchSolver(dg, workers=2)
+    per_query = np.array(
+        [
+            [0.5, 0.25, 20.0],  # selects r->m (0.5), m->t (0.25)
+            [20.0, 20.0, 1.5],  # selects r->t (1.5)
+        ],
+        dtype=np.float64,
+    )
+    batch_sols = dbs.steiner_arborescence(
+        terminals=[["t"], ["t"]], root="r", edge_costs=per_query
+    )
+    per_query[:] = 888.0
+    assert sum(c for _, _, c in batch_sols[0].edges) == pytest.approx(0.75)
+    assert batch_sols[1].edges == (("r", "t", 1.5),)
+
+    shared = np.array([0.25, 0.25, 50.0], dtype=np.float64)
+    shared_sols = dbs.prize_collecting_arborescence(
+        prizes=[{"t": 4.0}, {"t": 3.0}], root="r", edge_costs=shared
+    )
+    shared[:] = 777.0
+    for sol in shared_sols:
+        assert sum(c for _, _, c in sol.edges) == pytest.approx(0.5)
+
+    # Contradictory (return_solution=False, return_masks=True) must raise ValueError
+    with pytest.raises(ValueError, match="return_masks=True"):
+        dbs.prize_collecting_arborescence(
+            prizes=[{"t": 1.0}], root="r", return_solution=False, return_masks=True
+        )
+    with pytest.raises(ValueError, match="return_masks=True"):
+        dbs.steiner_arborescence(
+            terminals=[["t"]], root="r", return_solution=False, return_masks=True
+        )
+
+    # Verify to_networkx() and to_rustworkx() (graph=None) reflect overridden costs
+    nx = pytest.importorskip("networkx")
+    nx_g = sol_st.to_networkx()
+    assert isinstance(nx_g, nx.DiGraph)
+    assert nx_g.edges["r", "m"]["weight"] == 0.5
+    assert nx_g.edges["m", "t"]["weight"] == 0.0
+    assert math.copysign(1.0, nx_g.edges["m", "t"]["weight"]) > 0.0
+
+    rx = pytest.importorskip("rustworkx")
+    rx_g = sol_st.to_rustworkx()
+    assert isinstance(rx_g, rx.PyDiGraph)
+    rx_edge_map = {(rx_g[u], rx_g[v]): w for u, v, w in rx_g.weighted_edge_list()}
+    assert rx_edge_map == {("r", "m"): 0.5, ("m", "t"): 0.0}
+    assert math.copysign(1.0, rx_edge_map[("m", "t")]) > 0.0

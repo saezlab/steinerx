@@ -755,6 +755,20 @@ pub enum ShortestPathError {
         /// Maximum supported vertex count.
         limit: usize,
     },
+    /// An edge-cost override slice length did not match `graph.num_edges()`.
+    EdgeCostLengthMismatch {
+        /// Expected edge count in the graph.
+        num_edges: usize,
+        /// Length of the provided edge-cost slice.
+        num_costs: usize,
+    },
+    /// An overridden edge cost was negative, `NaN`, or infinite.
+    InvalidEdgeCost {
+        /// Edge index carrying the invalid cost.
+        edge_index: usize,
+        /// Invalid edge cost value.
+        cost: f64,
+    },
 }
 
 impl fmt::Display for ShortestPathError {
@@ -785,6 +799,17 @@ impl fmt::Display for ShortestPathError {
             Self::CapacityExceeded { requested, limit } => write!(
                 formatter,
                 "dijkstra heap requested capacity {requested} exceeds supported limit {limit}"
+            ),
+            Self::EdgeCostLengthMismatch {
+                num_edges,
+                num_costs,
+            } => write!(
+                formatter,
+                "received {num_costs} edge costs for {num_edges} edges"
+            ),
+            Self::InvalidEdgeCost { edge_index, cost } => write!(
+                formatter,
+                "edge {edge_index} has cost {cost}, which must be finite and nonnegative"
             ),
         }
     }
@@ -1190,12 +1215,13 @@ impl DijkstraWorkspace {
     pub(crate) fn compute_bridge_weight(
         &self,
         graph: &Graph,
+        costs: &[f64],
         u: usize,
         dist_u: Dist,
         v: usize,
         edge_index: usize,
     ) -> Option<Dist> {
-        let edge_cost = graph.edge_costs()[edge_index];
+        let edge_cost = costs[edge_index];
         let dist_v = self.get_dist(v);
         let (d_lo, d_hi) = if u < v {
             (dist_u, dist_v)
@@ -1206,19 +1232,19 @@ impl DijkstraWorkspace {
             DistAdd::Finite(mid) => match mid.add_dist_checked(d_hi) {
                 DistAdd::Finite(total) if !total.may_overflow() => Some(total),
                 DistAdd::Finite(_) | DistAdd::UncertainOverflow => {
-                    self.exact_bridge_dist(graph, edge_index)
+                    self.exact_bridge_dist(graph, costs, edge_index)
                 }
                 DistAdd::CertifiedOverflow => None,
             },
-            DistAdd::UncertainOverflow => self.exact_bridge_dist(graph, edge_index),
+            DistAdd::UncertainOverflow => self.exact_bridge_dist(graph, costs, edge_index),
             DistAdd::CertifiedOverflow => None,
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn exact_bridge_dist(&self, graph: &Graph, bridge_edge: usize) -> Option<Dist> {
-        let sum = self.exact_bridge_sum(graph, bridge_edge);
+    fn exact_bridge_dist(&self, graph: &Graph, costs: &[f64], bridge_edge: usize) -> Option<Dist> {
+        let sum = self.exact_bridge_sum(graph, costs, bridge_edge);
         Dist::from_exact_sum(&sum)
     }
 
@@ -1409,8 +1435,7 @@ impl DijkstraWorkspace {
 
     #[cold]
     #[inline(never)]
-    fn exact_bridge_sum(&self, graph: &Graph, bridge_edge: usize) -> NonnegExactSum {
-        let costs = graph.edge_costs();
+    fn exact_bridge_sum(&self, graph: &Graph, costs: &[f64], bridge_edge: usize) -> NonnegExactSum {
         let [u, v] = graph.endpoints()[bridge_edge];
         let mut sum = NonnegExactSum::new();
         sum.add(costs[bridge_edge]);
@@ -1427,6 +1452,7 @@ impl DijkstraWorkspace {
     fn compare_two_terminal_bridge(
         &self,
         graph: &Graph,
+        costs: &[f64],
         weight: Dist,
         edge_index: usize,
         best_w: Dist,
@@ -1435,8 +1461,8 @@ impl DijkstraWorkspace {
         let ord = match weight.cmp_certified(&best_w) {
             Some(ord) => ord,
             None => {
-                let cand_sum = self.exact_bridge_sum(graph, edge_index);
-                let best_sum = self.exact_bridge_sum(graph, best_e);
+                let cand_sum = self.exact_bridge_sum(graph, costs, edge_index);
+                let best_sum = self.exact_bridge_sum(graph, costs, best_e);
                 cand_sum.cmp_exact(&best_sum)
             }
         };
@@ -1449,6 +1475,7 @@ impl DijkstraWorkspace {
     fn can_stop_two_terminal(
         &self,
         graph: &Graph,
+        costs: &[f64],
         dist_u: Dist,
         u: usize,
         best_w: Dist,
@@ -1458,17 +1485,22 @@ impl DijkstraWorkspace {
             DistAdd::Finite(doubled) => match doubled.cmp_certified(&best_w) {
                 Some(Ordering::Greater | Ordering::Equal) => true,
                 Some(Ordering::Less) => false,
-                None => self.double_exact_ge_bridge(graph, u, best_e),
+                None => self.double_exact_ge_bridge(graph, costs, u, best_e),
             },
             DistAdd::CertifiedOverflow => true,
-            DistAdd::UncertainOverflow => self.double_exact_ge_bridge(graph, u, best_e),
+            DistAdd::UncertainOverflow => self.double_exact_ge_bridge(graph, costs, u, best_e),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn double_exact_ge_bridge(&self, graph: &Graph, u: usize, best_e: usize) -> bool {
-        let costs = graph.edge_costs();
+    fn double_exact_ge_bridge(
+        &self,
+        graph: &Graph,
+        costs: &[f64],
+        u: usize,
+        best_e: usize,
+    ) -> bool {
         let mut doubled = NonnegExactSum::new();
         let mut cur = u;
         while let Some(&(parent, pred_edge)) = self.predecessor.get(cur) {
@@ -1477,7 +1509,7 @@ impl DijkstraWorkspace {
             doubled.add(c);
             cur = parent;
         }
-        let best_sum = self.exact_bridge_sum(graph, best_e);
+        let best_sum = self.exact_bridge_sum(graph, costs, best_e);
         doubled.cmp_exact(&best_sum) != Ordering::Less
     }
 
@@ -1654,10 +1686,12 @@ impl DijkstraWorkspace {
     pub(crate) fn search_two_terminal(
         &mut self,
         graph: &Graph,
+        costs: &[f64],
         s: usize,
         t: usize,
     ) -> TwoTerminalSearch {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        debug_assert_eq!(costs.len(), graph.num_edges());
         debug_assert!(s < self.num_nodes && t < self.num_nodes && s != t);
 
         let (a, b) = if s < t { (s, t) } else { (t, s) };
@@ -1682,10 +1716,8 @@ impl DijkstraWorkspace {
         // Expand both sources at distance 0 before entering the heap loop so
         // zero-cost neighbors of `a` with smaller IDs cannot starve `b`, and
         // direct (a, b) bridges are discovered immediately.
-        self.relax_two_terminal_settled(graph, a, Dist::ZERO, a, &mut state);
-        self.relax_two_terminal_settled(graph, b, Dist::ZERO, b, &mut state);
-
-        let costs = graph.edge_costs();
+        self.relax_two_terminal_settled(graph, costs, a, Dist::ZERO, a, &mut state);
+        self.relax_two_terminal_settled(graph, costs, b, Dist::ZERO, b, &mut state);
 
         if !state.can_stop_disconnected() {
             while let Some((dist_u, u)) = self.queue_pop_min(costs) {
@@ -1694,7 +1726,7 @@ impl DijkstraWorkspace {
                 // from `a` and `b` reaching unsettled frontier vertices whose tentative
                 // exact distances are at least `exact(u)`, so its total length is >= 2 * exact(u).
                 if state.best.is_some_and(|(best_w, best_e)| {
-                    self.can_stop_two_terminal(graph, dist_u, u, best_w, best_e)
+                    self.can_stop_two_terminal(graph, costs, dist_u, u, best_w, best_e)
                 }) {
                     break;
                 }
@@ -1706,7 +1738,7 @@ impl DijkstraWorkspace {
                 let side_u = usize::from(src_u == b);
                 state.in_queue[side_u] -= 1;
 
-                self.relax_two_terminal_settled(graph, u, dist_u, src_u, &mut state);
+                self.relax_two_terminal_settled(graph, costs, u, dist_u, src_u, &mut state);
 
                 if state.can_stop_disconnected() {
                     break;
@@ -1737,10 +1769,12 @@ impl DijkstraWorkspace {
     pub(crate) fn search_voronoi_early<O: VoronoiEarlyObserver>(
         &mut self,
         graph: &Graph,
+        costs: &[f64],
         unique_sources: &[usize],
         observer: &mut O,
     ) -> bool {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        debug_assert_eq!(costs.len(), graph.num_edges());
         debug_assert!(!unique_sources.is_empty());
         debug_assert!(unique_sources.windows(2).all(|w| w[0] < w[1]));
 
@@ -1757,6 +1791,7 @@ impl DijkstraWorkspace {
         for &s in unique_sources {
             self.relax_voronoi_early_settled(
                 graph,
+                costs,
                 s,
                 Dist::ZERO,
                 s,
@@ -1770,8 +1805,6 @@ impl DijkstraWorkspace {
             return saw_overflow;
         }
 
-        let costs = graph.edge_costs();
-
         while let Some((dist_u, u)) = self.queue_pop_min(costs) {
             if observer.on_threshold(dist_u.double_lower_bound_f64()) {
                 break;
@@ -1783,6 +1816,7 @@ impl DijkstraWorkspace {
             let src_u = self.nearest_source.get_or_default(u);
             self.relax_voronoi_early_settled(
                 graph,
+                costs,
                 u,
                 dist_u,
                 src_u,
@@ -1800,6 +1834,7 @@ impl DijkstraWorkspace {
     fn relax_voronoi_early_settled<O: VoronoiEarlyObserver>(
         &mut self,
         graph: &Graph,
+        costs: &[f64],
         u: usize,
         dist_u: Dist,
         src_u: usize,
@@ -1807,8 +1842,6 @@ impl DijkstraWorkspace {
         saw_overflow: &mut bool,
         observer: &mut O,
     ) {
-        let costs = graph.edge_costs();
-
         graph.for_each_incident(u, |edge_index, v| {
             if self.settled.contains(v) {
                 let src_v = self.nearest_source.get_or_default(v);
@@ -1818,7 +1851,8 @@ impl DijkstraWorkspace {
                     if is_initial_source && u >= v {
                         return;
                     }
-                    let Some(weight) = self.compute_bridge_weight(graph, u, dist_u, v, edge_index)
+                    let Some(weight) =
+                        self.compute_bridge_weight(graph, costs, u, dist_u, v, edge_index)
                     else {
                         *saw_overflow = true;
                         return;
@@ -1860,19 +1894,20 @@ impl DijkstraWorkspace {
     fn relax_two_terminal_settled(
         &mut self,
         graph: &Graph,
+        costs: &[f64],
         u: usize,
         dist_u: Dist,
         src_u: usize,
         state: &mut TwoTerminalState,
     ) {
-        let costs = graph.edge_costs();
         let side_u = usize::from(src_u == state.b);
 
         graph.for_each_incident(u, |edge_index, v| {
             if self.settled.contains(v) {
                 let src_v = self.nearest_source.get_or_default(v);
                 if src_v != src_u {
-                    let Some(weight) = self.compute_bridge_weight(graph, u, dist_u, v, edge_index)
+                    let Some(weight) =
+                        self.compute_bridge_weight(graph, costs, u, dist_u, v, edge_index)
                     else {
                         state.saw_overflow = true;
                         return;
@@ -1880,7 +1915,9 @@ impl DijkstraWorkspace {
                     let replace = match state.best {
                         None => true,
                         Some((best_w, best_e)) => self
-                            .compare_two_terminal_bridge(graph, weight, edge_index, best_w, best_e)
+                            .compare_two_terminal_bridge(
+                                graph, costs, weight, edge_index, best_w, best_e,
+                            )
                             .is_lt(),
                     };
                     if replace {

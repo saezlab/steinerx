@@ -1995,3 +1995,57 @@ fn large_sparse_workspace_hub_absorption_wraparound_and_dense_promotion_match_st
         post_expected.objective().to_bits()
     );
 }
+
+#[test]
+fn lazy_csr_selected_for_large_vertex_count_with_few_edges() {
+    // 1024 vertices (> LAZY_CSR_MIN_NODES) with only 10 edges (< LAZY_CSR_MIN_EDGES):
+    // sparse query should activate lazy CSR and match eager exactly.
+    let n = 1024usize;
+    let edges: Vec<[usize; 2]> = (0..10).map(|u| [u, u + 1]).collect();
+    let graph = Arc::new(Graph::new(n, edges, vec![1.0; 10]).unwrap());
+    let mut prizes = vec![0.0; n];
+    prizes[0] = 3.0;
+    prizes[1] = 3.0;
+    let problem = Problem::tree(Arc::clone(&graph), prizes, None).unwrap();
+
+    assert!(!graph.has_incident_parts());
+    let auto_res = grow_moats(&problem).unwrap();
+    assert!(graph.has_incident_parts());
+    let eager_res = grow_moats_with_strategy(&problem, InitStrategy::Eager).unwrap();
+    assert_eq!(
+        auto_res.candidate().node_indices(),
+        eager_res.candidate().node_indices()
+    );
+    assert_eq!(
+        auto_res.candidate().edge_indices(),
+        eager_res.candidate().edge_indices()
+    );
+}
+
+#[test]
+fn gw_growth_preserves_free_spanning_tree_over_smallest_subnormal_edge() {
+    let tiny = f64::from_bits(1);
+    let g = Arc::new(Graph::new(3, vec![[0, 1], [1, 2], [0, 2]], vec![0.0, 0.0, tiny]).unwrap());
+    let mut solver = Solver::new(Arc::clone(&g));
+    for mode in [Pruning::Strong, Pruning::Gw] {
+        let sol = solver.prize_collecting_tree(&[2.0; 3], None, mode).unwrap();
+        assert_eq!(sol.objective(), 0.0);
+        assert_eq!(sol.node_indices(), &[0, 1, 2]);
+        assert!(!sol.edge_indices().contains(&2));
+    }
+
+    // Verify lazy strategy also preserves the zero-cost spanning tree.
+    let problem = Problem::tree(g, vec![2.0; 3], None).unwrap();
+    let lazy_growth = grow_moats_with_strategy(&problem, InitStrategy::Lazy).unwrap();
+    assert!(!lazy_growth.candidate().edge_indices().contains(&2));
+
+    // Verify smallest subnormal prizes + smallest subnormal edge remain finite and optimal.
+    let g_tiny = Arc::new(Graph::new(2, vec![[0, 1]], vec![tiny]).unwrap());
+    let mut s_tiny = Solver::new(g_tiny);
+    for mode in [Pruning::Strong, Pruning::Gw] {
+        let sol = s_tiny
+            .prize_collecting_tree(&[tiny, tiny], None, mode)
+            .unwrap();
+        assert_eq!(sol.objective(), tiny);
+    }
+}

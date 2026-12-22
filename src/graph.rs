@@ -17,6 +17,150 @@ pub(crate) trait Adjacency {
     fn for_each_incident(&self, node: usize, f: impl FnMut(usize, usize));
 }
 
+/// Zero-cost adjacency wrapper pairing an immutable graph topology with an
+/// overridden per-query or shared edge-cost slice.
+pub(crate) struct WeightedAdjacency<'a, A: ?Sized> {
+    inner: &'a A,
+    costs: &'a [f64],
+}
+
+impl<'a, A: ?Sized> WeightedAdjacency<'a, A> {
+    #[inline]
+    pub(crate) fn new(inner: &'a A, costs: &'a [f64]) -> Self {
+        Self { inner, costs }
+    }
+}
+
+impl<A: Adjacency + ?Sized> Adjacency for WeightedAdjacency<'_, A> {
+    #[inline]
+    fn num_nodes(&self) -> usize {
+        self.inner.num_nodes()
+    }
+
+    #[inline]
+    fn edge_costs(&self) -> &[f64] {
+        self.costs
+    }
+
+    #[inline]
+    fn for_each_incident(&self, node: usize, f: impl FnMut(usize, usize)) {
+        self.inner.for_each_incident(node, f);
+    }
+}
+
+/// Edge- or arc-cost source for batched queries on an immutable [`Graph`] or
+/// [`crate::DiGraph`].
+#[derive(Clone, Copy, Debug, Default)]
+pub enum EdgeCosts<'a> {
+    /// Use the default edge or arc costs stored on the bound graph.
+    #[default]
+    Default,
+    /// Use one shared cost slice of length `num_edges` for every query in the batch.
+    Shared(&'a [f64]),
+    /// Use a row-major flat matrix of length `num_queries * num_edges` with one
+    /// cost row per query.
+    PerQuery(&'a [f64]),
+}
+
+/// Crate-internal edge-cost input distinguishing default graph costs,
+/// already-validated canonical slices (e.g. batch-shared overrides validated
+/// once upfront), and unvalidated per-query overrides.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CostSlice<'a> {
+    Default,
+    Validated(&'a [f64]),
+    Unvalidated(&'a [f64]),
+}
+
+impl<'a> CostSlice<'a> {
+    #[inline]
+    pub(crate) const fn from_optional(costs: Option<&'a [f64]>) -> Self {
+        match costs {
+            None => Self::Default,
+            Some(slice) => Self::Unvalidated(slice),
+        }
+    }
+}
+
+/// Validates a shared edge-cost slice once upfront.
+///
+/// Returns `Ok(None)` when `costs` is already canonical (allowing zero-copy
+/// borrowing) or `Ok(Some(canonical))` when `-0.0` entries were canonicalized
+/// to `+0.0`.
+pub(crate) fn validate_shared_edge_costs(
+    costs: &[f64],
+    num_edges: usize,
+) -> Result<Option<Vec<f64>>, EdgeCostError> {
+    let mut scratch = Vec::new();
+    let _ = validate_and_canonicalize_edge_costs(costs, num_edges, &mut scratch)?;
+    Ok((!scratch.is_empty()).then_some(scratch))
+}
+
+/// Crate-internal edge-cost override validation error mapped into public solver
+/// error enums.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EdgeCostError {
+    LengthMismatch { num_edges: usize, num_costs: usize },
+    InvalidCost { edge_index: usize, cost: f64 },
+}
+
+/// Validates an edge-cost override slice against `num_edges` and returns a
+/// canonicalized nonnegative slice with `-0.0` mapped to `+0.0`.
+///
+/// Borrows `costs` zero-copy on the fast path when no `-0.0` entries are
+/// present; copies into `scratch` only on the cold `-0.0` path so downstream
+/// `f64::total_cmp` tie-breaking matches [`Graph::new`] bit-for-bit.
+pub(crate) fn validate_and_canonicalize_edge_costs<'a>(
+    costs: &'a [f64],
+    num_edges: usize,
+    scratch: &'a mut Vec<f64>,
+) -> Result<&'a [f64], EdgeCostError> {
+    const POS_INF_BITS: u64 = 0x7FF0_0000_0000_0000;
+    const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
+
+    if costs.len() != num_edges {
+        return Err(EdgeCostError::LengthMismatch {
+            num_edges,
+            num_costs: costs.len(),
+        });
+    }
+
+    let mut first_neg_zero = None;
+    for (edge_index, &cost) in costs.iter().enumerate() {
+        let bits = cost.to_bits();
+        if bits >= POS_INF_BITS {
+            if bits == NEG_ZERO_BITS {
+                first_neg_zero = Some(edge_index);
+                break;
+            }
+            return Err(EdgeCostError::InvalidCost { edge_index, cost });
+        }
+    }
+
+    let Some(start) = first_neg_zero else {
+        return Ok(costs);
+    };
+
+    for (offset, &cost) in costs[start + 1..].iter().enumerate() {
+        let bits = cost.to_bits();
+        if bits >= POS_INF_BITS && bits != NEG_ZERO_BITS {
+            return Err(EdgeCostError::InvalidCost {
+                edge_index: start + 1 + offset,
+                cost,
+            });
+        }
+    }
+
+    scratch.clear();
+    scratch.reserve(costs.len());
+    scratch.extend_from_slice(&costs[..start]);
+    scratch.push(0.0);
+    for &cost in &costs[start + 1..] {
+        scratch.push(if cost == 0.0 { 0.0 } else { cost });
+    }
+    Ok(scratch.as_slice())
+}
+
 impl CsrInt for u32 {
     const ZERO: Self = 0;
     #[inline(always)]

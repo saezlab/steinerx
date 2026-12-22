@@ -172,6 +172,7 @@ pub fn dual_ascent(problem: &DirectedProblem) -> Result<DualAscentResult, DualAs
 
     let run = dual_ascent_fixed_in_workspace(
         graph,
+        graph.edge_costs(),
         root,
         problem.orientation(),
         &sparse_prizes,
@@ -205,8 +206,10 @@ pub fn dual_ascent(problem: &DirectedProblem) -> Result<DualAscentResult, DualAs
 /// - `ws.cone_arcs` lists all arcs with both endpoints in $V_{\text{cone}}$,
 /// - `ws.reduced_costs` holds the final reduced cost for every arc in `ws.cone_arcs`
 ///   (and is unset for arcs outside $V_{\text{cone}}$).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dual_ascent_fixed_in_workspace(
     graph: &DiGraph,
+    costs: &[f64],
     root: usize,
     orientation: Orientation,
     positive_prizes: &[(usize, f64)],
@@ -215,6 +218,7 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
 ) -> Result<DualAscentRun, DualAscentError> {
     debug_assert_eq!(graph.num_nodes(), ws.num_nodes);
     debug_assert_eq!(graph.num_edges(), ws.num_edges);
+    debug_assert_eq!(costs.len(), ws.num_edges);
 
     ws.anc_marks.reset();
     ws.cone_marks.reset();
@@ -327,7 +331,6 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
         tight_in_head.set(head_v, idx);
     }
 
-    let costs = graph.edge_costs();
     for &u in &ws.cone_nodes {
         graph.for_each_forward(orientation, u, |arc_id, v| {
             if ws.cone_marks.contains(v) {
@@ -388,20 +391,51 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
     let mut cached_t: Option<usize> = None;
     let mut cached_has_mandatory = false;
 
+    // Incrementally maintain forward tight reachability Fwd_{A_0}(root) inside V_cone.
+    // Because tight arcs only accumulate during dual ascent, each vertex in V_cone is
+    // flooded at most once, avoiding repeated O(|C(t)|) reverse walks for already-connected
+    // terminals.
+    ws.fwd_tight_marks.reset();
+    ws.bfs_queue.clear();
+    ws.fwd_tight_marks.mark(root);
+    ws.bfs_queue.push(root);
+    let flood_fwd_tight = |ws: &mut DirectedWorkspace| {
+        while let Some(u) = ws.bfs_queue.pop() {
+            graph.for_each_forward(orientation, u, |arc_id, v| {
+                if !ws.fwd_tight_marks.contains(v)
+                    && ws.reduced_costs.get(arc_id) == Some(&0.0)
+                    && ws.fwd_tight_marks.insert(v)
+                {
+                    ws.bfs_queue.push(v);
+                }
+            });
+        }
+    };
+    flood_fwd_tight(ws);
+
     // Stage 2: Prize-collecting Wong dual ascent main loop.
     //
-    // Uses three dual-feasibility-preserving optimizations:
+    // Uses four dual-feasibility-preserving optimizations:
     // 1. Tight-only reverse adjacency (`tight_in`) so discovering C(t) never
     //    scans non-tight incoming arcs (preserves the exact node set C(t)).
-    // 2. Incremental C(t) and `cut_arcs` maintenance across consecutive steps
+    // 2. Incremental forward tight reachability (`fwd_tight_marks`) from `root`
+    //    so satisfied terminals are detected in O(1) without reverse-BFS churn.
+    // 3. Incremental C(t) and `cut_arcs` maintenance across consecutive steps
     //    on the same active terminal `t` (preserves exact C(t), δ^-(C(t)), and m_cut).
-    // 3. Lazy-key deferral hysteresis (1.1x) after discarding dead heap tops:
+    // 4. Lazy-key deferral hysteresis (1.1x) after discarding dead heap tops:
     //    a dual-feasible scheduling heuristic that eliminates round-robin
     //    deferral thrashing among overlapping SCC cuts (note that scheduling
     //    and traversal order can alter the dual bound and extracted primal
     //    while always preserving strict weak duality).
     while let Some((stale_key, t)) = ws.active_heap.pop_min() {
         if !ws.active_flags.get(t).copied().unwrap_or(false) {
+            continue;
+        }
+
+        if ws.fwd_tight_marks.contains(t) {
+            ws.active_flags.set(t, false);
+            satisfied_terminals.push(t);
+            cached_t = None;
             continue;
         }
 
@@ -674,8 +708,12 @@ pub(crate) fn dual_ascent_fixed_in_workspace(
             if new_rc == 0.0 {
                 push_tight_in(&mut ws.tight_in_head, &mut ws.tight_in_pool, v, u);
                 ws.newly_tight_tails.push(u);
+                if ws.fwd_tight_marks.contains(u) && ws.fwd_tight_marks.insert(v) {
+                    ws.bfs_queue.push(v);
+                }
             }
         }
+        flood_fwd_tight(ws);
 
         if ws.active_flags.get(t).copied().unwrap_or(false) {
             ws.active_heap.insert(cut_size, t);
@@ -757,4 +795,27 @@ fn assert_cut_matches_full_reconstruction(
     actual_arcs.sort_unstable();
     assert_eq!(actual_arcs, expected_arcs, "δ^-(C(t)) cut arc set mismatch");
     assert_eq!(m_cut.to_bits(), expected_m_cut.to_bits(), "m_cut mismatch");
+
+    // Verify incremental forward tight reachability from `root` matches exact BFS.
+    let mut ref_fwd = vec![false; graph.num_nodes()];
+    let mut fq = vec![root];
+    ref_fwd[root] = true;
+    let mut f_cur = 0usize;
+    while f_cur < fq.len() {
+        let u = fq[f_cur];
+        f_cur += 1;
+        graph.for_each_forward(orientation, u, |arc_id, v| {
+            if !ref_fwd[v] && ws.reduced_costs.get(arc_id) == Some(&0.0) {
+                ref_fwd[v] = true;
+                fq.push(v);
+            }
+        });
+    }
+    for &u in &ws.cone_nodes {
+        assert_eq!(
+            ws.fwd_tight_marks.contains(u),
+            ref_fwd[u],
+            "fwd_tight_marks mismatch at vertex {u}"
+        );
+    }
 }

@@ -1,15 +1,25 @@
-use numpy::{Element, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{Element, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::IntoPyDict;
+use steinerx::EdgeCosts;
 use steinerx::experimental::ProblemError;
 
 use crate::errors::map_problem_err;
 
-fn mark_readonly<'py, T: Element>(
+fn mark_readonly_1d<'py, T: Element>(
     py: Python<'py>,
     array: Bound<'py, PyArray1<T>>,
 ) -> PyResult<Bound<'py, PyArray1<T>>> {
+    let kwargs = [("write", false)].into_py_dict(py)?;
+    array.call_method("setflags", (), Some(&kwargs))?;
+    Ok(array)
+}
+
+fn mark_readonly_2d<'py, T: Element>(
+    py: Python<'py>,
+    array: Bound<'py, PyArray2<T>>,
+) -> PyResult<Bound<'py, PyArray2<T>>> {
     let kwargs = [("write", false)].into_py_dict(py)?;
     array.call_method("setflags", (), Some(&kwargs))?;
     Ok(array)
@@ -19,7 +29,74 @@ pub(crate) fn readonly_f64_array<'py>(
     py: Python<'py>,
     values: &[f64],
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    mark_readonly(py, PyArray1::from_slice(py, values))
+    mark_readonly_1d(py, PyArray1::from_slice(py, values))
+}
+
+pub(crate) fn readonly_f64_vec<'py>(
+    py: Python<'py>,
+    values: Vec<f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    mark_readonly_1d(py, PyArray1::from_vec(py, values))
+}
+
+pub(crate) fn readonly_u8_matrix<'py>(
+    py: Python<'py>,
+    values: Vec<u8>,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<u8>>> {
+    let arr1 = PyArray1::from_vec(py, values);
+    let arr2 = arr1.reshape([rows, cols])?;
+    mark_readonly_2d(py, arr2)
+}
+
+pub(crate) enum ExtractedBatchEdgeCosts {
+    Default,
+    Shared(Vec<f64>),
+    PerQuery {
+        rows: usize,
+        cols: usize,
+        flat: Vec<f64>,
+    },
+}
+
+impl ExtractedBatchEdgeCosts {
+    pub(crate) fn as_edge_costs(
+        &self,
+        expected_queries: usize,
+        num_edges: usize,
+    ) -> Result<EdgeCosts<'_>, String> {
+        match self {
+            Self::Default => Ok(EdgeCosts::Default),
+            Self::Shared(v) => Ok(EdgeCosts::Shared(v.as_slice())),
+            Self::PerQuery { rows, cols, flat } => {
+                if *rows != expected_queries || *cols != num_edges {
+                    return Err(format!(
+                        "received edge_costs matrix with shape ({rows}, {cols}) for {expected_queries} queries and {num_edges} edges"
+                    ));
+                }
+                Ok(EdgeCosts::PerQuery(flat.as_slice()))
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_batch_edge_costs(
+    edge_costs: Option<&Bound<'_, PyAny>>,
+) -> PyResult<ExtractedBatchEdgeCosts> {
+    let Some(obj) = edge_costs else {
+        return Ok(ExtractedBatchEdgeCosts::Default);
+    };
+    if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        return Ok(ExtractedBatchEdgeCosts::Shared(copy_f64_vec(arr1)));
+    }
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let (rows, cols, flat) = copy_f64_2d_flat(arr2);
+        return Ok(ExtractedBatchEdgeCosts::PerQuery { rows, cols, flat });
+    }
+    Err(PyValueError::new_err(
+        "edge_costs must be a 1D float64 array of shape (num_edges,) or a 2D float64 array of shape (num_queries, num_edges)",
+    ))
 }
 
 pub(crate) fn readonly_i64_array<'py>(
@@ -33,7 +110,7 @@ pub(crate) fn readonly_i64_array<'py>(
         })?;
         out.push(converted);
     }
-    mark_readonly(py, PyArray1::from_vec(py, out))
+    mark_readonly_1d(py, PyArray1::from_vec(py, out))
 }
 
 pub(crate) fn readonly_optional_i64_array<'py>(
@@ -51,7 +128,7 @@ pub(crate) fn readonly_optional_i64_array<'py>(
             out.push(converted);
         }
     }
-    mark_readonly(py, PyArray1::from_vec(py, out))
+    mark_readonly_1d(py, PyArray1::from_vec(py, out))
 }
 
 fn checked_nonneg_usize(value: i64, negative_msg: impl FnOnce() -> String) -> PyResult<usize> {

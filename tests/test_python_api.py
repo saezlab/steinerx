@@ -1288,3 +1288,229 @@ def test_one_shot_sparse_numpy_array_parity_and_validation() -> None:
         prize_collecting_tree(g_empty, prizes={})
     with pytest.raises(ValueError):
         prize_collecting_forest(g_empty, prizes={}, num_trees=1)
+
+
+def test_solver_and_batch_edge_cost_overrides_and_masks():
+    edges = np.array([[0, 1], [1, 2], [2, 3], [0, 3], [1, 3]], dtype=np.int64)
+    default_costs = np.array([10.0, 10.0, 10.0, 10.0, 10.0], dtype=np.float64)
+    alt_costs = np.array([1.0, 1.0, 1.0, 8.0, 2.5], dtype=np.float64)
+    neg_zero_costs = np.array([-0.0, 1.0, 1.0, 8.0, 2.5], dtype=np.float64)
+    pos_zero_costs = np.array([0.0, 1.0, 1.0, 8.0, 2.5], dtype=np.float64)
+
+    g_base = Graph.from_arrays(edges, edge_costs=default_costs, num_nodes=4)
+    g_alt = Graph.from_arrays(edges, edge_costs=alt_costs, num_nodes=4)
+    g_zero = Graph.from_arrays(edges, edge_costs=pos_zero_costs, num_nodes=4)
+
+    s_base = Solver(g_base)
+    s_alt = Solver(g_alt)
+    s_zero = Solver(g_zero)
+
+    prizes = np.array([4.0, 0.0, 0.0, 5.0], dtype=np.float64)
+    for costs, ref_solver in ((alt_costs, s_alt), (neg_zero_costs, s_zero)):
+        got = s_base.prize_collecting_tree(prizes=prizes, edge_costs=costs)
+        exp = ref_solver.prize_collecting_tree(prizes=prizes)
+        assert np.array_equal(got.node_indices, exp.node_indices)
+        assert np.array_equal(got.edge_indices, exp.edge_indices)
+        assert got.objective == exp.objective
+
+        got_sp = s_base.prize_collecting_tree(prizes={0: 4.0, 3: 5.0}, edge_costs=costs)
+        assert np.array_equal(got_sp.node_indices, exp.node_indices)
+        assert got_sp.objective == exp.objective
+
+        got_f = s_base.prize_collecting_forest(
+            prizes=prizes, num_trees=2, edge_costs=costs
+        )
+        exp_f = ref_solver.prize_collecting_forest(prizes=prizes, num_trees=2)
+        assert np.array_equal(got_f.node_indices, exp_f.node_indices)
+        assert got_f.objective == exp_f.objective
+
+        got_st = s_base.steiner_tree(terminals=[0, 2, 3], edge_costs=costs)
+        exp_st = ref_solver.steiner_tree(terminals=[0, 2, 3])
+        assert np.array_equal(got_st.node_indices, exp_st.node_indices)
+        assert np.array_equal(got_st.edge_indices, exp_st.edge_indices)
+        assert got_st.objective == exp_st.objective
+
+        d_got, v_got = s_base.multi_source_distances(sources=[0], edge_costs=costs)
+        d_exp, v_exp = ref_solver.multi_source_distances(sources=[0])
+        assert np.array_equal(d_got, d_exp)
+        assert np.array_equal(v_got, v_exp)
+
+    # BatchSolver: shared (1D) and per-query (2D) edge_costs + BatchMasks
+    prize_mat = np.array(
+        [
+            [4.0, 0.0, 0.0, 5.0],
+            [0.0, 3.0, 4.0, 0.0],
+            [2.0, 2.0, 2.0, 2.0],
+        ],
+        dtype=np.float64,
+    )
+    per_query_costs = np.array(
+        [
+            [1.0, 1.0, 1.0, 8.0, 2.5],
+            [5.0, 0.5, 5.0, 5.0, 5.0],
+            [1.0, 1.0, 1.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    for workers in (1, 3):
+        bs = BatchSolver(g_base, workers=workers)
+        sols = bs.prize_collecting_tree(prizes=prize_mat, edge_costs=per_query_costs)
+        masks = bs.prize_collecting_tree(
+            prizes=prize_mat, edge_costs=per_query_costs, return_masks=True
+        )
+        assert isinstance(masks, steinerx.BatchMasks)
+        assert len(masks) == 3
+        assert masks.node_mask.shape == (3, 4)
+        assert masks.edge_mask.shape == (3, 5)
+        assert masks.node_mask.dtype == np.uint8
+        assert masks.edge_mask.dtype == np.uint8
+        assert not masks.node_mask.flags.writeable
+        assert not masks.edge_mask.flags.writeable
+        assert not masks.objectives.flags.writeable
+        for q, sol in enumerate(sols):
+            assert masks.objectives[q] == sol.objective
+            assert masks.component_counts[q] == sol.num_components
+            assert np.array_equal(np.flatnonzero(masks.node_mask[q]), sol.node_indices)
+            assert np.array_equal(
+                np.flatnonzero(masks.edge_mask[q]), np.sort(sol.edge_indices)
+            )
+
+        # Shared 1D edge_costs on sparse batch and steiner_tree masks
+        st_sols = bs.steiner_tree(
+            terminals=[[0, 3], [1, 2], [0, 2, 3]], edge_costs=alt_costs
+        )
+        st_masks = bs.steiner_tree(
+            terminals=[[0, 3], [1, 2], [0, 2, 3]],
+            edge_costs=alt_costs,
+            return_masks=True,
+        )
+        assert st_masks.node_mask.shape == (3, 4)
+        assert st_masks.edge_mask.shape == (3, 5)
+        for q, sol in enumerate(st_sols):
+            assert st_masks.objectives[q] == sol.objective
+            assert np.array_equal(
+                np.flatnonzero(st_masks.node_mask[q]), sol.node_indices
+            )
+
+        # Validation errors on bad edge_costs shape or values
+        with pytest.raises(ValueError):
+            s_base.prize_collecting_tree(prizes=prizes, edge_costs=[1.0, 2.0])
+        with pytest.raises(ValueError):
+            s_base.prize_collecting_tree(
+                prizes=prizes, edge_costs=[1.0, -1.0, 1.0, 1.0, 1.0]
+            )
+        with pytest.raises(ValueError):
+            bs.prize_collecting_tree(
+                prizes=prize_mat,
+                edge_costs=np.ones((2, 5), dtype=np.float64),
+                return_masks=True,
+            )
+        with pytest.raises(ValueError):
+            bs.prize_collecting_tree(
+                prizes=prize_mat,
+                edge_costs=np.ones((3, 5, 1), dtype=np.float64),
+                return_masks=True,
+            )
+
+    # Empty batch (B=0) and zero-edge graph (E=0)
+    bs_empty = BatchSolver(g_base, workers=2)
+    m_empty = bs_empty.prize_collecting_tree(
+        prizes=np.empty((0, 4), dtype=np.float64), return_masks=True
+    )
+    assert len(m_empty) == 0
+    assert m_empty.node_mask.shape == (0, 4)
+    assert m_empty.edge_mask.shape == (0, 5)
+
+    g_no_edges = Graph.from_arrays([], edge_costs=[], num_nodes=3)
+    bs_e0 = BatchSolver(g_no_edges, workers=2)
+    m_e0 = bs_e0.prize_collecting_tree(
+        prizes=[[1.0, 5.0, 2.0], [4.0, 0.0, 1.0]],
+        edge_costs=[],
+        return_masks=True,
+    )
+    assert m_e0.node_mask.shape == (2, 3)
+    assert m_e0.edge_mask.shape == (2, 0)
+    assert np.array_equal(m_e0.node_mask, [[0, 1, 0], [1, 0, 0]])
+
+
+def test_overridden_edge_costs_propagated_to_edges_and_exports() -> None:
+    g = Graph.from_edges(
+        [("a", "b", 10.0), ("b", "c", 10.0), ("a", "c", 1.0)],
+    )
+    solver = Solver(g)
+
+    # Override edge costs so path a-b-c (0.5 + -0.0 = 0.5) beats direct a-c (20.0).
+    mutable_costs = np.array([0.5, -0.0, 20.0], dtype=np.float64)
+    sol_st = solver.steiner_tree(terminals=["a", "c"], edge_costs=mutable_costs)
+    sol_pcst = solver.prize_collecting_tree(
+        prizes={"a": 5.0, "c": 5.0}, edge_costs=mutable_costs
+    )
+    sol_pcsf = solver.prize_collecting_forest(
+        prizes={"a": 5.0, "c": 5.0}, num_trees=1, edge_costs=mutable_costs
+    )
+
+    # Mutate caller's array after solve to verify snapshot immutability.
+    mutable_costs[:] = 999.0
+
+    for sol in (sol_st, sol_pcst, sol_pcsf):
+        edges = sol.edges
+        assert len(edges) == 2
+        edge_map = {frozenset((u, v)): cost for u, v, cost in edges}
+        assert edge_map == {frozenset(("a", "b")): 0.5, frozenset(("b", "c")): 0.0}
+        # -0.0 must be canonicalized to +0.0.
+        assert math.copysign(1.0, edge_map[frozenset(("b", "c"))]) > 0.0
+        assert sum(c for _, _, c in edges) == pytest.approx(sol.objective)
+
+    # BatchSolver shared 1D and per-query 2D edge_costs
+    bs = BatchSolver(g, workers=2)
+    per_query = np.array(
+        [
+            [0.5, 0.25, 20.0],  # selects a-b (0.5), b-c (0.25) -> 0.75
+            [20.0, 20.0, 1.5],  # selects a-c (1.5) -> 1.5
+        ],
+        dtype=np.float64,
+    )
+    batch_sols = bs.steiner_tree(
+        terminals=[["a", "c"], ["a", "c"]], edge_costs=per_query
+    )
+    per_query[:] = 888.0
+    assert sum(c for _, _, c in batch_sols[0].edges) == pytest.approx(0.75)
+    assert sum(c for _, _, c in batch_sols[1].edges) == pytest.approx(1.5)
+    assert batch_sols[1].edges == (("a", "c", 1.5),)
+
+    shared = np.array([0.25, 0.25, 50.0], dtype=np.float64)
+    shared_sols = bs.prize_collecting_tree(
+        prizes=[{"a": 4.0, "c": 4.0}, {"a": 3.0, "c": 3.0}], edge_costs=shared
+    )
+    shared[:] = 777.0
+    for sol in shared_sols:
+        assert sum(c for _, _, c in sol.edges) == pytest.approx(0.5)
+
+    # Contradictory (return_solution=False, return_masks=True) must raise ValueError
+    with pytest.raises(ValueError, match="return_masks=True"):
+        bs.prize_collecting_tree(
+            prizes=[{"a": 1.0}], return_solution=False, return_masks=True
+        )
+    with pytest.raises(ValueError, match="return_masks=True"):
+        bs.prize_collecting_forest(
+            prizes=[{"a": 1.0}], num_trees=1, return_solution=False, return_masks=True
+        )
+    with pytest.raises(ValueError, match="return_masks=True"):
+        bs.steiner_tree(terminals=[["a"]], return_solution=False, return_masks=True)
+
+    # Verify to_networkx() and to_rustworkx() (graph=None) reflect overridden costs
+    nx = pytest.importorskip("networkx")
+    nx_g = sol_st.to_networkx()
+    assert isinstance(nx_g, nx.Graph)
+    assert nx_g.edges["a", "b"]["weight"] == 0.5
+    assert nx_g.edges["b", "c"]["weight"] == 0.0
+    assert math.copysign(1.0, nx_g.edges["b", "c"]["weight"]) > 0.0
+
+    rx = pytest.importorskip("rustworkx")
+    rx_g = sol_st.to_rustworkx()
+    assert isinstance(rx_g, rx.PyGraph)
+    rx_edge_map = {
+        frozenset((rx_g[u], rx_g[v])): w for u, v, w in rx_g.weighted_edge_list()
+    }
+    assert rx_edge_map == {frozenset(("a", "b")): 0.5, frozenset(("b", "c")): 0.0}
+    assert math.copysign(1.0, rx_edge_map[frozenset(("b", "c"))]) > 0.0

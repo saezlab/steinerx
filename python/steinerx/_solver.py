@@ -15,6 +15,8 @@ from steinerx._validation import (
     OrientationMode,
     PruningMethod,
     _coerce_nonneg_int,
+    _coerce_optional_edge_costs_1d,
+    _extract_selected_edge_costs,
     _validate_orientation,
     _validate_pruning,
     prepare_distance_inputs,
@@ -47,21 +49,29 @@ class Solver:
         prizes: Union[Mapping[Any, Any], Any],
         required_node: Any = None,
         pruning: PruningMethod = "strong",
+        edge_costs: Any = None,
     ) -> Solution:
         """Solve the prize-collecting Steiner tree problem using the reusable workspace."""
         pruning_mode = _validate_pruning(pruning)
         req_idx = self._graph._resolve_required_node(required_node)
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
         if isinstance(prizes, Mapping):
             sparse = self._graph._resolve_sparse_prizes(prizes)
             core_sol = self._core.prize_collecting_tree_sparse(
-                sparse, req_idx, pruning_mode
+                sparse, req_idx, pruning_mode, cost_arr
             )
         else:
             prize_arr = self._graph._resolve_prizes(prizes)
             core_sol = self._core.prize_collecting_tree(
-                prize_arr, req_idx, pruning_mode
+                prize_arr, req_idx, pruning_mode, cost_arr
             )
-        return Solution(self._graph, core_sol)
+        return Solution(
+            self._graph,
+            core_sol,
+            _selected_edge_costs=_extract_selected_edge_costs(
+                cost_arr, core_sol.edge_indices
+            ),
+        )
 
     def prize_collecting_forest(
         self,
@@ -69,27 +79,47 @@ class Solver:
         prizes: Union[Mapping[Any, Any], Any],
         num_trees: int,
         pruning: PruningMethod = "strong",
+        edge_costs: Any = None,
     ) -> Solution:
         """Solve the prize-collecting Steiner forest problem using the reusable workspace."""
         pruning_mode = _validate_pruning(pruning)
         k = _coerce_nonneg_int(num_trees, "num_trees")
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
         if isinstance(prizes, Mapping):
             sparse = self._graph._resolve_sparse_prizes(prizes)
             core_sol = self._core.prize_collecting_forest_sparse(
-                sparse, k, pruning_mode
+                sparse, k, pruning_mode, cost_arr
             )
         else:
             prize_arr = self._graph._resolve_prizes(prizes)
             core_sol = self._core.prize_collecting_forest(
-                prize_arr, k, pruning_mode
+                prize_arr, k, pruning_mode, cost_arr
             )
-        return Solution(self._graph, core_sol)
+        return Solution(
+            self._graph,
+            core_sol,
+            _selected_edge_costs=_extract_selected_edge_costs(
+                cost_arr, core_sol.edge_indices
+            ),
+        )
 
-    def steiner_tree(self, *, terminals: Iterable[Any]) -> Solution:
+    def steiner_tree(
+        self,
+        *,
+        terminals: Iterable[Any],
+        edge_costs: Any = None,
+    ) -> Solution:
         """Compute a Mehlhorn 2-approximate Steiner tree spanning ``terminals``."""
         term_arr = self._graph._resolve_node_sequence(terminals, "terminals")
-        core_sol = self._core.steiner_tree(term_arr)
-        return Solution(self._graph, core_sol)
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
+        core_sol = self._core.steiner_tree(term_arr, cost_arr)
+        return Solution(
+            self._graph,
+            core_sol,
+            _selected_edge_costs=_extract_selected_edge_costs(
+                cost_arr, core_sol.edge_indices
+            ),
+        )
 
     def multi_source_distances(
         self,
@@ -97,6 +127,7 @@ class Solver:
         sources: Iterable[Any],
         targets: Optional[Iterable[Any]] = None,
         cutoff: Optional[float] = None,
+        edge_costs: Any = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute shortest distances and nearest-source Voronoi indices from ``sources``.
 
@@ -112,7 +143,8 @@ class Solver:
         src_arr, tgt_arr, limit = prepare_distance_inputs(
             self._graph, sources=sources, targets=targets, cutoff=cutoff
         )
-        return self._core.multi_source_distances(src_arr, tgt_arr, limit)
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
+        return self._core.multi_source_distances(src_arr, tgt_arr, limit, cost_arr)
 
 
 def prize_collecting_tree(

@@ -202,6 +202,20 @@ pub enum DirectedProblemError {
     },
     /// [`RootSpec::Candidates`] was constructed with an empty candidate root list.
     EmptyCandidateRoots,
+    /// An edge-cost override slice length did not match `graph.num_edges()`.
+    EdgeCostLengthMismatch {
+        /// Expected arc count (`graph.num_edges()`).
+        expected: usize,
+        /// Actual arc-cost count provided.
+        actual: usize,
+    },
+    /// An overridden arc cost was negative, `NaN`, or infinite.
+    InvalidEdgeCost {
+        /// Arc index carrying the invalid cost.
+        edge_index: usize,
+        /// Invalid arc cost value.
+        cost: f64,
+    },
 }
 
 impl fmt::Display for DirectedProblemError {
@@ -235,6 +249,13 @@ impl fmt::Display for DirectedProblemError {
             Self::EmptyCandidateRoots => {
                 write!(f, "candidate_roots must contain at least one vertex")
             }
+            Self::EdgeCostLengthMismatch { expected, actual } => {
+                write!(f, "expected {expected} arc costs, got {actual}")
+            }
+            Self::InvalidEdgeCost { edge_index, cost } => write!(
+                f,
+                "arc {edge_index} has cost {cost}, which must be finite and nonnegative"
+            ),
         }
     }
 }

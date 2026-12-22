@@ -69,6 +69,7 @@ pub fn directed_strong_prune(
     let prizes = problem.prizes();
     directed_strong_prune_validated(
         candidate,
+        candidate.graph().edge_costs(),
         root_local,
         &is_required,
         problem.root(),
@@ -77,8 +78,10 @@ pub fn directed_strong_prune(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn directed_strong_prune_validated<F>(
     candidate: &Arborescence,
+    costs: &[f64],
     root_local: usize,
     is_required: &[bool],
     root_spec: &RootSpec,
@@ -91,7 +94,6 @@ where
     let nodes = candidate.node_indices();
     let k = nodes.len();
     let graph = candidate.graph();
-    let costs = graph.edge_costs();
     let orientation = candidate.orientation();
 
     // Build parent links and local child CSR in O(k).

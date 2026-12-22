@@ -102,12 +102,20 @@ pub struct DirectedSolution {
 
 impl DirectedSolution {
     /// Returns the validated selected [`Arborescence`].
+    ///
+    /// Note that for solves using per-query or shared arc-cost overrides
+    /// (`*_with_edge_costs`), `arborescence().graph().edge_costs()` still
+    /// refers to the base digraph's default costs, while
+    /// [`DirectedSolution::objective`] and [`DirectedSolution::dual_bound`]
+    /// reflect the overridden costs used for the solve.
     #[inline]
     pub fn arborescence(&self) -> &Arborescence {
         &self.arborescence
     }
 
     /// Consumes the solution and returns the underlying [`Arborescence`].
+    ///
+    /// See [`DirectedSolution::arborescence`] regarding overridden arc costs.
     #[inline]
     pub fn into_arborescence(self) -> Arborescence {
         self.arborescence
@@ -269,6 +277,7 @@ pub fn solve_directed_with_options(
 
     solve_directed_sparse_core(
         problem.graph_arc(),
+        problem.graph().edge_costs(),
         &positive_prizes,
         problem.required_terminals(),
         problem.root(),
@@ -323,8 +332,10 @@ fn default_unrooted_workers(num_candidates: usize) -> usize {
 ///
 /// Expects validated, deduplicated `positive_prizes` (all `> 0.0`), sorted
 /// deduplicated `required_terminals`, and canonicalized `root_spec`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_directed_sparse_core(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     positive_prizes: &[(usize, f64)],
     required_terminals: &[usize],
     root_spec: &RootSpec,
@@ -353,6 +364,7 @@ pub(crate) fn solve_directed_sparse_core(
     match root_spec {
         RootSpec::Fixed(root) => solve_single_root_in_workspace(
             graph_arc,
+            costs,
             *root,
             positive_prizes,
             required_terminals,
@@ -368,6 +380,7 @@ pub(crate) fn solve_directed_sparse_core(
             if positive_prizes.is_empty() && required_terminals.len() <= 2 {
                 return solve_unrooted_exact_small(
                     graph_arc,
+                    costs,
                     required_terminals,
                     Some(candidates),
                     orientation,
@@ -376,6 +389,7 @@ pub(crate) fn solve_directed_sparse_core(
             }
             evaluate_candidate_roots(
                 graph_arc,
+                costs,
                 candidates,
                 positive_prizes,
                 required_terminals,
@@ -391,6 +405,7 @@ pub(crate) fn solve_directed_sparse_core(
             if positive_prizes.is_empty() && required_terminals.len() <= 2 {
                 return solve_unrooted_exact_small(
                     graph_arc,
+                    costs,
                     required_terminals,
                     None,
                     orientation,
@@ -399,6 +414,7 @@ pub(crate) fn solve_directed_sparse_core(
             }
             let candidates = screen_any_roots(
                 graph,
+                costs,
                 orientation,
                 positive_prizes,
                 required_terminals,
@@ -407,6 +423,7 @@ pub(crate) fn solve_directed_sparse_core(
             )?;
             evaluate_candidate_roots(
                 graph_arc,
+                costs,
                 &candidates,
                 positive_prizes,
                 required_terminals,
@@ -422,6 +439,7 @@ pub(crate) fn solve_directed_sparse_core(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate_roots(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     candidates: &[usize],
     positive_prizes: &[(usize, f64)],
     required_terminals: &[usize],
@@ -452,6 +470,7 @@ fn evaluate_candidate_roots(
         for &cand_root in candidates {
             let res = solve_single_root_in_workspace(
                 graph_arc,
+                costs,
                 cand_root,
                 positive_prizes,
                 required_terminals,
@@ -492,6 +511,7 @@ fn evaluate_candidate_roots(
                 let cand_root = candidates[idx];
                 let res = solve_single_root_in_workspace(
                     graph_arc,
+                    costs,
                     cand_root,
                     positive_prizes,
                     required_terminals,
@@ -574,6 +594,7 @@ fn evaluate_candidate_roots(
 #[allow(clippy::too_many_arguments)]
 fn solve_single_root_in_workspace(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     positive_prizes: &[(usize, f64)],
     required_terminals: &[usize],
@@ -607,10 +628,10 @@ fn solve_single_root_in_workspace(
                 });
             }
             &[t] => {
-                return solve_fixed_one_terminal(graph_arc, root, t, orientation, ws);
+                return solve_fixed_one_terminal(graph_arc, costs, root, t, orientation, ws);
             }
             &[t1, t2] => {
-                return solve_fixed_two_terminals(graph_arc, root, t1, t2, orientation, ws);
+                return solve_fixed_two_terminals(graph_arc, costs, root, t1, t2, orientation, ws);
             }
             _ => {}
         }
@@ -619,6 +640,7 @@ fn solve_single_root_in_workspace(
     let graph = graph_arc.as_ref();
     let run = dual_ascent_fixed_in_workspace(
         graph,
+        costs,
         root,
         orientation,
         positive_prizes,
@@ -643,6 +665,7 @@ fn solve_single_root_in_workspace(
      -> Result<(Arborescence, f64), DirectedSolveError> {
         let candidate = extract_arborescence_in_workspace(
             graph_arc,
+            costs,
             root,
             orientation,
             |v| prize_table.get(v).copied().unwrap_or(0.0),
@@ -671,6 +694,7 @@ fn solve_single_root_in_workspace(
 
         let pruned = directed_strong_prune_validated(
             &candidate,
+            costs,
             root_local,
             &is_required,
             prune_root_spec,
@@ -679,7 +703,7 @@ fn solve_single_root_in_workspace(
         )
         .map_err(map_prune_error)?;
         let objective =
-            score_directed_sparse_validated(&pruned, positive_prizes, &mut ws.score_marks)
+            score_directed_sparse_validated(&pruned, costs, positive_prizes, &mut ws.score_marks)
                 .map_err(map_score_error)?;
         Ok((pruned, objective))
     };
@@ -687,8 +711,10 @@ fn solve_single_root_in_workspace(
     let result = if extractor == Extractor::Best {
         let rev_res = extract_and_prune(Extractor::ReverseSph, ws);
         match rev_res {
-            Ok((pruned_rev, obj_rev)) if obj_rev <= run.dual_bound => {
-                // Already certified optimal against the dual lower bound; skip Edmonds.
+            Ok((pruned_rev, obj_rev))
+                if matches!(prune_root_spec, RootSpec::Fixed(_)) && obj_rev <= run.dual_bound =>
+            {
+                // Already certified optimal against the fixed-root dual lower bound; skip Edmonds.
                 Ok((pruned_rev, obj_rev))
             }
             Ok((pruned_rev, obj_rev)) => match extract_and_prune(Extractor::Edmonds, ws) {
@@ -715,9 +741,11 @@ fn solve_single_root_in_workspace(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_oriented(
     dijkstra: &mut DijkstraWorkspace,
     graph: &DiGraph,
+    costs: &[f64],
     orientation: Orientation,
     sources: &[usize],
     targets: Option<&[usize]>,
@@ -727,6 +755,7 @@ pub(crate) fn search_oriented(
     search_oriented_with_tie_break(
         dijkstra,
         graph,
+        costs,
         orientation,
         sources,
         targets,
@@ -740,6 +769,7 @@ pub(crate) fn search_oriented(
 fn search_oriented_with_tie_break(
     dijkstra: &mut DijkstraWorkspace,
     graph: &DiGraph,
+    costs: &[f64],
     orientation: Orientation,
     sources: &[usize],
     targets: Option<&[usize]>,
@@ -748,27 +778,36 @@ fn search_oriented_with_tie_break(
     tie_break_sources: bool,
 ) -> Result<(), ShortestPathError> {
     match orientation {
-        Orientation::Out => dijkstra.search_with_source_tie_break(
-            &graph.out_view(),
-            sources,
-            targets,
-            cutoff,
-            fail_on_unsettled_overflow,
-            tie_break_sources,
-        ),
-        Orientation::In => dijkstra.search_with_source_tie_break(
-            &graph.in_view(),
-            sources,
-            targets,
-            cutoff,
-            fail_on_unsettled_overflow,
-            tie_break_sources,
-        ),
+        Orientation::Out => {
+            let base = graph.out_view();
+            let view = crate::graph::WeightedAdjacency::new(&base, costs);
+            dijkstra.search_with_source_tie_break(
+                &view,
+                sources,
+                targets,
+                cutoff,
+                fail_on_unsettled_overflow,
+                tie_break_sources,
+            )
+        }
+        Orientation::In => {
+            let base = graph.in_view();
+            let view = crate::graph::WeightedAdjacency::new(&base, costs);
+            dijkstra.search_with_source_tie_break(
+                &view,
+                sources,
+                targets,
+                cutoff,
+                fail_on_unsettled_overflow,
+                tie_break_sources,
+            )
+        }
     }
 }
 
 fn solve_fixed_one_terminal(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     target: usize,
     orientation: Orientation,
@@ -778,6 +817,7 @@ fn solve_fixed_one_terminal(
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         &[root],
         Some(&[target]),
@@ -810,7 +850,7 @@ fn solve_fixed_one_terminal(
 
     let arb = Arborescence::new_unchecked(Arc::clone(graph_arc), root, orientation, nodes, edges);
     let (obj, floor_lb) =
-        score_directed_sparse_validated_with_floor(&arb, &[], &mut ws.score_marks)
+        score_directed_sparse_validated_with_floor(&arb, costs, &[], &mut ws.score_marks)
             .map_err(map_score_error)?;
     Ok(DirectedSolution {
         arborescence: arb,
@@ -821,6 +861,7 @@ fn solve_fixed_one_terminal(
 
 fn solve_fixed_two_terminals(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     t1: usize,
     t2: usize,
@@ -828,12 +869,12 @@ fn solve_fixed_two_terminals(
     ws: &mut DirectedWorkspace,
 ) -> Result<DirectedSolution, DirectedSolveError> {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
 
     // 1. Targeted forward probe from `root` to `{t1, t2}` for feasibility + upper-bound cutoff.
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         &[root],
         Some(&[t1, t2]),
@@ -864,8 +905,17 @@ fn solve_fixed_two_terminals(
 
     // 2. Backward Dijkstra from t1 (reversed orientation) bounded by ub_cutoff.
     let rev = orientation.reversed();
-    search_oriented(&mut ws.dijkstra, graph, rev, &[t1], None, ub_cutoff, false)
-        .map_err(map_sp_error)?;
+    search_oriented(
+        &mut ws.dijkstra,
+        graph,
+        costs,
+        rev,
+        &[t1],
+        None,
+        ub_cutoff,
+        false,
+    )
+    .map_err(map_sp_error)?;
     let bwd1_nodes: Vec<usize> = ws.dijkstra.settled_nodes().to_vec();
     let mut bwd1_sums: Vec<NonnegExactSum> = Vec::with_capacity(bwd1_nodes.len());
     ws.node_to_local.reset();
@@ -875,8 +925,17 @@ fn solve_fixed_two_terminals(
     }
 
     // 3. Backward Dijkstra from t2 (reversed orientation) bounded by ub_cutoff.
-    search_oriented(&mut ws.dijkstra, graph, rev, &[t2], None, ub_cutoff, false)
-        .map_err(map_sp_error)?;
+    search_oriented(
+        &mut ws.dijkstra,
+        graph,
+        costs,
+        rev,
+        &[t2],
+        None,
+        ub_cutoff,
+        false,
+    )
+    .map_err(map_sp_error)?;
     let bwd2_nodes: Vec<usize> = ws.dijkstra.settled_nodes().to_vec();
     let mut bwd2_sums: Vec<NonnegExactSum> = Vec::with_capacity(bwd2_nodes.len());
     ws.bwd2_idx.reset();
@@ -889,6 +948,7 @@ fn solve_fixed_two_terminals(
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         &[root],
         None,
@@ -955,6 +1015,7 @@ fn solve_fixed_two_terminals(
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         &[best_v],
         Some(&[t1, t2]),
@@ -978,10 +1039,16 @@ fn solve_fixed_two_terminals(
     u_arcs.sort_unstable();
     u_arcs.dedup();
 
-    let arb =
-        reconstruct_arborescence_from_arc_subset(graph_arc, root, orientation, &[t1, t2], &u_arcs);
+    let arb = reconstruct_arborescence_from_arc_subset(
+        graph_arc,
+        costs,
+        root,
+        orientation,
+        &[t1, t2],
+        &u_arcs,
+    );
     let (obj, floor_lb) =
-        score_directed_sparse_validated_with_floor(&arb, &[], &mut ws.score_marks)
+        score_directed_sparse_validated_with_floor(&arb, costs, &[], &mut ws.score_marks)
             .map_err(map_score_error)?;
     Ok(DirectedSolution {
         arborescence: arb,
@@ -995,6 +1062,7 @@ fn solve_fixed_two_terminals(
 /// or `RootSpec::Candidates(R)` (`allowed_roots = Some(R)`).
 fn solve_unrooted_exact_small(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     required_terminals: &[usize],
     allowed_roots: Option<&[usize]>,
     orientation: Orientation,
@@ -1053,6 +1121,7 @@ fn solve_unrooted_exact_small(
                 search_oriented(
                     &mut ws.dijkstra,
                     graph,
+                    costs,
                     orientation,
                     roots,
                     Some(&[t]),
@@ -1078,7 +1147,14 @@ fn solve_unrooted_exact_small(
                     let Some((p, arc_id)) = ws.dijkstra.predecessor(cur) else {
                         // A smaller candidate root reached another candidate root at cost 0.0,
                         // leaving the intermediate candidate root without a predecessor pointer.
-                        return solve_fixed_one_terminal(graph_arc, root, t, orientation, ws);
+                        return solve_fixed_one_terminal(
+                            graph_arc,
+                            costs,
+                            root,
+                            t,
+                            orientation,
+                            ws,
+                        );
                     };
                     edges.push(arc_id);
                     nodes.push(p);
@@ -1094,9 +1170,13 @@ fn solve_unrooted_exact_small(
                     nodes,
                     edges,
                 );
-                let (obj, floor_lb) =
-                    score_directed_sparse_validated_with_floor(&arb, &[], &mut ws.score_marks)
-                        .map_err(map_score_error)?;
+                let (obj, floor_lb) = score_directed_sparse_validated_with_floor(
+                    &arb,
+                    costs,
+                    &[],
+                    &mut ws.score_marks,
+                )
+                .map_err(map_score_error)?;
                 Ok(DirectedSolution {
                     arborescence: arb,
                     objective: obj,
@@ -1105,10 +1185,16 @@ fn solve_unrooted_exact_small(
             }
         },
         &[t1, t2] => match allowed_roots {
-            None => solve_unrooted_any_two_terminals(graph_arc, t1, t2, orientation, ws),
-            Some(roots) => {
-                solve_unrooted_candidates_two_terminals(graph_arc, roots, t1, t2, orientation, ws)
-            }
+            None => solve_unrooted_any_two_terminals(graph_arc, costs, t1, t2, orientation, ws),
+            Some(roots) => solve_unrooted_candidates_two_terminals(
+                graph_arc,
+                costs,
+                roots,
+                t1,
+                t2,
+                orientation,
+                ws,
+            ),
         },
         _ => unreachable!("solve_unrooted_exact_small called with |T| > 2"),
     }
@@ -1166,18 +1252,27 @@ fn has_unweighted_common_ancestor(
 
 fn solve_unrooted_any_two_terminals(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     t1: usize,
     t2: usize,
     orientation: Orientation,
     ws: &mut DirectedWorkspace,
 ) -> Result<DirectedSolution, DirectedSolveError> {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
     let rev = orientation.reversed();
 
     // 1. Backward Dijkstra from t1.
-    search_oriented(&mut ws.dijkstra, graph, rev, &[t1], None, None, false)
-        .map_err(map_sp_error)?;
+    search_oriented(
+        &mut ws.dijkstra,
+        graph,
+        costs,
+        rev,
+        &[t1],
+        None,
+        None,
+        false,
+    )
+    .map_err(map_sp_error)?;
     let ub_cutoff = ws
         .dijkstra
         .exact_node_sum(costs, t2)
@@ -1194,8 +1289,17 @@ fn solve_unrooted_any_two_terminals(
     }
 
     // 2. Backward Dijkstra from t2 bounded by ub_cutoff (if t2 reached t1).
-    search_oriented(&mut ws.dijkstra, graph, rev, &[t2], None, ub_cutoff, false)
-        .map_err(map_sp_error)?;
+    search_oriented(
+        &mut ws.dijkstra,
+        graph,
+        costs,
+        rev,
+        &[t2],
+        None,
+        ub_cutoff,
+        false,
+    )
+    .map_err(map_sp_error)?;
 
     // Evaluate strictly over the smaller settled set.
     let bwd2_settled = ws.dijkstra.settled_nodes();
@@ -1244,6 +1348,7 @@ fn solve_unrooted_any_two_terminals(
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         &[root],
         Some(&[t1, t2]),
@@ -1267,10 +1372,16 @@ fn solve_unrooted_any_two_terminals(
     u_arcs.sort_unstable();
     u_arcs.dedup();
 
-    let arb =
-        reconstruct_arborescence_from_arc_subset(graph_arc, root, orientation, &[t1, t2], &u_arcs);
+    let arb = reconstruct_arborescence_from_arc_subset(
+        graph_arc,
+        costs,
+        root,
+        orientation,
+        &[t1, t2],
+        &u_arcs,
+    );
     let (obj, floor_lb) =
-        score_directed_sparse_validated_with_floor(&arb, &[], &mut ws.score_marks)
+        score_directed_sparse_validated_with_floor(&arb, costs, &[], &mut ws.score_marks)
             .map_err(map_score_error)?;
     Ok(DirectedSolution {
         arborescence: arb,
@@ -1281,6 +1392,7 @@ fn solve_unrooted_any_two_terminals(
 
 fn solve_unrooted_candidates_two_terminals(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     roots: &[usize],
     t1: usize,
     t2: usize,
@@ -1288,13 +1400,13 @@ fn solve_unrooted_candidates_two_terminals(
     ws: &mut DirectedWorkspace,
 ) -> Result<DirectedSolution, DirectedSolveError> {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
 
     // 1. Optional quick forward probe from R to {t1, t2} for an upper-bound cutoff when
     //    the same candidate root happens to reach both terminals.
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         roots,
         Some(&[t1, t2]),
@@ -1316,8 +1428,17 @@ fn solve_unrooted_candidates_two_terminals(
 
     // 2. Backward Dijkstra from t1 bounded by ub_cutoff.
     let rev = orientation.reversed();
-    search_oriented(&mut ws.dijkstra, graph, rev, &[t1], None, ub_cutoff, false)
-        .map_err(map_sp_error)?;
+    search_oriented(
+        &mut ws.dijkstra,
+        graph,
+        costs,
+        rev,
+        &[t1],
+        None,
+        ub_cutoff,
+        false,
+    )
+    .map_err(map_sp_error)?;
     let bwd1_nodes: Vec<usize> = ws.dijkstra.settled_nodes().to_vec();
     let mut bwd1_sums: Vec<NonnegExactSum> = Vec::with_capacity(bwd1_nodes.len());
     ws.node_to_local.reset();
@@ -1327,8 +1448,17 @@ fn solve_unrooted_candidates_two_terminals(
     }
 
     // 3. Backward Dijkstra from t2 bounded by ub_cutoff.
-    search_oriented(&mut ws.dijkstra, graph, rev, &[t2], None, ub_cutoff, false)
-        .map_err(map_sp_error)?;
+    search_oriented(
+        &mut ws.dijkstra,
+        graph,
+        costs,
+        rev,
+        &[t2],
+        None,
+        ub_cutoff,
+        false,
+    )
+    .map_err(map_sp_error)?;
     let bwd2_nodes: Vec<usize> = ws.dijkstra.settled_nodes().to_vec();
     let mut bwd2_sums: Vec<NonnegExactSum> = Vec::with_capacity(bwd2_nodes.len());
     ws.bwd2_idx.reset();
@@ -1342,6 +1472,7 @@ fn solve_unrooted_candidates_two_terminals(
     search_oriented_with_tie_break(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         roots,
         None,
@@ -1424,6 +1555,7 @@ fn solve_unrooted_candidates_two_terminals(
         search_oriented(
             &mut ws.dijkstra,
             graph,
+            costs,
             orientation,
             &[best_root],
             Some(&[best_v]),
@@ -1445,6 +1577,7 @@ fn solve_unrooted_candidates_two_terminals(
     search_oriented(
         &mut ws.dijkstra,
         graph,
+        costs,
         orientation,
         &[best_v],
         Some(&[t1, t2]),
@@ -1470,13 +1603,14 @@ fn solve_unrooted_candidates_two_terminals(
 
     let arb = reconstruct_arborescence_from_arc_subset(
         graph_arc,
+        costs,
         best_root,
         orientation,
         &[t1, t2],
         &u_arcs,
     );
     let (obj, floor_lb) =
-        score_directed_sparse_validated_with_floor(&arb, &[], &mut ws.score_marks)
+        score_directed_sparse_validated_with_floor(&arb, costs, &[], &mut ws.score_marks)
             .map_err(map_score_error)?;
     Ok(DirectedSolution {
         arborescence: arb,
@@ -1491,13 +1625,13 @@ fn solve_unrooted_candidates_two_terminals(
 /// zero-cost cycles.
 pub(crate) fn reconstruct_arborescence_from_arc_subset(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     orientation: Orientation,
     targets: &[usize],
     arc_subset: &[usize],
 ) -> Arborescence {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
 
     let mut sub_nodes = Vec::with_capacity(arc_subset.len() * 2 + 1);
     sub_nodes.push(root);

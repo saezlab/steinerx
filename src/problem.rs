@@ -254,6 +254,26 @@ pub enum ProblemError {
         /// Invalid prize value.
         prize: f64,
     },
+    /// An edge-cost override slice length did not match `graph.num_edges()`.
+    EdgeCostLengthMismatch {
+        /// Expected edge count in the graph.
+        num_edges: usize,
+        /// Length of the provided edge-cost slice.
+        num_costs: usize,
+    },
+    /// An overridden edge cost was negative, `NaN`, or infinite.
+    InvalidEdgeCost {
+        /// Edge index carrying the invalid cost.
+        edge_index: usize,
+        /// Invalid edge cost value.
+        cost: f64,
+    },
+    /// A prize scaling factor was non-positive, `NaN`, infinite, or caused a
+    /// scaled vertex prize to overflow `f64`.
+    InvalidPrizeScale {
+        /// Invalid scaling factor.
+        scale: f64,
+    },
 }
 
 impl fmt::Display for ProblemError {
@@ -292,6 +312,21 @@ impl fmt::Display for ProblemError {
             Self::InvalidPrize { node_index, prize } => write!(
                 formatter,
                 "vertex {node_index} has prize {prize}, which must be finite and nonnegative"
+            ),
+            Self::EdgeCostLengthMismatch {
+                num_edges,
+                num_costs,
+            } => write!(
+                formatter,
+                "received {num_costs} edge costs for {num_edges} edges"
+            ),
+            Self::InvalidEdgeCost { edge_index, cost } => write!(
+                formatter,
+                "edge {edge_index} has cost {cost}, which must be finite and nonnegative"
+            ),
+            Self::InvalidPrizeScale { scale } => write!(
+                formatter,
+                "prize scale {scale} must be finite, nonnegative, and keep scaled prizes finite"
             ),
         }
     }

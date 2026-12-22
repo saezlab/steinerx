@@ -18,7 +18,11 @@ from steinerx._validation import (
     _coerce_int_2d,
     _coerce_float_1d,
     _coerce_nonneg_int,
+    _coerce_optional_batch_edge_costs,
+    _coerce_optional_edge_costs_1d,
     _coerce_optional_top_k_roots,
+    _extract_selected_edge_costs,
+    _validate_batch_return_mode,
     _validate_extractor,
     _validate_orientation,
     _validate_source_edge_ids,
@@ -307,15 +311,23 @@ class Arborescence:
     __slots__ = (
         "_graph",
         "_core",
+        "_selected_edge_costs",
         "_node_indices_cache",
         "_edge_indices_cache",
         "_nodes_cache",
         "_edges_cache",
     )
 
-    def __init__(self, graph: DiGraph, core_arb: _core.Arborescence) -> None:
+    def __init__(
+        self,
+        graph: DiGraph,
+        core_arb: _core.Arborescence,
+        *,
+        _selected_edge_costs: Optional[Tuple[float, ...]] = None,
+    ) -> None:
         self._graph = graph
         self._core = core_arb
+        self._selected_edge_costs = _selected_edge_costs
         self._node_indices_cache: Optional[np.ndarray] = None
         self._edge_indices_cache: Optional[np.ndarray] = None
         self._nodes_cache: Optional[Tuple[Any, ...]] = None
@@ -389,10 +401,16 @@ class Arborescence:
         if self._edges_cache is None:
             graph = self._graph
             core_graph = graph._core
+            selected_costs = self._selected_edge_costs
             items: list[Tuple[Any, Any, float]] = []
-            for raw_idx in self.edge_indices:
-                u, v, cost = core_graph.edge_triple(int(raw_idx))
-                items.append((graph._node_label(u), graph._node_label(v), cost))
+            if selected_costs is None:
+                for raw_idx in self.edge_indices:
+                    u, v, cost = core_graph.edge_triple(int(raw_idx))
+                    items.append((graph._node_label(u), graph._node_label(v), cost))
+            else:
+                for raw_idx, cost in zip(self.edge_indices, selected_costs):
+                    u, v, _ = core_graph.edge_triple(int(raw_idx))
+                    items.append((graph._node_label(u), graph._node_label(v), cost))
             self._edges_cache = tuple(items)
         return self._edges_cache
 
@@ -422,13 +440,18 @@ class Arborescence:
 class DirectedSolution:
     """Result returned by directed Steiner arborescence solvers."""
 
-    __slots__ = ("_graph", "_core", "_arborescence")
+    __slots__ = ("_graph", "_core", "_selected_edge_costs", "_arborescence")
 
     def __init__(
-        self, graph: DiGraph, core_solution: _core.DirectedSolution
+        self,
+        graph: DiGraph,
+        core_solution: _core.DirectedSolution,
+        *,
+        _selected_edge_costs: Optional[Tuple[float, ...]] = None,
     ) -> None:
         self._graph = graph
         self._core = core_solution
+        self._selected_edge_costs = _selected_edge_costs
         self._arborescence: Optional[Arborescence] = None
 
     @property
@@ -443,7 +466,11 @@ class DirectedSolution:
     @property
     def arborescence(self) -> Arborescence:
         if self._arborescence is None:
-            self._arborescence = Arborescence(self._graph, self._core.arborescence)
+            self._arborescence = Arborescence(
+                self._graph,
+                self._core.arborescence,
+                _selected_edge_costs=self._selected_edge_costs,
+            )
         return self._arborescence
 
     @property
@@ -563,6 +590,76 @@ class DirectedBatchSummary:
         return self._edge_counts
 
 
+class DirectedBatchMasks:
+    """Dense binary indicator masks returned when ``return_masks=True``."""
+
+    __slots__ = (
+        "_graph",
+        "_core",
+        "_node_mask",
+        "_edge_mask",
+        "_objectives",
+        "_dual_bounds",
+        "_root_indices",
+        "_roots",
+    )
+
+    def __init__(
+        self, graph: DiGraph, core_masks: _core.DirectedBatchMasks
+    ) -> None:
+        self._graph = graph
+        self._core = core_masks
+        self._node_mask: Optional[np.ndarray] = None
+        self._edge_mask: Optional[np.ndarray] = None
+        self._objectives: Optional[np.ndarray] = None
+        self._dual_bounds: Optional[Tuple[Optional[float], ...]] = None
+        self._root_indices: Optional[np.ndarray] = None
+        self._roots: Optional[Tuple[Any, ...]] = None
+
+    def __len__(self) -> int:
+        return len(self._core)
+
+    @property
+    def node_mask(self) -> np.ndarray:
+        """Read-only ``uint8`` array of shape ``(num_queries, num_nodes)``."""
+        if self._node_mask is None:
+            self._node_mask = self._core.node_mask
+        return self._node_mask
+
+    @property
+    def edge_mask(self) -> np.ndarray:
+        """Read-only ``uint8`` array of shape ``(num_queries, num_edges)``."""
+        if self._edge_mask is None:
+            self._edge_mask = self._core.edge_mask
+        return self._edge_mask
+
+    @property
+    def objectives(self) -> np.ndarray:
+        """Read-only ``float64`` array of per-query objectives."""
+        if self._objectives is None:
+            self._objectives = self._core.objectives
+        return self._objectives
+
+    @property
+    def dual_bounds(self) -> Tuple[Optional[float], ...]:
+        if self._dual_bounds is None:
+            self._dual_bounds = tuple(self._core.dual_bounds)
+        return self._dual_bounds
+
+    @property
+    def root_indices(self) -> np.ndarray:
+        if self._root_indices is None:
+            self._root_indices = self._core.roots
+        return self._root_indices
+
+    @property
+    def roots(self) -> Tuple[Any, ...]:
+        if self._roots is None:
+            graph = self._graph
+            self._roots = tuple(graph._node_label(int(i)) for i in self.root_indices)
+        return self._roots
+
+
 class DiSolver:
     """Reusable directed solver workspace bound to an immutable :class:`DiGraph`."""
 
@@ -594,26 +691,34 @@ class DiSolver:
         root: Any = None,
         candidate_roots: Optional[Iterable[Any]] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
     ) -> DirectedSolution:
         """Solve a directed prize-collecting Steiner arborescence query reusing this workspace."""
         orient = _validate_orientation(orientation)
         root_idx, cand_arr = _resolve_root_args(self._graph, root, candidate_roots)
         req_arr = _resolve_optional_terminals(self._graph, required_terminals)
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
         if prizes is None:
             core_sol = self._core.prize_collecting_arborescence_sparse(
-                [], req_arr, root_idx, cand_arr, orient
+                [], req_arr, root_idx, cand_arr, orient, cost_arr
             )
         elif isinstance(prizes, Mapping):
             sparse = self._graph._resolve_sparse_prizes(prizes)
             core_sol = self._core.prize_collecting_arborescence_sparse(
-                sparse, req_arr, root_idx, cand_arr, orient
+                sparse, req_arr, root_idx, cand_arr, orient, cost_arr
             )
         else:
             prize_arr = self._graph._resolve_prizes(prizes)
             core_sol = self._core.prize_collecting_arborescence(
-                prize_arr, req_arr, root_idx, cand_arr, orient
+                prize_arr, req_arr, root_idx, cand_arr, orient, cost_arr
             )
-        return DirectedSolution(self._graph, core_sol)
+        return DirectedSolution(
+            self._graph,
+            core_sol,
+            _selected_edge_costs=_extract_selected_edge_costs(
+                cost_arr, core_sol.edge_indices
+            ),
+        )
 
     def steiner_arborescence(
         self,
@@ -622,15 +727,23 @@ class DiSolver:
         root: Any = None,
         candidate_roots: Optional[Iterable[Any]] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
     ) -> DirectedSolution:
         """Solve a mandatory-terminal directed Steiner arborescence query."""
         orient = _validate_orientation(orientation)
         root_idx, cand_arr = _resolve_root_args(self._graph, root, candidate_roots)
         term_arr = self._graph._resolve_node_sequence(terminals, "terminals")
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
         core_sol = self._core.steiner_arborescence(
-            term_arr, root_idx, cand_arr, orient
+            term_arr, root_idx, cand_arr, orient, cost_arr
         )
-        return DirectedSolution(self._graph, core_sol)
+        return DirectedSolution(
+            self._graph,
+            core_sol,
+            _selected_edge_costs=_extract_selected_edge_costs(
+                cost_arr, core_sol.edge_indices
+            ),
+        )
 
     def multi_source_distances(
         self,
@@ -639,13 +752,17 @@ class DiSolver:
         targets: Optional[Iterable[Any]] = None,
         cutoff: Optional[float] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute directed multi-source shortest distances reusing this workspace."""
         orient = _validate_orientation(orientation)
         src_arr, tgt_arr, limit = prepare_distance_inputs(
             self._graph, sources=sources, targets=targets, cutoff=cutoff
         )
-        return self._core.multi_source_distances(src_arr, tgt_arr, limit, orient)
+        cost_arr = _coerce_optional_edge_costs_1d(edge_costs)
+        return self._core.multi_source_distances(
+            src_arr, tgt_arr, limit, orient, cost_arr
+        )
 
 
 class DiBatchSolver:
@@ -681,10 +798,25 @@ class DiBatchSolver:
         self,
         raw: Any,
         *,
+        cost_arr: Any,
         return_solution: bool,
-    ) -> Union[list[DirectedSolution], DirectedBatchSummary]:
+        return_masks: bool,
+    ) -> Union[list[DirectedSolution], DirectedBatchSummary, DirectedBatchMasks]:
+        if return_masks:
+            return DirectedBatchMasks(self._graph, raw)
         if return_solution:
-            return [DirectedSolution(self._graph, s) for s in raw]
+            if cost_arr is None:
+                return [DirectedSolution(self._graph, s) for s in raw]
+            return [
+                DirectedSolution(
+                    self._graph,
+                    s,
+                    _selected_edge_costs=_extract_selected_edge_costs(
+                        cost_arr, s.edge_indices, query_index=q
+                    ),
+                )
+                for q, s in enumerate(raw)
+            ]
         return DirectedBatchSummary(self._graph, raw)
 
     def prize_collecting_arborescence(
@@ -695,36 +827,65 @@ class DiBatchSolver:
         root: Any = None,
         candidate_roots: Optional[Iterable[Any]] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
         return_solution: bool = True,
-    ) -> Union[list[DirectedSolution], DirectedBatchSummary]:
+        return_masks: bool = False,
+    ) -> Union[list[DirectedSolution], DirectedBatchSummary, DirectedBatchMasks]:
         """Solve a batch of directed prize-collecting arborescence queries.
 
         ``prizes`` may be a sequence of per-query ``dict`` prize mappings or a
-        2D array of shape ``(num_queries, num_nodes)``.
+        2D array of shape ``(num_queries, num_nodes)``. ``edge_costs`` may be
+        ``None`` (graph defaults), a 1D array of shape ``(num_edges,)`` shared
+        across all queries, or a 2D array of shape ``(num_queries, num_edges)``.
+        Set ``return_masks=True`` to return dense binary
+        :class:`DirectedBatchMasks` arrays without allocating per-query
+        :class:`DirectedSolution` objects, or ``return_solution=False`` to
+        return compact :class:`DirectedBatchSummary` arrays (combining
+        ``return_masks=True`` with ``return_solution=False`` raises
+        ``ValueError``).
         """
+        _validate_batch_return_mode(
+            return_solution=return_solution, return_masks=return_masks
+        )
         orient = _validate_orientation(orientation)
         root_idx, cand_arr = _resolve_root_args(self._graph, root, candidate_roots)
         req_arr = _resolve_optional_terminals(self._graph, required_terminals)
+        cost_arr = _coerce_optional_batch_edge_costs(edge_costs)
         if _is_mapping_batch(prizes):
             offsets, nodes, vals = self._graph._resolve_sparse_batch(prizes)
-            fn = (
-                self._core.prize_collecting_arborescences_sparse
-                if return_solution
-                else self._core.summarize_arborescences_sparse
-            )
+            if return_masks:
+                fn = self._core.masks_arborescences_sparse
+            elif return_solution:
+                fn = self._core.prize_collecting_arborescences_sparse
+            else:
+                fn = self._core.summarize_arborescences_sparse
             return self._wrap_batch_result(
-                fn(offsets, nodes, vals, req_arr, root_idx, cand_arr, orient),
+                fn(
+                    offsets,
+                    nodes,
+                    vals,
+                    req_arr,
+                    root_idx,
+                    cand_arr,
+                    orient,
+                    cost_arr,
+                ),
+                cost_arr=cost_arr,
                 return_solution=return_solution,
+                return_masks=return_masks,
             )
         mat = _coerce_float_2d(prizes, "prizes")
-        fn = (
-            self._core.prize_collecting_arborescences_dense
-            if return_solution
-            else self._core.summarize_arborescences_dense
-        )
+        if return_masks:
+            fn = self._core.masks_arborescences_dense
+        elif return_solution:
+            fn = self._core.prize_collecting_arborescences_dense
+        else:
+            fn = self._core.summarize_arborescences_dense
         return self._wrap_batch_result(
-            fn(mat, req_arr, root_idx, cand_arr, orient),
+            fn(mat, req_arr, root_idx, cand_arr, orient, cost_arr),
+            cost_arr=cost_arr,
             return_solution=return_solution,
+            return_masks=return_masks,
         )
 
     def prize_collecting_arborescence_sparse(
@@ -737,21 +898,39 @@ class DiBatchSolver:
         root: Any = None,
         candidate_roots: Optional[Iterable[Any]] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
         return_solution: bool = True,
-    ) -> Union[list[DirectedSolution], DirectedBatchSummary]:
+        return_masks: bool = False,
+    ) -> Union[list[DirectedSolution], DirectedBatchSummary, DirectedBatchMasks]:
         """Solve a CSR-encoded sparse prize batch ``(offsets, nodes, prizes)``."""
+        _validate_batch_return_mode(
+            return_solution=return_solution, return_masks=return_masks
+        )
         orient = _validate_orientation(orientation)
         root_idx, cand_arr = _resolve_root_args(self._graph, root, candidate_roots)
         req_arr = _resolve_optional_terminals(self._graph, required_terminals)
         off_arr, node_arr, val_arr = _prepare_csr_prize_inputs(offsets, nodes, prizes)
-        fn = (
-            self._core.prize_collecting_arborescences_sparse
-            if return_solution
-            else self._core.summarize_arborescences_sparse
-        )
+        cost_arr = _coerce_optional_batch_edge_costs(edge_costs)
+        if return_masks:
+            fn = self._core.masks_arborescences_sparse
+        elif return_solution:
+            fn = self._core.prize_collecting_arborescences_sparse
+        else:
+            fn = self._core.summarize_arborescences_sparse
         return self._wrap_batch_result(
-            fn(off_arr, node_arr, val_arr, req_arr, root_idx, cand_arr, orient),
+            fn(
+                off_arr,
+                node_arr,
+                val_arr,
+                req_arr,
+                root_idx,
+                cand_arr,
+                orient,
+                cost_arr,
+            ),
+            cost_arr=cost_arr,
             return_solution=return_solution,
+            return_masks=return_masks,
         )
 
     def steiner_arborescence(
@@ -761,9 +940,14 @@ class DiBatchSolver:
         root: Any = None,
         candidate_roots: Optional[Iterable[Any]] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
         return_solution: bool = True,
-    ) -> Union[list[DirectedSolution], DirectedBatchSummary]:
+        return_masks: bool = False,
+    ) -> Union[list[DirectedSolution], DirectedBatchSummary, DirectedBatchMasks]:
         """Solve a batch of mandatory-terminal directed Steiner arborescence queries."""
+        _validate_batch_return_mode(
+            return_solution=return_solution, return_masks=return_masks
+        )
         orient = _validate_orientation(orientation)
         root_idx, cand_arr = _resolve_root_args(self._graph, root, candidate_roots)
         if not isinstance(terminals, Sequence) or isinstance(
@@ -773,14 +957,18 @@ class DiBatchSolver:
                 "terminals must be a sequence of per-query terminal iterables"
             )
         offsets, terms = self._graph._resolve_terminal_batch(terminals)
-        fn = (
-            self._core.steiner_arborescences
-            if return_solution
-            else self._core.summarize_steiner_arborescences
-        )
+        cost_arr = _coerce_optional_batch_edge_costs(edge_costs)
+        if return_masks:
+            fn = self._core.masks_steiner_arborescences
+        elif return_solution:
+            fn = self._core.steiner_arborescences
+        else:
+            fn = self._core.summarize_steiner_arborescences
         return self._wrap_batch_result(
-            fn(offsets, terms, root_idx, cand_arr, orient),
+            fn(offsets, terms, root_idx, cand_arr, orient, cost_arr),
+            cost_arr=cost_arr,
             return_solution=return_solution,
+            return_masks=return_masks,
         )
 
     def steiner_arborescence_sparse(
@@ -791,21 +979,30 @@ class DiBatchSolver:
         root: Any = None,
         candidate_roots: Optional[Iterable[Any]] = None,
         orientation: OrientationMode = "out",
+        edge_costs: Any = None,
         return_solution: bool = True,
-    ) -> Union[list[DirectedSolution], DirectedBatchSummary]:
+        return_masks: bool = False,
+    ) -> Union[list[DirectedSolution], DirectedBatchSummary, DirectedBatchMasks]:
         """Solve a CSR-encoded batch ``(offsets, terminals)`` of directed Steiner arborescence queries."""
+        _validate_batch_return_mode(
+            return_solution=return_solution, return_masks=return_masks
+        )
         orient = _validate_orientation(orientation)
         root_idx, cand_arr = _resolve_root_args(self._graph, root, candidate_roots)
         off_arr = _coerce_int_1d(offsets, "offsets")
         term_arr = _coerce_int_1d(terminals, "terminals")
-        fn = (
-            self._core.steiner_arborescences
-            if return_solution
-            else self._core.summarize_steiner_arborescences
-        )
+        cost_arr = _coerce_optional_batch_edge_costs(edge_costs)
+        if return_masks:
+            fn = self._core.masks_steiner_arborescences
+        elif return_solution:
+            fn = self._core.steiner_arborescences
+        else:
+            fn = self._core.summarize_steiner_arborescences
         return self._wrap_batch_result(
-            fn(off_arr, term_arr, root_idx, cand_arr, orient),
+            fn(off_arr, term_arr, root_idx, cand_arr, orient, cost_arr),
+            cost_arr=cost_arr,
             return_solution=return_solution,
+            return_masks=return_masks,
         )
 
 

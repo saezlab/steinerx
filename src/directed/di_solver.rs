@@ -5,7 +5,10 @@ use super::{
     DirectedWorkspace, Extractor, RootSpec,
     solver::{search_oriented, solve_directed_sparse_core},
 };
-use crate::{DiGraph, MultiSourceDistances, Orientation, ShortestPathError};
+use crate::{
+    DiGraph, MultiSourceDistances, Orientation, ShortestPathError,
+    graph::{CostSlice, EdgeCostError, validate_and_canonicalize_edge_costs},
+};
 
 /// Reusable directed solver workspace bound to a shared immutable [`DiGraph`].
 ///
@@ -127,6 +130,25 @@ impl DiSolver {
         root: RootSpec,
         orientation: Orientation,
     ) -> Result<DirectedSolution, DirectedSolveError> {
+        self.prize_collecting_arborescence_with_edge_costs(
+            prizes,
+            None,
+            required_terminals,
+            root,
+            orientation,
+        )
+    }
+
+    /// Solves a prize-collecting directed Steiner arborescence query using a
+    /// dense prize slice and optional per-query arc-cost overrides.
+    pub fn prize_collecting_arborescence_with_edge_costs(
+        &mut self,
+        prizes: &[f64],
+        edge_costs: Option<&[f64]>,
+        required_terminals: &[usize],
+        root: RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedSolution, DirectedSolveError> {
         let num_nodes = self.graph.num_nodes();
         if num_nodes == 0 {
             return Err(DirectedSolveError::Problem(
@@ -154,18 +176,12 @@ impl DiSolver {
         }
         let req = validate_terminals(num_nodes, required_terminals)?;
         let root_spec = validate_root_spec(num_nodes, root)?;
-        let graph_arc = Arc::clone(&self.graph);
-        let options = self.options;
-        let ws = self.ensure_workspace()?;
-
-        solve_directed_sparse_core(
-            &graph_arc,
+        self.solve_with_cost_slice(
             &positive_prizes,
+            CostSlice::from_optional(edge_costs),
             &req,
             &root_spec,
             orientation,
-            options,
-            Some(ws),
         )
     }
 
@@ -173,6 +189,7 @@ impl DiSolver {
     pub(crate) fn prize_collecting_arborescence_dense_with_validated_root(
         &mut self,
         prizes: &[f64],
+        edge_costs: CostSlice<'_>,
         required_terminals: &[usize],
         root: &RootSpec,
         orientation: Orientation,
@@ -202,18 +219,12 @@ impl DiSolver {
                 positive_prizes.push((node, prize));
             }
         }
-        let graph_arc = Arc::clone(&self.graph);
-        let options = self.options;
-        let ws = self.ensure_workspace()?;
-
-        solve_directed_sparse_core(
-            &graph_arc,
+        self.solve_with_cost_slice(
             &positive_prizes,
+            edge_costs,
             required_terminals,
             root,
             orientation,
-            options,
-            Some(ws),
         )
     }
 
@@ -230,6 +241,25 @@ impl DiSolver {
         root: RootSpec,
         orientation: Orientation,
     ) -> Result<DirectedSolution, DirectedSolveError> {
+        self.prize_collecting_arborescence_sparse_with_edge_costs(
+            prizes,
+            None,
+            required_terminals,
+            root,
+            orientation,
+        )
+    }
+
+    /// Solves a prize-collecting directed Steiner arborescence query using
+    /// sparse `(node_index, prize)` entries and optional per-query arc-cost overrides.
+    pub fn prize_collecting_arborescence_sparse_with_edge_costs(
+        &mut self,
+        prizes: &[(usize, f64)],
+        edge_costs: Option<&[f64]>,
+        required_terminals: &[usize],
+        root: RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedSolution, DirectedSolveError> {
         let num_nodes = self.graph.num_nodes();
         if num_nodes == 0 {
             return Err(DirectedSolveError::Problem(
@@ -238,8 +268,6 @@ impl DiSolver {
         }
         let req = validate_terminals(num_nodes, required_terminals)?;
         let root_spec = validate_root_spec(num_nodes, root)?;
-        let graph_arc = Arc::clone(&self.graph);
-        let options = self.options;
         let ws = self.ensure_workspace()?;
 
         let mut positive_prizes = Vec::with_capacity(prizes.len());
@@ -265,14 +293,12 @@ impl DiSolver {
             }
         }
 
-        solve_directed_sparse_core(
-            &graph_arc,
+        self.solve_with_cost_slice(
             &positive_prizes,
+            CostSlice::from_optional(edge_costs),
             &req,
             &root_spec,
             orientation,
-            options,
-            Some(ws),
         )
     }
 
@@ -281,6 +307,7 @@ impl DiSolver {
         &mut self,
         nodes: &[usize],
         prizes: &[f64],
+        edge_costs: CostSlice<'_>,
         required_terminals: &[usize],
         root: &RootSpec,
         orientation: Orientation,
@@ -292,8 +319,6 @@ impl DiSolver {
                 DirectedProblemError::EmptyGraph,
             ));
         }
-        let graph_arc = Arc::clone(&self.graph);
-        let options = self.options;
         let ws = self.ensure_workspace()?;
 
         let mut positive_prizes = Vec::with_capacity(nodes.len());
@@ -319,14 +344,12 @@ impl DiSolver {
             }
         }
 
-        solve_directed_sparse_core(
-            &graph_arc,
+        self.solve_with_cost_slice(
             &positive_prizes,
+            edge_costs,
             required_terminals,
             root,
             orientation,
-            options,
-            Some(ws),
         )
     }
 
@@ -339,6 +362,18 @@ impl DiSolver {
         root: RootSpec,
         orientation: Orientation,
     ) -> Result<DirectedSolution, DirectedSolveError> {
+        self.steiner_arborescence_with_edge_costs(terminals, None, root, orientation)
+    }
+
+    /// Solves a mandatory-terminal directed Steiner arborescence query with
+    /// optional per-query arc-cost overrides.
+    pub fn steiner_arborescence_with_edge_costs(
+        &mut self,
+        terminals: &[usize],
+        edge_costs: Option<&[f64]>,
+        root: RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedSolution, DirectedSolveError> {
         let num_nodes = self.graph.num_nodes();
         if num_nodes == 0 {
             return Err(DirectedSolveError::Problem(
@@ -347,18 +382,12 @@ impl DiSolver {
         }
         let req = validate_terminals(num_nodes, terminals)?;
         let root_spec = validate_root_spec(num_nodes, root)?;
-        let graph_arc = Arc::clone(&self.graph);
-        let options = self.options;
-        let ws = self.ensure_workspace()?;
-
-        solve_directed_sparse_core(
-            &graph_arc,
+        self.solve_with_cost_slice(
             &[],
+            CostSlice::from_optional(edge_costs),
             &req,
             &root_spec,
             orientation,
-            options,
-            Some(ws),
         )
     }
 
@@ -366,6 +395,7 @@ impl DiSolver {
     pub(crate) fn steiner_arborescence_with_validated_root(
         &mut self,
         terminals: &[usize],
+        edge_costs: CostSlice<'_>,
         root: &RootSpec,
         orientation: Orientation,
     ) -> Result<DirectedSolution, DirectedSolveError> {
@@ -376,11 +406,75 @@ impl DiSolver {
             ));
         }
         let req = validate_terminals(num_nodes, terminals)?;
+        self.solve_with_cost_slice(&[], edge_costs, &req, root, orientation)
+    }
+
+    fn solve_with_cost_slice(
+        &mut self,
+        positive_prizes: &[(usize, f64)],
+        edge_costs: CostSlice<'_>,
+        required_terminals: &[usize],
+        root: &RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedSolution, DirectedSolveError> {
         let graph_arc = Arc::clone(&self.graph);
         let options = self.options;
         let ws = self.ensure_workspace()?;
-
-        solve_directed_sparse_core(&graph_arc, &[], &req, root, orientation, options, Some(ws))
+        let mut canonical_scratch = std::mem::take(&mut ws.canonical_costs);
+        let res = match edge_costs {
+            CostSlice::Default => solve_directed_sparse_core(
+                &graph_arc,
+                graph_arc.edge_costs(),
+                positive_prizes,
+                required_terminals,
+                root,
+                orientation,
+                options,
+                Some(ws),
+            ),
+            CostSlice::Validated(valid_costs) => solve_directed_sparse_core(
+                &graph_arc,
+                valid_costs,
+                positive_prizes,
+                required_terminals,
+                root,
+                orientation,
+                options,
+                Some(ws),
+            ),
+            CostSlice::Unvalidated(override_costs) => match validate_and_canonicalize_edge_costs(
+                override_costs,
+                graph_arc.num_edges(),
+                &mut canonical_scratch,
+            ) {
+                Ok(costs) => solve_directed_sparse_core(
+                    &graph_arc,
+                    costs,
+                    positive_prizes,
+                    required_terminals,
+                    root,
+                    orientation,
+                    options,
+                    Some(ws),
+                ),
+                Err(EdgeCostError::LengthMismatch {
+                    num_edges,
+                    num_costs,
+                }) => Err(DirectedSolveError::Problem(
+                    DirectedProblemError::EdgeCostLengthMismatch {
+                        expected: num_edges,
+                        actual: num_costs,
+                    },
+                )),
+                Err(EdgeCostError::InvalidCost { edge_index, cost }) => {
+                    Err(DirectedSolveError::Problem(
+                        DirectedProblemError::InvalidEdgeCost { edge_index, cost },
+                    ))
+                }
+            },
+        };
+        ws.canonical_costs = canonical_scratch;
+        res
     }
 
     /// Computes directed multi-source shortest distances reusing this solver's
@@ -392,6 +486,19 @@ impl DiSolver {
         cutoff: Option<f64>,
         orientation: Orientation,
     ) -> Result<MultiSourceDistances, ShortestPathError> {
+        self.multi_source_distances_with_edge_costs(sources, targets, cutoff, orientation, None)
+    }
+
+    /// Computes directed multi-source shortest distances with optional per-query
+    /// arc-cost overrides.
+    pub fn multi_source_distances_with_edge_costs(
+        &mut self,
+        sources: &[usize],
+        targets: Option<&[usize]>,
+        cutoff: Option<f64>,
+        orientation: Orientation,
+        edge_costs: Option<&[f64]>,
+    ) -> Result<MultiSourceDistances, ShortestPathError> {
         let graph_arc = Arc::clone(&self.graph);
         let ws = self.ensure_workspace().map_err(|err| match err {
             DirectedSolveError::CapacityExceeded { requested, limit } => {
@@ -401,20 +508,45 @@ impl DiSolver {
         })?;
 
         let graph = graph_arc.as_ref();
-        search_oriented(
-            &mut ws.dijkstra,
-            graph,
-            orientation,
-            sources,
-            targets,
-            cutoff,
-            true,
-        )?;
-        let costs = graph.edge_costs();
-        Ok(match targets {
-            Some(tgts) => ws.dijkstra.export_for_targets(tgts, costs),
-            None => ws.dijkstra.export_dense(costs),
-        })
+        let mut canonical_scratch = std::mem::take(&mut ws.canonical_costs);
+        let res = (|| -> Result<MultiSourceDistances, ShortestPathError> {
+            let costs = match edge_costs {
+                None => graph.edge_costs(),
+                Some(override_costs) => validate_and_canonicalize_edge_costs(
+                    override_costs,
+                    graph.num_edges(),
+                    &mut canonical_scratch,
+                )
+                .map_err(|err| match err {
+                    EdgeCostError::LengthMismatch {
+                        num_edges,
+                        num_costs,
+                    } => ShortestPathError::EdgeCostLengthMismatch {
+                        num_edges,
+                        num_costs,
+                    },
+                    EdgeCostError::InvalidCost { edge_index, cost } => {
+                        ShortestPathError::InvalidEdgeCost { edge_index, cost }
+                    }
+                })?,
+            };
+            search_oriented(
+                &mut ws.dijkstra,
+                graph,
+                costs,
+                orientation,
+                sources,
+                targets,
+                cutoff,
+                true,
+            )?;
+            Ok(match targets {
+                Some(tgts) => ws.dijkstra.export_for_targets(tgts, costs),
+                None => ws.dijkstra.export_dense(costs),
+            })
+        })();
+        ws.canonical_costs = canonical_scratch;
+        res
     }
 }
 

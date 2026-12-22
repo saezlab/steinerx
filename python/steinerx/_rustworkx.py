@@ -141,9 +141,15 @@ def to_rustworkx(
             if node_map is not None:
                 node_map[new_idx] = label
 
-        for raw_edge_idx in forest.edge_indices:
-            u_idx, v_idx, cost = core_graph.edge_triple(int(raw_edge_idx))
-            out.add_edge(dense_to_new[u_idx], dense_to_new[v_idx], cost)
+        selected_costs = forest._selected_edge_costs
+        if selected_costs is None:
+            for raw_edge_idx in forest.edge_indices:
+                u_idx, v_idx, cost = core_graph.edge_triple(int(raw_edge_idx))
+                out.add_edge(dense_to_new[u_idx], dense_to_new[v_idx], cost)
+        else:
+            for raw_edge_idx, cost in zip(forest.edge_indices, selected_costs):
+                u_idx, v_idx, _ = core_graph.edge_triple(int(raw_edge_idx))
+                out.add_edge(dense_to_new[u_idx], dense_to_new[v_idx], cost)
 
         return (out, node_map) if node_map is not None else out
 
@@ -327,9 +333,15 @@ def to_rustworkx_directed(
             if node_map is not None:
                 node_map[new_idx] = label
 
-        for raw_edge_idx in arborescence.edge_indices:
-            u_idx, v_idx, cost = core_graph.edge_triple(int(raw_edge_idx))
-            out.add_edge(dense_to_new[u_idx], dense_to_new[v_idx], cost)
+        selected_costs = arborescence._selected_edge_costs
+        if selected_costs is None:
+            for raw_edge_idx in arborescence.edge_indices:
+                u_idx, v_idx, cost = core_graph.edge_triple(int(raw_edge_idx))
+                out.add_edge(dense_to_new[u_idx], dense_to_new[v_idx], cost)
+        else:
+            for raw_edge_idx, cost in zip(arborescence.edge_indices, selected_costs):
+                u_idx, v_idx, _ = core_graph.edge_triple(int(raw_edge_idx))
+                out.add_edge(dense_to_new[u_idx], dense_to_new[v_idx], cost)
 
         return (out, node_map) if node_map is not None else out
 

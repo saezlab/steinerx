@@ -99,6 +99,61 @@ def _coerce_float_1d(values: Any, name: str) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
+def _coerce_optional_edge_costs_1d(edge_costs: Any) -> Optional[np.ndarray]:
+    if edge_costs is None:
+        return None
+    return _coerce_float_1d(edge_costs, "edge_costs")
+
+
+def _coerce_optional_batch_edge_costs(edge_costs: Any) -> Optional[np.ndarray]:
+    if edge_costs is None:
+        return None
+    if isinstance(edge_costs, (list, tuple)) and len(edge_costs) == 0:
+        return np.empty(0, dtype=np.float64)
+    arr = np.asarray(edge_costs)
+    if arr.ndim not in (1, 2):
+        raise ValueError(
+            "edge_costs must be a 1D array of shape (num_edges,) or a 2D array "
+            f"of shape (num_queries, num_edges), got shape {arr.shape}"
+        )
+    if arr.dtype == np.bool_ or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        raise ValueError(
+            f"edge_costs must have a real numeric dtype, got {arr.dtype}"
+        )
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _validate_batch_return_mode(
+    *,
+    return_solution: bool,
+    return_masks: bool,
+) -> None:
+    if return_masks and not return_solution:
+        raise ValueError(
+            "return_masks=True cannot be combined with return_solution=False"
+        )
+
+
+def _extract_selected_edge_costs(
+    cost_arr: Optional[np.ndarray],
+    edge_indices: np.ndarray,
+    *,
+    query_index: Optional[int] = None,
+) -> Optional[Tuple[float, ...]]:
+    if cost_arr is None:
+        return None
+    row = (
+        cost_arr
+        if (query_index is None or cost_arr.ndim == 1)
+        else cost_arr[query_index]
+    )
+    if edge_indices.size == 0:
+        return ()
+    return tuple(float(row[int(i)]) + 0.0 for i in edge_indices)
+
+
 def _validate_source_edge_ids(
     source_edge_ids: Optional[Iterable[Any]],
     num_edges: int,

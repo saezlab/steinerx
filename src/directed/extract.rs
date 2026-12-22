@@ -6,7 +6,11 @@ use std::{
 };
 
 use super::{Arborescence, DirectedProblem, DirectedWorkspace, DualAscentResult, RootSpec};
-use crate::{DiGraph, Orientation, forest::NonnegExactSum};
+use crate::{
+    DiGraph, Orientation,
+    collections::NONE,
+    forest::{ExactPayoff, NonnegExactSum},
+};
 
 /// Primal arborescence extraction strategy from dual-ascent reduced costs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -27,8 +31,9 @@ pub enum Extractor {
     /// [`Extractor::Edmonds`] against the same dual-ascent result and retains
     /// the strictly lower-objective arborescence (breaking ties in favor of
     /// [`Extractor::ReverseSph`]). When invoked through the full solver
-    /// pipeline, skips [`Extractor::Edmonds`] automatically if
-    /// [`Extractor::ReverseSph`] already matches the certified dual lower bound.
+    /// pipeline on fixed-root problems, skips [`Extractor::Edmonds`]
+    /// automatically if [`Extractor::ReverseSph`] already matches the certified
+    /// dual lower bound.
     Best,
 }
 
@@ -146,6 +151,7 @@ pub fn extract_arborescence(
     let reduced_costs = dual.reduced_costs();
     extract_arborescence_in_workspace(
         problem.graph_arc(),
+        graph.edge_costs(),
         root,
         problem.orientation(),
         |v| prizes[v],
@@ -161,6 +167,7 @@ pub fn extract_arborescence(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_arborescence_in_workspace<P, R>(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     orientation: Orientation,
     mut prize_of: P,
@@ -178,6 +185,7 @@ where
     if extractor == Extractor::ShortestPath {
         return extract_shortest_path(
             graph_arc,
+            costs,
             root,
             orientation,
             required_terminals,
@@ -209,6 +217,7 @@ where
         if !ws.fwd_tight_marks.contains(t) {
             return extract_shortest_path(
                 graph_arc,
+                costs,
                 root,
                 orientation,
                 required_terminals,
@@ -269,6 +278,7 @@ where
     match extractor {
         Extractor::ReverseSph => extract_reverse_sph(
             graph_arc,
+            costs,
             root,
             orientation,
             &k_tight,
@@ -277,10 +287,13 @@ where
             &mut reduced_cost,
             ws,
         ),
-        Extractor::Edmonds => extract_edmonds(graph_arc, root, orientation, &mut reduced_cost, ws),
+        Extractor::Edmonds => {
+            extract_edmonds(graph_arc, costs, root, orientation, &mut reduced_cost, ws)
+        }
         Extractor::Best => {
             let cand_rev = extract_reverse_sph(
                 graph_arc,
+                costs,
                 root,
                 orientation,
                 &k_tight,
@@ -289,8 +302,8 @@ where
                 &mut reduced_cost,
                 ws,
             )?;
-            let cand_edm = extract_edmonds(graph_arc, root, orientation, &mut reduced_cost, ws)?;
-            let costs = graph_arc.edge_costs();
+            let cand_edm =
+                extract_edmonds(graph_arc, costs, root, orientation, &mut reduced_cost, ws)?;
             let mut sum_rev = NonnegExactSum::new();
             for &a in cand_rev.edge_indices() {
                 sum_rev.add(costs[a]);
@@ -312,6 +325,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn extract_reverse_sph<R: FnMut(usize) -> f64>(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     orientation: Orientation,
     k_tight: &[usize],
@@ -321,7 +335,6 @@ fn extract_reverse_sph<R: FnMut(usize) -> f64>(
     ws: &mut DirectedWorkspace,
 ) -> Result<Arborescence, ExtractError> {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
 
     // Count tight arcs inside V_useful for the work-budget safeguard.
     let mut useful_arc_count = 0usize;
@@ -451,7 +464,8 @@ fn extract_reverse_sph<R: FnMut(usize) -> f64>(
         while let Some((d_u, u)) = ws.local_heap.pop_min() {
             ws.local_settled.mark(u);
             graph.for_each_forward(orientation, u, |arc_id, v| {
-                if !ws.useful_marks.contains(v)
+                if ws.tree_marks.contains(v)
+                    || !ws.useful_marks.contains(v)
                     || ws.local_settled.contains(v)
                     || reduced_cost(arc_id) != 0.0
                 {
@@ -526,7 +540,6 @@ struct EdmondsEdge {
     v: usize,
     weight: f64,
     orig_arc: usize,
-    parent_edge: usize,
 }
 
 fn dedup_parallel_edmonds_edges(edges: &mut Vec<EdmondsEdge>) {
@@ -539,127 +552,257 @@ fn dedup_parallel_edmonds_edges(edges: &mut Vec<EdmondsEdge>) {
     edges.dedup_by(|b, a| a.u == b.u && a.v == b.v);
 }
 
+struct SkewNode {
+    u: usize,
+    v: usize,
+    orig_arc: usize,
+    weight: ExactPayoff,
+    lazy: ExactPayoff,
+    left: usize,
+    right: usize,
+}
+
+#[inline]
+fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        let p = parent[x];
+        parent[x] = parent[p];
+        x = p;
+    }
+    x
+}
+
+#[inline]
+fn skew_apply_sub(nodes: &mut [SkewNode], idx: usize, delta: &ExactPayoff) {
+    if idx == NONE || delta.is_zero() {
+        return;
+    }
+    nodes[idx].weight.sub_assign_saturating(delta);
+    if nodes[idx].left != NONE || nodes[idx].right != NONE {
+        // Every external edge has original finite weight `<= f64::MAX` and exact
+        // reduced weight `>= 0`, so its cumulative subtraction never exceeds `f64::MAX`.
+        // Overflow here proves every descendant in this subtree is an obsolete internal arc.
+        if nodes[idx].lazy.add_assign(delta.clone()).is_err() {
+            nodes[idx].left = NONE;
+            nodes[idx].right = NONE;
+            nodes[idx].lazy = ExactPayoff::One(0.0);
+        }
+    }
+}
+
+#[inline]
+fn skew_push_down(nodes: &mut [SkewNode], idx: usize) {
+    if !nodes[idx].lazy.is_zero() {
+        let delta = std::mem::replace(&mut nodes[idx].lazy, ExactPayoff::One(0.0));
+        let left = nodes[idx].left;
+        let right = nodes[idx].right;
+        skew_apply_sub(nodes, left, &delta);
+        skew_apply_sub(nodes, right, &delta);
+    }
+}
+
+/// Iterative lazy-offset skew-heap meld (zero recursion, exact weight ordering).
+fn skew_meld(nodes: &mut [SkewNode], mut a: usize, mut b: usize) -> usize {
+    if a == NONE {
+        return b;
+    }
+    if b == NONE {
+        return a;
+    }
+    let mut root = NONE;
+    let mut tail = NONE;
+    while a != NONE && b != NONE {
+        let b_smaller = match nodes[b].weight.cmp_exact(&nodes[a].weight) {
+            Ordering::Less => true,
+            Ordering::Equal => nodes[b].orig_arc < nodes[a].orig_arc,
+            Ordering::Greater => false,
+        };
+        if b_smaller {
+            std::mem::swap(&mut a, &mut b);
+        }
+        skew_push_down(nodes, a);
+        let next_a = nodes[a].right;
+        nodes[a].right = nodes[a].left;
+        nodes[a].left = NONE;
+        if tail == NONE {
+            root = a;
+        } else {
+            nodes[tail].left = a;
+        }
+        tail = a;
+        a = next_a;
+    }
+    nodes[tail].left = if a != NONE { a } else { b };
+    root
+}
+
+#[inline]
+fn skew_pop(nodes: &mut [SkewNode], root: usize) -> (usize, usize) {
+    skew_push_down(nodes, root);
+    let left = nodes[root].left;
+    let right = nodes[root].right;
+    nodes[root].left = NONE;
+    nodes[root].right = NONE;
+    let new_root = skew_meld(nodes, left, right);
+    (root, new_root)
+}
+
+/// Iterative $O(m \log n)$ Chu–Liu–Edmonds / Tarjan–Camerini–Fratta–Maffioli
+/// minimum-cost spanning arborescence solver with exact Shewchuk contraction
+/// arithmetic (`ExactPayoff`), $O(m + n)$ memory, and zero recursion.
 fn edmonds_solve(num_nodes: usize, root: usize, edges: &[EdmondsEdge]) -> Vec<usize> {
-    let mut best_in: Vec<Option<usize>> = vec![None; num_nodes];
-    for (idx, e) in edges.iter().enumerate() {
-        if e.v == root {
-            continue;
-        }
-        let replace = match best_in[e.v] {
-            None => true,
-            Some(cur_idx) => {
-                let cur = &edges[cur_idx];
-                match e.weight.total_cmp(&cur.weight) {
-                    Ordering::Less => true,
-                    Ordering::Equal => e.orig_arc < cur.orig_arc,
-                    Ordering::Greater => false,
-                }
-            }
-        };
-        if replace {
-            best_in[e.v] = Some(idx);
-        }
+    if num_nodes <= 1 {
+        return Vec::new();
     }
 
-    // Detect directed cycles among `best_in` pointers.
-    let mut stamp = vec![0usize; num_nodes];
-    let mut cycle_id: Vec<Option<usize>> = vec![None; num_nodes];
-    let mut num_cycles = 0usize;
-
-    for start in 0..num_nodes {
-        if start == root || stamp[start] != 0 {
-            continue;
-        }
-        let mark = start + 1;
-        let mut cur = start;
-        while cur != root && stamp[cur] == 0 {
-            stamp[cur] = mark;
-            cur = edges[best_in[cur].expect("V_useful vertex has incoming tight arc")].u;
-        }
-        if cur != root && stamp[cur] == mark {
-            let cid = num_cycles;
-            num_cycles += 1;
-            let mut x = cur;
-            loop {
-                cycle_id[x] = Some(cid);
-                x = edges[best_in[x].unwrap()].u;
-                if x == cur {
-                    break;
-                }
-            }
-        }
-    }
-
-    if num_cycles == 0 {
-        return (0..num_nodes)
-            .filter(|&v| v != root)
-            .map(|v| best_in[v].unwrap())
-            .collect();
-    }
-
-    // Contract each cycle into one super-node.
-    let mut comp = vec![0usize; num_nodes];
-    let mut next_comp = num_cycles;
-    for v in 0..num_nodes {
-        if let Some(cid) = cycle_id[v] {
-            comp[v] = cid;
-        } else {
-            comp[v] = next_comp;
-            next_comp += 1;
-        }
-    }
-    let new_root = comp[root];
-
-    let mut contracted = Vec::new();
-    for (idx, e) in edges.iter().enumerate() {
-        let cu = comp[e.u];
-        let cv = comp[e.v];
-        if cu == cv || cv == new_root {
-            continue;
-        }
-        let new_weight = if cycle_id[e.v].is_some() {
-            let in_w = edges[best_in[e.v].unwrap()].weight;
-            let diff = e.weight - in_w;
-            if diff <= 0.0 { 0.0 } else { diff }
-        } else {
-            e.weight
-        };
-        contracted.push(EdmondsEdge {
-            u: cu,
-            v: cv,
-            weight: new_weight,
+    let max_comps = 2 * num_nodes;
+    let mut nodes: Vec<SkewNode> = edges
+        .iter()
+        .map(|e| SkewNode {
+            u: e.u,
+            v: e.v,
             orig_arc: e.orig_arc,
-            parent_edge: idx,
-        });
+            weight: ExactPayoff::from_nonneg_f64(e.weight),
+            lazy: ExactPayoff::One(0.0),
+            left: NONE,
+            right: NONE,
+        })
+        .collect();
+
+    let mut heap = vec![NONE; max_comps];
+    for idx in 0..nodes.len() {
+        let v = nodes[idx].v;
+        if v != root {
+            heap[v] = skew_meld(&mut nodes, heap[v], idx);
+        }
     }
-    dedup_parallel_edmonds_edges(&mut contracted);
 
-    let sub_chosen = edmonds_solve(next_comp, new_root, &contracted);
+    let mut dsu_parent: Vec<usize> = (0..max_comps).collect();
+    let mut seen = vec![0u8; max_comps];
+    seen[root] = 2;
+    let mut in_edge = vec![NONE; max_comps];
+    let mut parent_comp = vec![NONE; max_comps];
+    let mut child_head = vec![NONE; max_comps];
+    let mut child_next = vec![NONE; max_comps];
+    let mut path = Vec::new();
+    let mut path_pos = vec![NONE; max_comps];
+    let mut next_cid = num_nodes;
 
-    // Expand back: each contracted arc entering a super-node replaces the
-    // incoming arc of its exact entry vertex at this level.
-    let mut chosen_in = best_in;
-    for sub_e_idx in sub_chosen {
-        let parent_e_idx = contracted[sub_e_idx].parent_edge;
-        let entry_v = edges[parent_e_idx].v;
-        chosen_in[entry_v] = Some(parent_e_idx);
+    // Phase 1: Iterative cycle contraction with lazy exact-weight skew heaps.
+    for start in 0..num_nodes {
+        let mut u = dsu_find(&mut dsu_parent, start);
+        if seen[u] == 2 {
+            continue;
+        }
+        path.clear();
+        loop {
+            seen[u] = 1;
+            path_pos[u] = path.len();
+            path.push(u);
+
+            let mut h = heap[u];
+            let popped = loop {
+                debug_assert!(
+                    h != NONE,
+                    "V_useful component must have an external incoming tight arc"
+                );
+                let (e_idx, new_h) = skew_pop(&mut nodes, h);
+                h = new_h;
+                let src_comp = dsu_find(&mut dsu_parent, nodes[e_idx].u);
+                if src_comp != u {
+                    break e_idx;
+                }
+            };
+            heap[u] = h;
+            in_edge[u] = popped;
+
+            let prev = dsu_find(&mut dsu_parent, nodes[popped].u);
+            if seen[prev] == 2 {
+                for &c in &path {
+                    seen[c] = 2;
+                    path_pos[c] = NONE;
+                }
+                break;
+            }
+            if seen[prev] == 0 {
+                u = prev;
+                continue;
+            }
+
+            // Directed cycle detected: contract `path[cyc_start..]` into super-node `cid`.
+            let cyc_start = path_pos[prev];
+            let cid = next_cid;
+            next_cid += 1;
+            let mut merged_heap = NONE;
+            for &c in &path[cyc_start..] {
+                path_pos[c] = NONE;
+                seen[c] = 2;
+                let w_c = nodes[in_edge[c]].weight.clone();
+                skew_apply_sub(&mut nodes, heap[c], &w_c);
+                merged_heap = skew_meld(&mut nodes, merged_heap, heap[c]);
+                heap[c] = NONE;
+                dsu_parent[c] = cid;
+                parent_comp[c] = cid;
+                child_next[c] = child_head[cid];
+                child_head[cid] = c;
+            }
+            path.truncate(cyc_start);
+            heap[cid] = merged_heap;
+            u = cid;
+        }
+    }
+
+    // Phase 2: O(n) iterative top-down contraction-tree expansion.
+    let mut final_in = vec![NONE; num_nodes];
+    let mut queue = Vec::with_capacity(next_cid);
+    for c in 0..next_cid {
+        if c != root && parent_comp[c] == NONE {
+            debug_assert_ne!(in_edge[c], NONE);
+            queue.push((c, in_edge[c]));
+        }
+    }
+    let mut q_idx = 0usize;
+    while q_idx < queue.len() {
+        let (target_comp, edge_idx) = queue[q_idx];
+        q_idx += 1;
+        let entry_leaf = nodes[edge_idx].v;
+        debug_assert!(entry_leaf < num_nodes && entry_leaf != root);
+        debug_assert_eq!(final_in[entry_leaf], NONE);
+        final_in[entry_leaf] = edge_idx;
+
+        let mut cur = entry_leaf;
+        while cur != target_comp {
+            let p = parent_comp[cur];
+            debug_assert_ne!(p, NONE);
+            let mut ch = child_head[p];
+            while ch != NONE {
+                if ch != cur {
+                    queue.push((ch, in_edge[ch]));
+                }
+                ch = child_next[ch];
+            }
+            cur = p;
+        }
     }
 
     (0..num_nodes)
         .filter(|&v| v != root)
-        .map(|v| chosen_in[v].unwrap())
+        .map(|v| {
+            debug_assert_ne!(final_in[v], NONE);
+            final_in[v]
+        })
         .collect()
 }
 
 fn extract_edmonds<R: FnMut(usize) -> f64>(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     orientation: Orientation,
     reduced_cost: &mut R,
     ws: &mut DirectedWorkspace,
 ) -> Result<Arborescence, ExtractError> {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
 
     let mut useful_nodes = ws.bfs_queue.clone();
     useful_nodes.sort_unstable();
@@ -684,7 +827,6 @@ fn extract_edmonds<R: FnMut(usize) -> f64>(
                         v: v_local,
                         weight: costs[arc_id],
                         orig_arc: arc_id,
-                        parent_edge: 0,
                     });
                 }
             }
@@ -732,6 +874,7 @@ impl Ord for OrderedF64 {
 
 fn extract_shortest_path<R: FnMut(usize) -> f64>(
     graph_arc: &Arc<DiGraph>,
+    costs: &[f64],
     root: usize,
     orientation: Orientation,
     required_terminals: &[usize],
@@ -739,7 +882,6 @@ fn extract_shortest_path<R: FnMut(usize) -> f64>(
     ws: &mut DirectedWorkspace,
 ) -> Result<Arborescence, ExtractError> {
     let graph = graph_arc.as_ref();
-    let costs = graph.edge_costs();
 
     ws.sp_dist.reset();
     ws.local_settled.reset();

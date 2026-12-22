@@ -10,7 +10,7 @@ mod engine;
 pub(crate) mod policy;
 mod workspace;
 
-pub(crate) use workspace::GrowthWorkspace;
+pub(crate) use workspace::{GrowthWorkspace, InternalPruning, RawSelection};
 
 use std::{fmt, sync::Arc};
 
@@ -385,10 +385,12 @@ pub(crate) fn grow_moats_with_strategy(
     let mut inactive_merge_events = Vec::new();
     let mut path_visited = Vec::new();
 
+    let edge_costs = graph.edge_costs();
     let current_time = if use_lazy {
         let mut edge_parts = PackedEdgePartTable::new(num_parts);
         let mut engine = GrowthEngine {
             graph,
+            edge_costs,
             clusters: &mut clusters,
             edge_parts: &mut edge_parts,
             heap_arena: &mut heap_arena,
@@ -404,6 +406,7 @@ pub(crate) fn grow_moats_with_strategy(
         let mut edge_parts = OneShotEdgePartTable::new(num_parts);
         let mut engine = GrowthEngine {
             graph,
+            edge_costs,
             clusters: &mut clusters,
             edge_parts: &mut edge_parts,
             heap_arena: &mut heap_arena,

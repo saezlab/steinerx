@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -9,14 +9,15 @@ use steinerx::experimental::{
     score_directed, solve_directed_with_options,
 };
 use steinerx::{
-    Arborescence, DiBatchSolver, DiGraph, DiSolver, DirectedBatchError, DirectedBatchSummary,
-    DirectedSolution, DirectedSolveOptions, Extractor, Orientation, RootSpec, SparsePrizeBatch,
-    TerminalBatch, directed_multi_source_distances,
+    Arborescence, DiBatchSolver, DiGraph, DiSolver, DirectedBatchError, DirectedBatchMasks,
+    DirectedBatchSummary, DirectedSolution, DirectedSolveOptions, EdgeCosts, Extractor,
+    Orientation, RootSpec, SparsePrizeBatch, TerminalBatch, directed_multi_source_distances,
 };
 
 use crate::arrays::{
     ExtractedPrizes, copy_edges_vec, copy_f64_2d_flat, copy_f64_vec, copy_usize_vec,
-    extract_dense_or_sparse_prizes, readonly_f64_array, readonly_i64_array,
+    extract_batch_edge_costs, extract_dense_or_sparse_prizes, readonly_f64_array, readonly_f64_vec,
+    readonly_i64_array, readonly_u8_matrix,
 };
 use crate::errors::{
     map_arborescence_err, map_batch_err, map_directed_batch_err, map_directed_problem_err,
@@ -756,7 +757,8 @@ impl CoreDiSolver {
         })
     }
 
-    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
     fn prize_collecting_arborescence(
         &self,
         py: Python<'_>,
@@ -765,10 +767,12 @@ impl CoreDiSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreDirectedSolution> {
         let orient = parse_orientation(orientation)?;
         let root_spec = parse_root_spec(root, candidate_roots)?;
         let req_vec = copy_usize_vec(required_terminals, "required_terminals")?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let extracted = extract_dense_or_sparse_prizes(prizes, self.num_nodes)?;
         let sol = with_locked_gil_released(
             py,
@@ -776,17 +780,29 @@ impl CoreDiSolver {
             "directed solver",
             move |guard| match extracted {
                 ExtractedPrizes::Sparse(entries) => guard
-                    .prize_collecting_arborescence_sparse(&entries, &req_vec, root_spec, orient),
-                ExtractedPrizes::Dense(dense) => {
-                    guard.prize_collecting_arborescence(&dense, &req_vec, root_spec, orient)
-                }
+                    .prize_collecting_arborescence_sparse_with_edge_costs(
+                        &entries,
+                        costs_vec.as_deref(),
+                        &req_vec,
+                        root_spec,
+                        orient,
+                    ),
+                ExtractedPrizes::Dense(dense) => guard
+                    .prize_collecting_arborescence_with_edge_costs(
+                        &dense,
+                        costs_vec.as_deref(),
+                        &req_vec,
+                        root_spec,
+                        orient,
+                    ),
             },
             map_directed_solve_err,
         )?;
         Ok(CoreDirectedSolution::from_solution(sol))
     }
 
-    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
     fn prize_collecting_arborescence_sparse(
         &self,
         py: Python<'_>,
@@ -795,23 +811,31 @@ impl CoreDiSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreDirectedSolution> {
         let orient = parse_orientation(orientation)?;
         let root_spec = parse_root_spec(root, candidate_roots)?;
         let req_vec = copy_usize_vec(required_terminals, "required_terminals")?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let sol = with_locked_gil_released(
             py,
             &self.inner,
             "directed solver",
             move |guard| {
-                guard.prize_collecting_arborescence_sparse(&prizes, &req_vec, root_spec, orient)
+                guard.prize_collecting_arborescence_sparse_with_edge_costs(
+                    &prizes,
+                    costs_vec.as_deref(),
+                    &req_vec,
+                    root_spec,
+                    orient,
+                )
             },
             map_directed_solve_err,
         )?;
         Ok(CoreDirectedSolution::from_solution(sol))
     }
 
-    #[pyo3(signature = (terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     fn steiner_arborescence(
         &self,
         py: Python<'_>,
@@ -819,21 +843,30 @@ impl CoreDiSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreDirectedSolution> {
         let orient = parse_orientation(orientation)?;
         let root_spec = parse_root_spec(root, candidate_roots)?;
         let terms = copy_usize_vec(terminals, "terminals")?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let sol = with_locked_gil_released(
             py,
             &self.inner,
             "directed solver",
-            move |guard| guard.steiner_arborescence(&terms, root_spec, orient),
+            move |guard| {
+                guard.steiner_arborescence_with_edge_costs(
+                    &terms,
+                    costs_vec.as_deref(),
+                    root_spec,
+                    orient,
+                )
+            },
             map_directed_solve_err,
         )?;
         Ok(CoreDirectedSolution::from_solution(sol))
     }
 
-    #[pyo3(signature = (sources, targets=None, cutoff=None, orientation="out"))]
+    #[pyo3(signature = (sources, targets=None, cutoff=None, orientation="out", edge_costs=None))]
     fn multi_source_distances<'py>(
         &self,
         py: Python<'py>,
@@ -841,6 +874,7 @@ impl CoreDiSolver {
         targets: Option<PyReadonlyArray1<'_, i64>>,
         cutoff: Option<f64>,
         orientation: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<DistanceArrays<'py>> {
         let orient = parse_orientation(orientation)?;
         let src = copy_usize_vec(sources, "sources")?;
@@ -848,14 +882,87 @@ impl CoreDiSolver {
             Some(arr) => Some(copy_usize_vec(arr, "targets")?),
             None => None,
         };
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let result = with_locked_gil_released(
             py,
             &self.inner,
             "directed solver",
-            move |guard| guard.multi_source_distances(&src, tgts.as_deref(), cutoff, orient),
+            move |guard| {
+                guard.multi_source_distances_with_edge_costs(
+                    &src,
+                    tgts.as_deref(),
+                    cutoff,
+                    orient,
+                    costs_vec.as_deref(),
+                )
+            },
             map_shortest_path_err,
         )?;
         distance_arrays(py, &result)
+    }
+}
+
+/// Native dense binary indicator masks returned by [`CoreDiBatchSolver`].
+#[pyclass(frozen, name = "DirectedBatchMasks", module = "steinerx._core")]
+pub(crate) struct CoreDirectedBatchMasks {
+    len: usize,
+    node_mask: Py<PyArray2<u8>>,
+    edge_mask: Py<PyArray2<u8>>,
+    objectives: Py<PyArray1<f64>>,
+    dual_bounds: Vec<Option<f64>>,
+    roots: Py<PyArray1<i64>>,
+}
+
+impl CoreDirectedBatchMasks {
+    pub(crate) fn from_masks(py: Python<'_>, masks: DirectedBatchMasks) -> PyResult<Self> {
+        let len = masks.len();
+        let num_nodes = masks.num_nodes();
+        let num_edges = masks.num_edges();
+        let (node_vec, edge_vec, obj_vec, dual_bounds, roots_vec) = masks.into_parts();
+        let node_mask = readonly_u8_matrix(py, node_vec, len, num_nodes)?.unbind();
+        let edge_mask = readonly_u8_matrix(py, edge_vec, len, num_edges)?.unbind();
+        let objectives = readonly_f64_vec(py, obj_vec)?.unbind();
+        let roots = readonly_i64_array(py, &roots_vec)?.unbind();
+        Ok(Self {
+            len,
+            node_mask,
+            edge_mask,
+            objectives,
+            dual_bounds,
+            roots,
+        })
+    }
+}
+
+#[pymethods]
+impl CoreDirectedBatchMasks {
+    fn __len__(&self) -> usize {
+        self.len
+    }
+
+    #[getter]
+    fn node_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
+        self.node_mask.bind(py).clone()
+    }
+
+    #[getter]
+    fn edge_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
+        self.edge_mask.bind(py).clone()
+    }
+
+    #[getter]
+    fn objectives<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.objectives.bind(py).clone()
+    }
+
+    #[getter]
+    fn dual_bounds(&self) -> Vec<Option<f64>> {
+        self.dual_bounds.clone()
+    }
+
+    #[getter]
+    fn roots<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        self.roots.bind(py).clone()
     }
 }
 
@@ -863,6 +970,7 @@ impl CoreDiSolver {
 #[pyclass(name = "DiBatchSolver", module = "steinerx._core")]
 pub(crate) struct CoreDiBatchSolver {
     num_nodes: usize,
+    num_edges: usize,
     workers: usize,
     inner: Arc<Mutex<DiBatchSolver>>,
 }
@@ -893,6 +1001,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
         op: F,
     ) -> PyResult<T>
     where
@@ -900,6 +1009,7 @@ impl CoreDiBatchSolver {
         F: FnOnce(
                 &mut DiBatchSolver,
                 SparsePrizeBatch<'_>,
+                EdgeCosts<'_>,
                 &[usize],
                 RootSpec,
                 Orientation,
@@ -912,8 +1022,14 @@ impl CoreDiBatchSolver {
         let nds = copy_usize_vec(nodes, "nodes")?;
         let pzs = copy_f64_vec(prizes);
         let req = copy_usize_vec(required_terminals, "required_terminals")?;
+        let extracted_costs = extract_batch_edge_costs(edge_costs)?;
         // Validate CSR structural invariants up front (maps to PyValueError cleanly).
-        let _ = SparsePrizeBatch::new(&off, &nds, &pzs).map_err(map_batch_err)?;
+        let batch_check = SparsePrizeBatch::new(&off, &nds, &pzs).map_err(map_batch_err)?;
+        let num_queries = batch_check.num_queries();
+        let num_edges = self.num_edges;
+        extracted_costs
+            .as_edge_costs(num_queries, num_edges)
+            .map_err(PyValueError::new_err)?;
         with_locked_gil_released(
             py,
             &self.inner,
@@ -921,7 +1037,10 @@ impl CoreDiBatchSolver {
             move |guard| {
                 let batch =
                     SparsePrizeBatch::new(&off, &nds, &pzs).expect("CSR batch already validated");
-                op(guard, batch, &req, root_spec, orient)
+                let costs = extracted_costs
+                    .as_edge_costs(num_queries, num_edges)
+                    .expect("edge_costs shape already validated");
+                op(guard, batch, costs, &req, root_spec, orient)
             },
             map_directed_batch_err,
         )
@@ -936,6 +1055,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
         op: F,
     ) -> PyResult<T>
     where
@@ -944,6 +1064,7 @@ impl CoreDiBatchSolver {
                 &mut DiBatchSolver,
                 &[f64],
                 usize,
+                EdgeCosts<'_>,
                 &[usize],
                 RootSpec,
                 Orientation,
@@ -954,11 +1075,21 @@ impl CoreDiBatchSolver {
         let root_spec = parse_root_spec(root, candidate_roots)?;
         let (rows, flat) = self.extract_dense_prizes(prizes)?;
         let req = copy_usize_vec(required_terminals, "required_terminals")?;
+        let extracted_costs = extract_batch_edge_costs(edge_costs)?;
+        let num_edges = self.num_edges;
+        extracted_costs
+            .as_edge_costs(rows, num_edges)
+            .map_err(PyValueError::new_err)?;
         with_locked_gil_released(
             py,
             &self.inner,
             "directed batch solver",
-            move |guard| op(guard, &flat, rows, &req, root_spec, orient),
+            move |guard| {
+                let costs = extracted_costs
+                    .as_edge_costs(rows, num_edges)
+                    .expect("edge_costs shape already validated");
+                op(guard, &flat, rows, costs, &req, root_spec, orient)
+            },
             map_directed_batch_err,
         )
     }
@@ -972,6 +1103,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
         op: F,
     ) -> PyResult<T>
     where
@@ -979,6 +1111,7 @@ impl CoreDiBatchSolver {
         F: FnOnce(
                 &mut DiBatchSolver,
                 TerminalBatch<'_>,
+                EdgeCosts<'_>,
                 RootSpec,
                 Orientation,
             ) -> Result<T, DirectedBatchError>
@@ -988,7 +1121,13 @@ impl CoreDiBatchSolver {
         let root_spec = parse_root_spec(root, candidate_roots)?;
         let off = copy_usize_vec(offsets, "offsets")?;
         let terms = copy_usize_vec(terminals, "terminals")?;
-        let _ = TerminalBatch::new(&off, &terms).map_err(map_batch_err)?;
+        let extracted_costs = extract_batch_edge_costs(edge_costs)?;
+        let batch_check = TerminalBatch::new(&off, &terms).map_err(map_batch_err)?;
+        let num_queries = batch_check.num_queries();
+        let num_edges = self.num_edges;
+        extracted_costs
+            .as_edge_costs(num_queries, num_edges)
+            .map_err(PyValueError::new_err)?;
         with_locked_gil_released(
             py,
             &self.inner,
@@ -996,7 +1135,10 @@ impl CoreDiBatchSolver {
             move |guard| {
                 let batch =
                     TerminalBatch::new(&off, &terms).expect("CSR terminal batch already validated");
-                op(guard, batch, root_spec, orient)
+                let costs = extracted_costs
+                    .as_edge_costs(num_queries, num_edges)
+                    .expect("edge_costs shape already validated");
+                op(guard, batch, costs, root_spec, orient)
             },
             map_directed_batch_err,
         )
@@ -1015,10 +1157,12 @@ impl CoreDiBatchSolver {
     ) -> PyResult<Self> {
         let options = build_options(extractor, top_k_roots)?;
         let num_nodes = graph.num_nodes();
+        let num_edges = graph.inner_arc().num_edges();
         let solver = DiBatchSolver::with_options(graph.inner_arc(), workers, options)
             .map_err(map_directed_batch_err)?;
         Ok(Self {
             num_nodes,
+            num_edges,
             workers,
             inner: Arc::new(Mutex::new(solver)),
         })
@@ -1029,7 +1173,7 @@ impl CoreDiBatchSolver {
         self.workers
     }
 
-    #[pyo3(signature = (offsets, nodes, prizes, required_terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (offsets, nodes, prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     #[allow(clippy::too_many_arguments)]
     fn prize_collecting_arborescences_sparse(
         &self,
@@ -1041,6 +1185,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<CoreDirectedSolution>> {
         let sols = self.run_sparse_prizes(
             py,
@@ -1051,14 +1196,17 @@ impl CoreDiBatchSolver {
             root,
             candidate_roots,
             orientation,
-            |guard, batch, req, root_spec, orient| {
-                guard.prize_collecting_arborescences_sparse(batch, req, root_spec, orient)
+            edge_costs,
+            |guard, batch, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_sparse_with_edge_costs(
+                    batch, costs, req, root_spec, orient,
+                )
             },
         )?;
         Ok(CoreDirectedSolution::wrap_solutions(sols))
     }
 
-    #[pyo3(signature = (offsets, nodes, prizes, required_terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (offsets, nodes, prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     #[allow(clippy::too_many_arguments)]
     fn summarize_arborescences_sparse(
         &self,
@@ -1070,6 +1218,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CoreDirectedBatchSummary> {
         let summary = self.run_sparse_prizes(
             py,
@@ -1080,14 +1229,50 @@ impl CoreDiBatchSolver {
             root,
             candidate_roots,
             orientation,
-            |guard, batch, req, root_spec, orient| {
-                guard.prize_collecting_arborescences_sparse_summary(batch, req, root_spec, orient)
+            edge_costs,
+            |guard, batch, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_sparse_summary_with_edge_costs(
+                    batch, costs, req, root_spec, orient,
+                )
             },
         )?;
         Ok(CoreDirectedBatchSummary::from_summary(summary))
     }
 
-    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (offsets, nodes, prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn masks_arborescences_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        required_terminals: PyReadonlyArray1<'_, i64>,
+        root: Option<usize>,
+        candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
+        orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreDirectedBatchMasks> {
+        let masks = self.run_sparse_prizes(
+            py,
+            offsets,
+            nodes,
+            prizes,
+            required_terminals,
+            root,
+            candidate_roots,
+            orientation,
+            edge_costs,
+            |guard, batch, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_sparse_masks(
+                    batch, costs, req, root_spec, orient,
+                )
+            },
+        )?;
+        CoreDirectedBatchMasks::from_masks(py, masks)
+    }
+
+    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     #[allow(clippy::too_many_arguments)]
     fn prize_collecting_arborescences_dense(
         &self,
@@ -1097,6 +1282,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<CoreDirectedSolution>> {
         let sols = self.run_dense_prizes(
             py,
@@ -1105,14 +1291,17 @@ impl CoreDiBatchSolver {
             root,
             candidate_roots,
             orientation,
-            |guard, flat, rows, req, root_spec, orient| {
-                guard.prize_collecting_arborescences_dense(flat, rows, req, root_spec, orient)
+            edge_costs,
+            |guard, flat, rows, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_dense_with_edge_costs(
+                    flat, rows, costs, req, root_spec, orient,
+                )
             },
         )?;
         Ok(CoreDirectedSolution::wrap_solutions(sols))
     }
 
-    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     #[allow(clippy::too_many_arguments)]
     fn summarize_arborescences_dense(
         &self,
@@ -1122,6 +1311,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CoreDirectedBatchSummary> {
         let summary = self.run_dense_prizes(
             py,
@@ -1130,16 +1320,47 @@ impl CoreDiBatchSolver {
             root,
             candidate_roots,
             orientation,
-            |guard, flat, rows, req, root_spec, orient| {
-                guard.prize_collecting_arborescences_dense_summary(
-                    flat, rows, req, root_spec, orient,
+            edge_costs,
+            |guard, flat, rows, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_dense_summary_with_edge_costs(
+                    flat, rows, costs, req, root_spec, orient,
                 )
             },
         )?;
         Ok(CoreDirectedBatchSummary::from_summary(summary))
     }
 
-    #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn masks_arborescences_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        required_terminals: PyReadonlyArray1<'_, i64>,
+        root: Option<usize>,
+        candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
+        orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreDirectedBatchMasks> {
+        let masks = self.run_dense_prizes(
+            py,
+            prizes,
+            required_terminals,
+            root,
+            candidate_roots,
+            orientation,
+            edge_costs,
+            |guard, flat, rows, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_dense_masks(
+                    flat, rows, costs, req, root_spec, orient,
+                )
+            },
+        )?;
+        CoreDirectedBatchMasks::from_masks(py, masks)
+    }
+
+    #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
     fn steiner_arborescences(
         &self,
         py: Python<'_>,
@@ -1148,6 +1369,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<CoreDirectedSolution>> {
         let sols = self.run_terminals(
             py,
@@ -1156,12 +1378,16 @@ impl CoreDiBatchSolver {
             root,
             candidate_roots,
             orientation,
-            |guard, batch, root_spec, orient| guard.steiner_arborescences(batch, root_spec, orient),
+            edge_costs,
+            |guard, batch, costs, root_spec, orient| {
+                guard.steiner_arborescences_with_edge_costs(batch, costs, root_spec, orient)
+            },
         )?;
         Ok(CoreDirectedSolution::wrap_solutions(sols))
     }
 
-    #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out"))]
+    #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
     fn summarize_steiner_arborescences(
         &self,
         py: Python<'_>,
@@ -1170,6 +1396,7 @@ impl CoreDiBatchSolver {
         root: Option<usize>,
         candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
         orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CoreDirectedBatchSummary> {
         let summary = self.run_terminals(
             py,
@@ -1178,10 +1405,38 @@ impl CoreDiBatchSolver {
             root,
             candidate_roots,
             orientation,
-            |guard, batch, root_spec, orient| {
-                guard.steiner_arborescences_summary(batch, root_spec, orient)
+            edge_costs,
+            |guard, batch, costs, root_spec, orient| {
+                guard.steiner_arborescences_summary_with_edge_costs(batch, costs, root_spec, orient)
             },
         )?;
         Ok(CoreDirectedBatchSummary::from_summary(summary))
+    }
+
+    #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn masks_steiner_arborescences(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        terminals: PyReadonlyArray1<'_, i64>,
+        root: Option<usize>,
+        candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
+        orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreDirectedBatchMasks> {
+        let masks = self.run_terminals(
+            py,
+            offsets,
+            terminals,
+            root,
+            candidate_roots,
+            orientation,
+            edge_costs,
+            |guard, batch, costs, root_spec, orient| {
+                guard.steiner_arborescences_masks(batch, costs, root_spec, orient)
+            },
+        )?;
+        CoreDirectedBatchMasks::from_masks(py, masks)
     }
 }

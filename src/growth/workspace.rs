@@ -11,16 +11,46 @@ use super::{
     GrowthError, InactiveMergeEvent,
     clusters::{Cluster, ClusterStore, SparseClusterStore},
     edge_parts::PackedEdgePartTable,
-    engine::{GrowthEngine, NoopObserver, extract_candidate_forest},
+    engine::{GrowthEngine, NoopObserver, extract_candidate_into_scratch},
     policy, validate_growth_capacities,
 };
 use crate::{
     Constraint, Forest, Graph, ProblemError, Pruning, ScoreError, Solution, SolveError,
     collections::{IndexedMinHeap, NONE, PairingHeapArena},
-    forest::pruning::{NecessaryClusters, gw_prune_validated, strong_prune_validated},
+    forest::pruning::{NecessaryClusters, PruneScratch, gw_prune_into, strong_prune_into},
+    graph::{CostSlice, EdgeCostError, validate_and_canonicalize_edge_costs},
     problem::{validate_and_canonicalize_prize, validate_dense_prize_len},
     storage::{EpochArray, EpochSet},
 };
+
+/// Crate-internal pruning mode extending [`Pruning`] with unpruned candidate
+/// output (`None`) without breaking semver on the exhaustive public enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum InternalPruning {
+    Strong,
+    Gw,
+    None,
+}
+
+impl From<Pruning> for InternalPruning {
+    #[inline]
+    fn from(pruning: Pruning) -> Self {
+        match pruning {
+            Pruning::Strong => Self::Strong,
+            Pruning::Gw => Self::Gw,
+        }
+    }
+}
+
+/// Borrowed zero-allocation selection returned by workspace scratch solves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawSelection<'a> {
+    pub(crate) nodes: &'a [usize],
+    pub(crate) edges: &'a [usize],
+    pub(crate) num_components: usize,
+    pub(crate) objective: f64,
+}
 
 struct WorkspaceNecessary<'a> {
     clusters: &'a SparseClusterStore,
@@ -79,6 +109,10 @@ pub(crate) struct GrowthWorkspace {
     candidate_nodes: Vec<usize>,
     candidate_edges: Vec<usize>,
     candidate_edge_inactive_merge: Vec<usize>,
+    selected_nodes: Vec<usize>,
+    selected_edges: Vec<usize>,
+    prune_scratch: PruneScratch,
+    canonical_costs: Vec<f64>,
 }
 
 impl GrowthWorkspace {
@@ -107,6 +141,10 @@ impl GrowthWorkspace {
             candidate_nodes: Vec::new(),
             candidate_edges: Vec::new(),
             candidate_edge_inactive_merge: Vec::new(),
+            selected_nodes: Vec::new(),
+            selected_edges: Vec::new(),
+            prune_scratch: PruneScratch::default(),
+            canonical_costs: Vec::new(),
         })
     }
 
@@ -119,14 +157,20 @@ impl GrowthWorkspace {
         self.necessary_singletons.force_near_wrap();
     }
 
-    fn begin_query(&mut self) {
+    /// Resets ingested prize storage before ingesting a new query's prizes.
+    pub(crate) fn reset_prizes(&mut self) {
+        self.prizes.reset();
+        self.sparse_prizes.clear();
+    }
+
+    /// Resets per-run moat growth and pruning state while preserving ingested
+    /// `prizes` and `sparse_prizes` for repeated scaled solves (e.g. bisection).
+    pub(crate) fn reset_run_state(&mut self) {
         self.clusters.reset();
         self.edge_parts.reset();
         self.heap_arena.clear();
         self.clusters_deactivation.clear();
         self.clusters_next_edge_event.clear();
-        self.prizes.reset();
-        self.sparse_prizes.clear();
         self.active_singletons.clear();
         self.phase1_edges.clear();
         self.inactive_merge_events.clear();
@@ -136,10 +180,12 @@ impl GrowthWorkspace {
         self.candidate_nodes.clear();
         self.candidate_edges.clear();
         self.candidate_edge_inactive_merge.clear();
+        self.selected_nodes.clear();
+        self.selected_edges.clear();
         self.merged_necessary.clear();
     }
 
-    fn ingest_sparse_iter(
+    pub(crate) fn ingest_sparse_iter(
         &mut self,
         entries: impl Iterator<Item = (usize, f64)>,
     ) -> Result<(), ProblemError> {
@@ -163,7 +209,7 @@ impl GrowthWorkspace {
         Ok(())
     }
 
-    fn ingest_dense_prizes(&mut self, prizes: &[f64]) -> Result<(), ProblemError> {
+    pub(crate) fn ingest_dense_prizes(&mut self, prizes: &[f64]) -> Result<(), ProblemError> {
         validate_dense_prize_len(self.num_nodes, prizes.len())?;
         for (node, &raw_prize) in prizes.iter().enumerate() {
             let prize = validate_and_canonicalize_prize(node, raw_prize)?;
@@ -175,56 +221,170 @@ impl GrowthWorkspace {
         Ok(())
     }
 
-    pub(crate) fn solve_sparse_slices(
+    #[inline]
+    fn map_edge_cost_err(err: EdgeCostError) -> SolveError {
+        match err {
+            EdgeCostError::LengthMismatch {
+                num_edges,
+                num_costs,
+            } => ProblemError::EdgeCostLengthMismatch {
+                num_edges,
+                num_costs,
+            }
+            .into(),
+            EdgeCostError::InvalidCost { edge_index, cost } => {
+                ProblemError::InvalidEdgeCost { edge_index, cost }.into()
+            }
+        }
+    }
+
+    pub(crate) fn solve_sparse_slices_to_scratch(
         &mut self,
-        graph: &Arc<Graph>,
+        graph: &Graph,
+        edge_costs: CostSlice<'_>,
         nodes: &[usize],
         prizes: &[f64],
         constraint: Constraint,
-        pruning: Pruning,
-    ) -> Result<Solution, SolveError> {
+        pruning: InternalPruning,
+    ) -> Result<RawSelection<'_>, SolveError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
         debug_assert_eq!(nodes.len(), prizes.len());
         constraint.validate(self.num_nodes)?;
-        self.begin_query();
+        self.reset_prizes();
         self.ingest_sparse_iter(nodes.iter().copied().zip(prizes.iter().copied()))?;
-        self.solve_ingested(graph, constraint, pruning)
+        self.solve_ingested_with_cost_slice(graph, edge_costs, 1.0, constraint, pruning)
     }
 
-    pub(crate) fn solve_sparse(
+    pub(crate) fn solve_sparse_with_costs(
         &mut self,
         graph: &Arc<Graph>,
+        edge_costs: CostSlice<'_>,
         prizes: &[(usize, f64)],
         constraint: Constraint,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
         constraint.validate(self.num_nodes)?;
-        self.begin_query();
+        self.reset_prizes();
         self.ingest_sparse_iter(prizes.iter().copied())?;
-        self.solve_ingested(graph, constraint, pruning)
+        let raw = self.solve_ingested_with_cost_slice(
+            graph.as_ref(),
+            edge_costs,
+            1.0,
+            constraint,
+            pruning.into(),
+        )?;
+        let forest =
+            Forest::new_unchecked(Arc::clone(graph), raw.nodes.to_vec(), raw.edges.to_vec());
+        Ok(Solution::from_parts(forest, raw.objective))
     }
 
-    pub(crate) fn solve_dense(
+    pub(crate) fn solve_dense_with_costs(
         &mut self,
         graph: &Arc<Graph>,
+        edge_costs: CostSlice<'_>,
         prizes: &[f64],
         constraint: Constraint,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        debug_assert_eq!(graph.num_nodes(), self.num_nodes);
-        constraint.validate(self.num_nodes)?;
-        self.begin_query();
-        self.ingest_dense_prizes(prizes)?;
-        self.solve_ingested(graph, constraint, pruning)
+        let raw = self.solve_dense_to_scratch(
+            graph.as_ref(),
+            edge_costs,
+            prizes,
+            constraint,
+            pruning.into(),
+        )?;
+        let forest =
+            Forest::new_unchecked(Arc::clone(graph), raw.nodes.to_vec(), raw.edges.to_vec());
+        Ok(Solution::from_parts(forest, raw.objective))
     }
 
-    fn solve_ingested(
+    pub(crate) fn solve_dense_to_scratch(
         &mut self,
-        graph: &Arc<Graph>,
+        graph: &Graph,
+        edge_costs: CostSlice<'_>,
+        prizes: &[f64],
         constraint: Constraint,
-        pruning: Pruning,
-    ) -> Result<Solution, SolveError> {
+        pruning: InternalPruning,
+    ) -> Result<RawSelection<'_>, SolveError> {
+        debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        constraint.validate(self.num_nodes)?;
+        self.reset_prizes();
+        self.ingest_dense_prizes(prizes)?;
+        self.solve_ingested_with_cost_slice(graph, edge_costs, 1.0, constraint, pruning)
+    }
+
+    fn solve_ingested_with_cost_slice(
+        &mut self,
+        graph: &Graph,
+        edge_costs: CostSlice<'_>,
+        prize_scale: f64,
+        constraint: Constraint,
+        pruning: InternalPruning,
+    ) -> Result<RawSelection<'_>, SolveError> {
+        match edge_costs {
+            CostSlice::Default => self.solve_ingested_to_scratch(
+                graph,
+                graph.edge_costs(),
+                prize_scale,
+                constraint,
+                pruning,
+            ),
+            CostSlice::Validated(valid_costs) => {
+                self.solve_ingested_to_scratch(graph, valid_costs, prize_scale, constraint, pruning)
+            }
+            CostSlice::Unvalidated(override_costs) => {
+                // Validate and canonicalize into `canonical_costs` (only copied on `-0.0`).
+                let mut scratch = std::mem::take(&mut self.canonical_costs);
+                let result = match validate_and_canonicalize_edge_costs(
+                    override_costs,
+                    graph.num_edges(),
+                    &mut scratch,
+                ) {
+                    Ok(costs) => {
+                        let res = self.solve_ingested_to_scratch(
+                            graph,
+                            costs,
+                            prize_scale,
+                            constraint,
+                            pruning,
+                        );
+                        res.map(|raw| (raw.num_components, raw.objective))
+                    }
+                    Err(err) => Err(Self::map_edge_cost_err(err)),
+                };
+                self.canonical_costs = scratch;
+                let (num_components, objective) = result?;
+                Ok(RawSelection {
+                    nodes: &self.selected_nodes,
+                    edges: &self.selected_edges,
+                    num_components,
+                    objective,
+                })
+            }
+        }
+    }
+
+    /// Solves the already-ingested prize query against validated canonical
+    /// `edge_costs` and `prize_scale`, writing the selected vertex/edge IDs into
+    /// reusable workspace scratch buffers with zero inner-loop heap allocations.
+    pub(crate) fn solve_ingested_to_scratch(
+        &mut self,
+        graph: &Graph,
+        edge_costs: &[f64],
+        prize_scale: f64,
+        constraint: Constraint,
+        pruning: InternalPruning,
+    ) -> Result<RawSelection<'_>, SolveError> {
+        debug_assert_eq!(graph.num_nodes(), self.num_nodes);
+        debug_assert_eq!(edge_costs.len(), graph.num_edges());
+        if !prize_scale.is_finite() || prize_scale < 0.0 {
+            return Err(ProblemError::InvalidPrizeScale { scale: prize_scale }.into());
+        }
+        let prize_scale = if prize_scale == 0.0 { 0.0 } else { prize_scale };
+
+        self.reset_run_state();
+
         let num_nodes = self.num_nodes;
         let num_edges = graph.num_edges();
         let required_node = constraint.required_node();
@@ -234,21 +394,38 @@ impl GrowthWorkspace {
             self.clusters.set_singleton(root, Cluster::root_singleton());
         }
 
-        for &(node, prize) in &self.sparse_prizes {
-            if required_node == Some(node) {
-                continue;
+        if prize_scale == 1.0 {
+            for &(node, prize) in &self.sparse_prizes {
+                if required_node == Some(node) {
+                    continue;
+                }
+                self.clusters
+                    .set_singleton(node, Cluster::active_singleton(prize));
+                self.active_singletons.push(node);
             }
-            self.clusters
-                .set_singleton(node, Cluster::active_singleton(prize));
-            self.active_singletons.push(node);
+        } else {
+            for &(node, prize) in &self.sparse_prizes {
+                let scaled = prize * prize_scale;
+                if !scaled.is_finite() {
+                    return Err(ProblemError::InvalidPrizeScale { scale: prize_scale }.into());
+                }
+                if required_node == Some(node) || scaled == 0.0 {
+                    continue;
+                }
+                self.clusters
+                    .set_singleton(node, Cluster::active_singleton(scaled));
+                self.active_singletons.push(node);
+            }
         }
 
         let num_active_clusters = self.active_singletons.len();
 
         // Fast exit: zero-prize pre-deactivation already satisfies target_active.
         if num_active_clusters <= target_active {
-            let candidate_nodes = match required_node {
-                Some(root) => vec![root],
+            match required_node {
+                Some(root) => {
+                    self.selected_nodes.push(root);
+                }
                 None => {
                     let mut need = target_active - num_active_clusters;
                     let mut v = num_nodes;
@@ -260,12 +437,18 @@ impl GrowthWorkspace {
                         }
                     }
                     self.active_singletons.sort_unstable();
-                    self.active_singletons.clone()
+                    self.selected_nodes
+                        .extend_from_slice(&self.active_singletons);
                 }
-            };
-            let forest = Forest::new_unchecked(Arc::clone(graph), candidate_nodes, Vec::new());
-            let objective = self.score_sparse(&forest)?;
-            return Ok(Solution::from_parts(forest, objective));
+            }
+            let objective = self.score_selected(edge_costs, prize_scale)?;
+            let num_components = self.selected_nodes.len();
+            return Ok(RawSelection {
+                nodes: &self.selected_nodes,
+                edges: &self.selected_edges,
+                num_components,
+                objective,
+            });
         }
 
         let use_lazy = policy::should_use_lazy_csr(num_nodes, num_edges, num_active_clusters);
@@ -273,6 +456,7 @@ impl GrowthWorkspace {
         let mut observer = NoopObserver;
         let mut engine = GrowthEngine {
             graph,
+            edge_costs,
             clusters: &mut self.clusters,
             edge_parts: &mut self.edge_parts,
             heap_arena: &mut self.heap_arena,
@@ -285,7 +469,7 @@ impl GrowthWorkspace {
         };
         let _ = engine.run(&self.active_singletons, target_active, use_lazy)?;
 
-        let candidate = extract_candidate_forest(
+        extract_candidate_into_scratch(
             graph,
             &self.clusters,
             &self.clusters_deactivation,
@@ -299,18 +483,44 @@ impl GrowthWorkspace {
             &mut self.candidate_edge_inactive_merge,
         );
 
-        let forest = match pruning {
-            Pruning::Strong => {
+        match pruning {
+            InternalPruning::Strong => {
                 let req_local = required_node.map(|node| {
-                    candidate
-                        .node_indices()
+                    self.candidate_nodes
                         .binary_search(&node)
                         .expect("required node must belong to candidate forest")
                 });
                 let prizes = &self.prizes;
-                strong_prune_validated(&candidate, req_local, |node| prizes.get_or_default(node))?
+                if prize_scale == 1.0 {
+                    strong_prune_into(
+                        graph,
+                        edge_costs,
+                        &self.candidate_nodes,
+                        &self.candidate_edges,
+                        req_local,
+                        |node| prizes.get_or_default(node),
+                        &mut self.prune_scratch,
+                        &mut self.selected_nodes,
+                        &mut self.selected_edges,
+                    )?;
+                } else {
+                    strong_prune_into(
+                        graph,
+                        edge_costs,
+                        &self.candidate_nodes,
+                        &self.candidate_edges,
+                        req_local,
+                        |node| {
+                            let scaled = prizes.get_or_default(node) * prize_scale;
+                            if scaled == 0.0 { 0.0 } else { scaled }
+                        },
+                        &mut self.prune_scratch,
+                        &mut self.selected_nodes,
+                        &mut self.selected_edges,
+                    )?;
+                }
             }
-            Pruning::Gw => {
+            InternalPruning::Gw => {
                 self.merged_necessary.clear();
                 self.merged_necessary
                     .resize(self.clusters.merged_len(), false);
@@ -320,21 +530,43 @@ impl GrowthWorkspace {
                     singletons: &mut self.necessary_singletons,
                     merged: &mut self.merged_necessary,
                 };
-                gw_prune_validated(
-                    &candidate,
+                gw_prune_into(
+                    graph,
+                    &self.candidate_nodes,
+                    &self.candidate_edges,
                     &self.candidate_edge_inactive_merge,
                     &self.inactive_merge_events,
                     &mut self.queue,
                     &mut necessary,
-                )
+                    &mut self.prune_scratch,
+                    &mut self.selected_nodes,
+                    &mut self.selected_edges,
+                );
             }
-        };
+            InternalPruning::None => {
+                self.selected_nodes.extend_from_slice(&self.candidate_nodes);
+                self.selected_edges.extend_from_slice(&self.candidate_edges);
+            }
+        }
 
-        let objective = self.score_sparse(&forest)?;
-        Ok(Solution::from_parts(forest, objective))
+        let objective = self.score_selected(edge_costs, prize_scale)?;
+        let num_components = self.selected_nodes.len() - self.selected_edges.len();
+        Ok(RawSelection {
+            nodes: &self.selected_nodes,
+            edges: &self.selected_edges,
+            num_components,
+            objective,
+        })
     }
 
-    fn score_sparse(&mut self, selection: &Forest) -> Result<f64, ScoreError> {
-        crate::score::score_sparse_validated(selection, &self.sparse_prizes, &mut self.node_marks)
+    fn score_selected(&mut self, edge_costs: &[f64], prize_scale: f64) -> Result<f64, ScoreError> {
+        crate::score::score_sparse_slices_with_costs(
+            &self.selected_nodes,
+            &self.selected_edges,
+            edge_costs,
+            &self.sparse_prizes,
+            prize_scale,
+            &mut self.node_marks,
+        )
     }
 }

@@ -43,32 +43,73 @@ pub fn score(selection: &Forest, problem: &Problem) -> Result<f64, ScoreError> {
         }
     }
 
-    finalize_objective(selection, total)
+    finalize_objective(
+        selection.edge_indices(),
+        selection.graph().edge_costs(),
+        total,
+    )
 }
 
 /// Scores an already-validated selection against sparse `(node, prize)` entries
 /// using a reusable generation-stamped mark set, avoiding full-graph clears.
+#[cfg(test)]
 pub(crate) fn score_sparse_validated(
     selection: &Forest,
     sparse_prizes: &[(usize, f64)],
     node_marks: &mut EpochSet,
 ) -> Result<f64, ScoreError> {
+    score_sparse_slices_with_costs(
+        selection.node_indices(),
+        selection.edge_indices(),
+        selection.graph().edge_costs(),
+        sparse_prizes,
+        1.0,
+        node_marks,
+    )
+}
+
+/// Scores already-validated selected node/edge slices against sparse
+/// `(node, prize)` entries (optionally scaled by `prize_scale`) and explicit
+/// `edge_costs` using a reusable generation-stamped mark set.
+pub(crate) fn score_sparse_slices_with_costs(
+    selected_nodes: &[usize],
+    selected_edges: &[usize],
+    edge_costs: &[f64],
+    sparse_prizes: &[(usize, f64)],
+    prize_scale: f64,
+    node_marks: &mut EpochSet,
+) -> Result<f64, ScoreError> {
     node_marks.reset();
-    for &node in selection.node_indices() {
+    for &node in selected_nodes {
         node_marks.mark(node);
     }
     let mut total = NonnegExactSum::new();
-    for &(node, prize) in sparse_prizes {
-        if !node_marks.contains(node) {
-            total.add(prize);
+    if prize_scale == 1.0 {
+        for &(node, prize) in sparse_prizes {
+            if !node_marks.contains(node) {
+                total.add(prize);
+            }
+        }
+    } else {
+        for &(node, prize) in sparse_prizes {
+            if !node_marks.contains(node) {
+                let scaled = prize * prize_scale;
+                if !scaled.is_finite() {
+                    return Err(ScoreError::ObjectiveOverflow);
+                }
+                total.add(scaled);
+            }
         }
     }
-    finalize_objective(selection, total)
+    finalize_objective(selected_edges, edge_costs, total)
 }
 
-fn finalize_objective(selection: &Forest, mut total: NonnegExactSum) -> Result<f64, ScoreError> {
-    let costs = selection.graph().edge_costs();
-    for &edge in selection.edge_indices() {
+fn finalize_objective(
+    selected_edges: &[usize],
+    costs: &[f64],
+    mut total: NonnegExactSum,
+) -> Result<f64, ScoreError> {
+    for &edge in selected_edges {
         total.add(costs[edge]);
     }
     total.finish().ok_or(ScoreError::ObjectiveOverflow)

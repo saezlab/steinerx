@@ -17,15 +17,23 @@ class Forest:
     __slots__ = (
         "_graph",
         "_core",
+        "_selected_edge_costs",
         "_node_indices_cache",
         "_edge_indices_cache",
         "_nodes_cache",
         "_edges_cache",
     )
 
-    def __init__(self, graph: Graph, core_forest: _core.Forest) -> None:
+    def __init__(
+        self,
+        graph: Graph,
+        core_forest: _core.Forest,
+        *,
+        _selected_edge_costs: Optional[Tuple[float, ...]] = None,
+    ) -> None:
         self._graph = graph
         self._core = core_forest
+        self._selected_edge_costs = _selected_edge_costs
         self._node_indices_cache: Optional[np.ndarray] = None
         self._edge_indices_cache: Optional[np.ndarray] = None
         self._nodes_cache: Optional[Tuple[Any, ...]] = None
@@ -85,10 +93,16 @@ class Forest:
         if self._edges_cache is None:
             graph = self._graph
             core_graph = graph._core
+            selected_costs = self._selected_edge_costs
             items: list[Tuple[Any, Any, float]] = []
-            for raw_idx in self.edge_indices:
-                u, v, cost = core_graph.edge_triple(int(raw_idx))
-                items.append((graph._node_label(u), graph._node_label(v), cost))
+            if selected_costs is None:
+                for raw_idx in self.edge_indices:
+                    u, v, cost = core_graph.edge_triple(int(raw_idx))
+                    items.append((graph._node_label(u), graph._node_label(v), cost))
+            else:
+                for raw_idx, cost in zip(self.edge_indices, selected_costs):
+                    u, v, _ = core_graph.edge_triple(int(raw_idx))
+                    items.append((graph._node_label(u), graph._node_label(v), cost))
             self._edges_cache = tuple(items)
         return self._edges_cache
 
@@ -146,11 +160,18 @@ class Forest:
 class Solution:
     """Result returned by high-level prize-collecting Steiner solvers."""
 
-    __slots__ = ("_graph", "_core", "_forest")
+    __slots__ = ("_graph", "_core", "_selected_edge_costs", "_forest")
 
-    def __init__(self, graph: Graph, core_solution: _core.Solution) -> None:
+    def __init__(
+        self,
+        graph: Graph,
+        core_solution: _core.Solution,
+        *,
+        _selected_edge_costs: Optional[Tuple[float, ...]] = None,
+    ) -> None:
         self._graph = graph
         self._core = core_solution
+        self._selected_edge_costs = _selected_edge_costs
         self._forest: Optional[Forest] = None
 
     @property
@@ -160,7 +181,11 @@ class Solution:
     @property
     def forest(self) -> Forest:
         if self._forest is None:
-            self._forest = Forest(self._graph, self._core.forest)
+            self._forest = Forest(
+                self._graph,
+                self._core.forest,
+                _selected_edge_costs=self._selected_edge_costs,
+            )
         return self._forest
 
     @property
@@ -247,6 +272,56 @@ class BatchSummary:
         if self._edge_counts is None:
             self._edge_counts = self._core.edge_counts
         return self._edge_counts
+
+    @property
+    def component_counts(self) -> np.ndarray:
+        """Read-only ``int64`` array of per-query component counts."""
+        if self._component_counts is None:
+            self._component_counts = self._core.component_counts
+        return self._component_counts
+
+
+class BatchMasks:
+    """Dense binary indicator masks returned when ``return_masks=True``."""
+
+    __slots__ = (
+        "_core",
+        "_node_mask",
+        "_edge_mask",
+        "_objectives",
+        "_component_counts",
+    )
+
+    def __init__(self, core_masks: _core.BatchMasks) -> None:
+        self._core = core_masks
+        self._node_mask: Optional[np.ndarray] = None
+        self._edge_mask: Optional[np.ndarray] = None
+        self._objectives: Optional[np.ndarray] = None
+        self._component_counts: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self._core)
+
+    @property
+    def node_mask(self) -> np.ndarray:
+        """Read-only ``uint8`` array of shape ``(num_queries, num_nodes)``."""
+        if self._node_mask is None:
+            self._node_mask = self._core.node_mask
+        return self._node_mask
+
+    @property
+    def edge_mask(self) -> np.ndarray:
+        """Read-only ``uint8`` array of shape ``(num_queries, num_edges)``."""
+        if self._edge_mask is None:
+            self._edge_mask = self._core.edge_mask
+        return self._edge_mask
+
+    @property
+    def objectives(self) -> np.ndarray:
+        """Read-only ``float64`` array of per-query objectives."""
+        if self._objectives is None:
+            self._objectives = self._core.objectives
+        return self._objectives
 
     @property
     def component_counts(self) -> np.ndarray:

@@ -1,9 +1,29 @@
 use std::{cmp::Ordering, fmt, sync::Arc};
 
 use super::{Forest, exact_payoff::ExactPayoff};
-use crate::{GrowthResult, Problem, growth::InactiveMergeEvent};
+use crate::{Graph, GrowthResult, Problem, growth::InactiveMergeEvent};
 
 const NONE: usize = usize::MAX;
+
+/// Reusable scratch buffers for allocation-free strong and GW pruning inside
+/// [`crate::growth::GrowthWorkspace`].
+#[derive(Debug, Default)]
+pub(crate) struct PruneScratch {
+    dense_to_local: Vec<usize>,
+    offsets: Vec<usize>,
+    next: Vec<usize>,
+    local_edges: Vec<(usize, usize)>,
+    adj_strong: Vec<(usize, usize)>,
+    adj_gw: Vec<usize>,
+    payoffs: Vec<ExactPayoff>,
+    visited: Vec<bool>,
+    parent_edge: Vec<Option<(usize, usize)>>,
+    branch_profitable: Vec<bool>,
+    kept_nodes_mask: Vec<bool>,
+    kept_edges_mask: Vec<bool>,
+    order: Vec<usize>,
+    node_deleted: Vec<bool>,
+}
 
 /// Finds the best nonempty subtree of each component in the candidate forest.
 ///
@@ -33,33 +53,92 @@ pub fn strong_prune(candidate: &Forest, problem: &Problem) -> Result<Forest, Pru
     };
 
     let prizes = problem.prizes();
-    strong_prune_validated(candidate, required, |node| prizes[node])
+    let mut scratch = PruneScratch::default();
+    let mut out_nodes = Vec::new();
+    let mut out_edges = Vec::new();
+    strong_prune_into(
+        candidate.graph(),
+        candidate.graph().edge_costs(),
+        candidate.node_indices(),
+        candidate.edge_indices(),
+        required,
+        |node| prizes[node],
+        &mut scratch,
+        &mut out_nodes,
+        &mut out_edges,
+    )?;
+    Ok(Forest::new_unchecked(
+        Arc::clone(candidate.graph_arc()),
+        out_nodes,
+        out_edges,
+    ))
 }
 
 /// Shared exact optimal subtree DP for both stateless `strong_prune` and the
-/// reusable sparse `Solver` workspace.
-pub(crate) fn strong_prune_validated<F>(
-    candidate: &Forest,
+/// reusable sparse `Solver` workspace, writing directly into reusable buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn strong_prune_into<F>(
+    graph: &Graph,
+    costs: &[f64],
+    candidate_nodes: &[usize],
+    candidate_edges: &[usize],
     required: Option<usize>,
     mut prize_of: F,
-) -> Result<Forest, PruneError>
+    scratch: &mut PruneScratch,
+    out_nodes: &mut Vec<usize>,
+    out_edges: &mut Vec<usize>,
+) -> Result<(), PruneError>
 where
     F: FnMut(usize) -> f64,
 {
-    let (offsets, adjacency) = candidate_adjacency(candidate);
-    let num_nodes = candidate.node_indices.len();
-    let mut payoffs: Vec<_> = candidate
-        .node_indices
-        .iter()
-        .map(|&node| ExactPayoff::from_nonneg_f64(prize_of(node)))
-        .collect();
-    let mut visited = vec![false; num_nodes];
-    let mut parent_edge = vec![None; num_nodes];
-    let mut branch_profitable = vec![false; num_nodes];
-    let mut kept_nodes = vec![false; num_nodes];
-    let mut kept_edges = vec![false; candidate.edge_indices.len()];
-    let mut order = Vec::new();
-    let costs = candidate.graph.edge_costs();
+    let num_nodes = candidate_nodes.len();
+    let num_edges = candidate_edges.len();
+
+    let node_to_local = NodeToLocal::prepare(
+        graph.num_nodes(),
+        candidate_nodes,
+        &mut scratch.dense_to_local,
+    );
+    build_candidate_csr_into(
+        graph.endpoints(),
+        candidate_nodes.len(),
+        candidate_edges,
+        &node_to_local,
+        (0, 0),
+        |neighbor, edge| (neighbor, edge),
+        &mut scratch.offsets,
+        &mut scratch.next,
+        &mut scratch.local_edges,
+        &mut scratch.adj_strong,
+    );
+
+    scratch.payoffs.clear();
+    scratch.payoffs.reserve(num_nodes);
+    for &node in candidate_nodes {
+        scratch
+            .payoffs
+            .push(ExactPayoff::from_nonneg_f64(prize_of(node)));
+    }
+    scratch.visited.clear();
+    scratch.visited.resize(num_nodes, false);
+    scratch.parent_edge.clear();
+    scratch.parent_edge.resize(num_nodes, None);
+    scratch.branch_profitable.clear();
+    scratch.branch_profitable.resize(num_nodes, false);
+    scratch.kept_nodes_mask.clear();
+    scratch.kept_nodes_mask.resize(num_nodes, false);
+    scratch.kept_edges_mask.clear();
+    scratch.kept_edges_mask.resize(num_edges, false);
+
+    let offsets = &scratch.offsets;
+    let adjacency = &scratch.adj_strong;
+    let payoffs = &mut scratch.payoffs;
+    let visited = &mut scratch.visited;
+    let parent_edge = &mut scratch.parent_edge;
+    let branch_profitable = &mut scratch.branch_profitable;
+    let kept_nodes = &mut scratch.kept_nodes_mask;
+    let kept_edges = &mut scratch.kept_edges_mask;
+    let order = &mut scratch.order;
 
     // Visit the required vertex's component first so its traversal starts there.
     for root in required.into_iter().chain(0..num_nodes) {
@@ -104,18 +183,21 @@ where
             if let Some((parent, edge)) = parent_edge[node] {
                 let payoff =
                     std::mem::replace(&mut payoffs[node], ExactPayoff::from_nonneg_f64(0.0));
-                if let Some(gain) = payoff.into_positive_gain(costs[candidate.edge_indices[edge]]) {
+                if let Some(gain) = payoff.into_positive_gain(costs[candidate_edges[edge]]) {
                     branch_profitable[node] = true;
+                    if is_rooted && parent == root {
+                        continue;
+                    }
                     payoffs[parent]
                         .add_assign(gain)
-                        .map_err(|()| PruneError::PayoffOverflow(candidate.node_indices[parent]))?;
+                        .map_err(|()| PruneError::PayoffOverflow(candidate_nodes[parent]))?;
                 }
             }
         }
 
         let start = if is_rooted { root } else { best };
         kept_nodes[start] = true;
-        for &node in &order {
+        for &node in order.iter() {
             let Some((parent, edge)) = parent_edge[node] else {
                 continue;
             };
@@ -126,21 +208,19 @@ where
         }
     }
 
-    Ok(Forest {
-        graph: Arc::clone(&candidate.graph),
-        node_indices: candidate
-            .node_indices
-            .iter()
-            .zip(kept_nodes)
-            .filter_map(|(&node, keep)| keep.then_some(node))
-            .collect(),
-        edge_indices: candidate
-            .edge_indices
-            .iter()
-            .zip(kept_edges)
-            .filter_map(|(&edge, keep)| keep.then_some(edge))
-            .collect(),
-    })
+    out_nodes.clear();
+    for (&node, &keep) in candidate_nodes.iter().zip(kept_nodes.iter()) {
+        if keep {
+            out_nodes.push(node);
+        }
+    }
+    out_edges.clear();
+    for (&edge, &keep) in candidate_edges.iter().zip(kept_edges.iter()) {
+        if keep {
+            out_edges.push(edge);
+        }
+    }
+    Ok(())
 }
 
 /// Abstraction over cluster necessity tracking for Goemans-Williamson reverse-delete pruning.
@@ -183,34 +263,75 @@ pub fn gw_prune(growth: &GrowthResult) -> Result<Forest, PruneError> {
         necessary: vec![false; growth.merged_into.len()],
     };
     let mut queue = Vec::new();
-    Ok(gw_prune_validated(
-        growth.candidate(),
+    let mut scratch = PruneScratch::default();
+    let mut out_nodes = Vec::new();
+    let mut out_edges = Vec::new();
+    let candidate = growth.candidate();
+    gw_prune_into(
+        candidate.graph(),
+        candidate.node_indices(),
+        candidate.edge_indices(),
         &growth.candidate_edge_inactive_merge,
         &growth.inactive_merge_events,
         &mut queue,
         &mut necessary,
+        &mut scratch,
+        &mut out_nodes,
+        &mut out_edges,
+    );
+    Ok(Forest::new_unchecked(
+        Arc::clone(candidate.graph_arc()),
+        out_nodes,
+        out_edges,
     ))
 }
 
 /// Shared Goemans-Williamson reverse-delete pruning loop used by both stateless
-/// [`gw_prune`] and the reusable sparse [`crate::Solver`] workspace.
-pub(crate) fn gw_prune_validated<N: NecessaryClusters>(
-    candidate: &Forest,
+/// [`gw_prune`] and the reusable sparse [`crate::Solver`] workspace, writing
+/// directly into reusable buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gw_prune_into<N: NecessaryClusters>(
+    graph: &Graph,
+    candidate_nodes: &[usize],
+    candidate_edges: &[usize],
     candidate_edge_inactive_merge: &[usize],
     inactive_merge_events: &[InactiveMergeEvent],
     queue: &mut Vec<usize>,
     necessary: &mut N,
-) -> Forest {
-    let endpoints = candidate.graph().endpoints();
-    let cand_nodes = candidate.node_indices().len();
+    scratch: &mut PruneScratch,
+    out_nodes: &mut Vec<usize>,
+    out_edges: &mut Vec<usize>,
+) {
+    let endpoints = graph.endpoints();
+    let cand_nodes = candidate_nodes.len();
 
-    let node_to_local = NodeToLocal::new(candidate);
-    let (offsets, neighbors) = candidate_node_adjacency(candidate, &node_to_local);
-    let mut node_deleted = vec![false; cand_nodes];
-    let mut kept_edges = Vec::with_capacity(candidate.edge_indices().len());
+    let node_to_local = NodeToLocal::prepare(
+        graph.num_nodes(),
+        candidate_nodes,
+        &mut scratch.dense_to_local,
+    );
+    build_candidate_csr_into(
+        endpoints,
+        cand_nodes,
+        candidate_edges,
+        &node_to_local,
+        0,
+        |neighbor, _| neighbor,
+        &mut scratch.offsets,
+        &mut scratch.next,
+        &mut scratch.local_edges,
+        &mut scratch.adj_gw,
+    );
 
-    for (&edge_index, &merge_event_idx) in candidate
-        .edge_indices()
+    scratch.node_deleted.clear();
+    scratch.node_deleted.resize(cand_nodes, false);
+    out_edges.clear();
+
+    let offsets = &scratch.offsets;
+    let neighbors = &scratch.adj_gw;
+    let node_deleted = &mut scratch.node_deleted;
+
+    for (&edge_index, &merge_event_idx) in candidate_edges
         .iter()
         .zip(candidate_edge_inactive_merge)
         .rev()
@@ -225,18 +346,18 @@ pub(crate) fn gw_prune_validated<N: NecessaryClusters>(
         if merge_event_idx == NONE {
             necessary.mark_path_necessary(u);
             necessary.mark_path_necessary(v);
-            kept_edges.push(edge_index);
+            out_edges.push(edge_index);
         } else {
             let merge_event = &inactive_merge_events[merge_event_idx];
             if necessary.is_necessary(merge_event.inactive_cluster_index) {
-                kept_edges.push(edge_index);
+                out_edges.push(edge_index);
                 necessary.mark_path_necessary(merge_event.inactive_cluster_node);
                 necessary.mark_path_necessary(merge_event.active_cluster_node);
             } else {
                 mark_nodes_as_deleted(
-                    &offsets,
-                    &neighbors,
-                    &mut node_deleted,
+                    offsets,
+                    neighbors,
+                    node_deleted,
                     queue,
                     node_to_local.map(merge_event.inactive_cluster_node),
                     node_to_local.map(merge_event.active_cluster_node),
@@ -245,15 +366,13 @@ pub(crate) fn gw_prune_validated<N: NecessaryClusters>(
         }
     }
 
-    kept_edges.reverse();
-    let kept_nodes = candidate
-        .node_indices()
-        .iter()
-        .zip(node_deleted)
-        .filter_map(|(&node, deleted)| (!deleted).then_some(node))
-        .collect();
-
-    Forest::new_unchecked(Arc::clone(candidate.graph_arc()), kept_nodes, kept_edges)
+    out_edges.reverse();
+    out_nodes.clear();
+    for (&node, &deleted) in candidate_nodes.iter().zip(node_deleted.iter()) {
+        if !deleted {
+            out_nodes.push(node);
+        }
+    }
 }
 
 fn mark_nodes_as_deleted(
@@ -285,23 +404,28 @@ fn mark_nodes_as_deleted(
 enum NodeToLocal<'a> {
     Identity,
     BinarySearch(&'a [usize]),
-    Dense(Vec<usize>),
+    Dense(&'a [usize]),
 }
 
 impl<'a> NodeToLocal<'a> {
-    fn new(candidate: &'a Forest) -> Self {
-        let num_nodes = candidate.graph.num_nodes();
-        let cand_nodes = candidate.node_indices.len();
+    fn prepare(
+        num_nodes: usize,
+        candidate_nodes: &'a [usize],
+        dense_scratch: &'a mut Vec<usize>,
+    ) -> Self {
+        let cand_nodes = candidate_nodes.len();
         if cand_nodes == num_nodes {
             Self::Identity
         } else if cand_nodes <= 512 || cand_nodes.saturating_mul(16) < num_nodes {
-            Self::BinarySearch(&candidate.node_indices)
+            Self::BinarySearch(candidate_nodes)
         } else {
-            let mut to_local = vec![0usize; num_nodes];
-            for (local, &node) in candidate.node_indices.iter().enumerate() {
-                to_local[node] = local;
+            if dense_scratch.len() < num_nodes {
+                dense_scratch.resize(num_nodes, 0);
             }
-            Self::Dense(to_local)
+            for (local, &node) in candidate_nodes.iter().enumerate() {
+                dense_scratch[node] = local;
+            }
+            Self::Dense(dense_scratch.as_slice())
         }
     }
 
@@ -317,22 +441,26 @@ impl<'a> NodeToLocal<'a> {
     }
 }
 
-/// Shared flat CSR adjacency builder over local candidate indices `0..cand_nodes`.
-///
-/// Preserves distinct neighbor payload widths (`usize` for GW pruning,
-/// `(usize, usize)` for strong pruning) while sharing the degree-counting and
-/// scatter passes.
-fn build_candidate_csr<T: Copy>(
-    candidate: &Forest,
+/// Shared flat CSR adjacency builder over local candidate indices `0..cand_nodes`
+/// writing into reusable scratch vectors.
+#[allow(clippy::too_many_arguments)]
+fn build_candidate_csr_into<T: Copy>(
+    endpoints: &[[usize; 2]],
+    cand_nodes: usize,
+    candidate_edges: &[usize],
     node_to_local: &NodeToLocal<'_>,
     default_entry: T,
     mut make_entry: impl FnMut(usize, usize) -> T,
-) -> (Vec<usize>, Vec<T>) {
-    let cand_nodes = candidate.node_indices.len();
-    let endpoints = candidate.graph.endpoints();
-    let mut offsets = vec![0; cand_nodes + 1];
-    let mut local_edges = Vec::with_capacity(candidate.edge_indices.len());
-    for &edge in &candidate.edge_indices {
+    offsets: &mut Vec<usize>,
+    next: &mut Vec<usize>,
+    local_edges: &mut Vec<(usize, usize)>,
+    neighbors: &mut Vec<T>,
+) {
+    offsets.clear();
+    offsets.resize(cand_nodes + 1, 0);
+    local_edges.clear();
+    local_edges.reserve(candidate_edges.len());
+    for &edge in candidate_edges {
         let [u, v] = endpoints[edge];
         let (u, v) = (node_to_local.map(u), node_to_local.map(v));
         offsets[u + 1] += 1;
@@ -342,31 +470,16 @@ fn build_candidate_csr<T: Copy>(
     for node in 1..offsets.len() {
         offsets[node] += offsets[node - 1];
     }
-    let mut neighbors = vec![default_entry; 2 * local_edges.len()];
-    let mut next = offsets[..cand_nodes].to_vec();
-    for (edge_pos, (u, v)) in local_edges.into_iter().enumerate() {
+    neighbors.clear();
+    neighbors.resize(2 * local_edges.len(), default_entry);
+    next.clear();
+    next.extend_from_slice(&offsets[..cand_nodes]);
+    for (edge_pos, &(u, v)) in local_edges.iter().enumerate() {
         neighbors[next[u]] = make_entry(v, edge_pos);
         neighbors[next[v]] = make_entry(u, edge_pos);
         next[u] += 1;
         next[v] += 1;
     }
-    (offsets, neighbors)
-}
-
-/// Build flat CSR adjacency over local candidate indices for the candidate edges.
-fn candidate_node_adjacency(
-    candidate: &Forest,
-    node_to_local: &NodeToLocal<'_>,
-) -> (Vec<usize>, Vec<usize>) {
-    build_candidate_csr(candidate, node_to_local, 0, |neighbor, _| neighbor)
-}
-
-/// Build flat adjacency over just the candidate vertices and edges.
-fn candidate_adjacency(candidate: &Forest) -> (Vec<usize>, Vec<(usize, usize)>) {
-    let node_to_local = NodeToLocal::new(candidate);
-    build_candidate_csr(candidate, &node_to_local, (0, 0), |neighbor, edge| {
-        (neighbor, edge)
-    })
 }
 
 /// Invalid input or a payoff outside the finite floating-point range during pruning.
@@ -542,8 +655,13 @@ mod tests {
             Arc::new(Graph::new(4, vec![[0, 1], [1, 2], [2, 3]], vec![2.0, 2.0, 5.0]).unwrap());
         let full_cand =
             Forest::new(Arc::clone(&full_graph), vec![0, 1, 2, 3], vec![0, 1, 2]).unwrap();
+        let mut dense_scratch = Vec::new();
         assert!(matches!(
-            NodeToLocal::new(&full_cand),
+            NodeToLocal::prepare(
+                full_graph.num_nodes(),
+                full_cand.node_indices(),
+                &mut dense_scratch,
+            ),
             NodeToLocal::Identity
         ));
         let full_problem = Problem::tree(full_graph, vec![4.0, 4.0, 4.0, 1.0], None).unwrap();
@@ -565,7 +683,11 @@ mod tests {
         let sparse_cand =
             Forest::new(Arc::clone(&sparse_graph), sparse_nodes, vec![0, 1, 2, 3]).unwrap();
         assert!(matches!(
-            NodeToLocal::new(&sparse_cand),
+            NodeToLocal::prepare(
+                sparse_graph.num_nodes(),
+                sparse_cand.node_indices(),
+                &mut dense_scratch,
+            ),
             NodeToLocal::BinarySearch(_)
         ));
         let mut sparse_prizes = vec![0.0; 10_000];
@@ -599,7 +721,11 @@ mod tests {
         let dense_cand =
             Forest::new(Arc::clone(&dense_graph), cand_nodes, (0..599).collect()).unwrap();
         assert!(matches!(
-            NodeToLocal::new(&dense_cand),
+            NodeToLocal::prepare(
+                dense_graph.num_nodes(),
+                dense_cand.node_indices(),
+                &mut dense_scratch,
+            ),
             NodeToLocal::Dense(_)
         ));
         let mut dense_prizes = vec![0.0; num_nodes];
@@ -878,6 +1004,19 @@ mod tests {
                 strong_score <= gw_score + tol,
                 "trial {trial}: strong score {strong_score} > gw score {gw_score} (+ tol {tol})"
             );
+        }
+    }
+
+    #[test]
+    fn rooted_strong_pruning_skips_overflowing_root_payoff_accumulation() {
+        let g = Arc::new(Graph::new(3, vec![[0, 1], [0, 2]], vec![0.0, 0.0]).unwrap());
+        let mut solver = crate::Solver::new(g);
+        for mode in [crate::Pruning::Gw, crate::Pruning::Strong] {
+            let sol = solver
+                .prize_collecting_tree(&[f64::MAX; 3], Some(0), mode)
+                .unwrap();
+            assert_eq!(sol.objective(), 0.0);
+            assert_eq!(sol.node_indices(), &[0, 1, 2]);
         }
     }
 }

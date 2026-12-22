@@ -209,15 +209,17 @@ impl CoreSolver {
         }
     }
 
-    #[pyo3(signature = (prizes, required_node=None, pruning="strong"))]
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong", edge_costs=None))]
     fn prize_collecting_tree(
         &self,
         py: Python<'_>,
         prizes: PyReadonlyArray1<'_, f64>,
         required_node: Option<usize>,
         pruning: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreSolution> {
         let pruning = parse_pruning(pruning)?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let constraint_ok = self.num_nodes > 0 && required_node.is_none_or(|r| r < self.num_nodes);
         let extracted = if constraint_ok {
             extract_dense_or_sparse_prizes(prizes, self.num_nodes)?
@@ -229,46 +231,64 @@ impl CoreSolver {
             &self.inner,
             "solver",
             move |guard| match extracted {
-                ExtractedPrizes::Sparse(entries) => {
-                    guard.prize_collecting_tree_sparse(&entries, required_node, pruning)
-                }
-                ExtractedPrizes::Dense(dense) => {
-                    guard.prize_collecting_tree(&dense, required_node, pruning)
-                }
+                ExtractedPrizes::Sparse(entries) => guard
+                    .prize_collecting_tree_sparse_with_edge_costs(
+                        &entries,
+                        costs_vec.as_deref(),
+                        required_node,
+                        pruning,
+                    ),
+                ExtractedPrizes::Dense(dense) => guard.prize_collecting_tree_with_edge_costs(
+                    &dense,
+                    costs_vec.as_deref(),
+                    required_node,
+                    pruning,
+                ),
             },
             map_solve_err,
         )?;
         Ok(CoreSolution::from_solution(solution))
     }
 
-    #[pyo3(signature = (prizes, required_node=None, pruning="strong"))]
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong", edge_costs=None))]
     fn prize_collecting_tree_sparse(
         &self,
         py: Python<'_>,
         prizes: Vec<(usize, f64)>,
         required_node: Option<usize>,
         pruning: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreSolution> {
         let pruning = parse_pruning(pruning)?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let solution = with_locked_gil_released(
             py,
             &self.inner,
             "solver",
-            move |guard| guard.prize_collecting_tree_sparse(&prizes, required_node, pruning),
+            move |guard| {
+                guard.prize_collecting_tree_sparse_with_edge_costs(
+                    &prizes,
+                    costs_vec.as_deref(),
+                    required_node,
+                    pruning,
+                )
+            },
             map_solve_err,
         )?;
         Ok(CoreSolution::from_solution(solution))
     }
 
-    #[pyo3(signature = (prizes, num_trees, pruning="strong"))]
+    #[pyo3(signature = (prizes, num_trees, pruning="strong", edge_costs=None))]
     fn prize_collecting_forest(
         &self,
         py: Python<'_>,
         prizes: PyReadonlyArray1<'_, f64>,
         num_trees: usize,
         pruning: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreSolution> {
         let pruning = parse_pruning(pruning)?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let constraint_ok = self.num_nodes > 0 && num_trees >= 1 && num_trees <= self.num_nodes;
         let extracted = if constraint_ok {
             extract_dense_or_sparse_prizes(prizes, self.num_nodes)?
@@ -280,67 +300,95 @@ impl CoreSolver {
             &self.inner,
             "solver",
             move |guard| match extracted {
-                ExtractedPrizes::Sparse(entries) => {
-                    guard.prize_collecting_forest_sparse(&entries, num_trees, pruning)
-                }
-                ExtractedPrizes::Dense(dense) => {
-                    guard.prize_collecting_forest(&dense, num_trees, pruning)
-                }
+                ExtractedPrizes::Sparse(entries) => guard
+                    .prize_collecting_forest_sparse_with_edge_costs(
+                        &entries,
+                        costs_vec.as_deref(),
+                        num_trees,
+                        pruning,
+                    ),
+                ExtractedPrizes::Dense(dense) => guard.prize_collecting_forest_with_edge_costs(
+                    &dense,
+                    costs_vec.as_deref(),
+                    num_trees,
+                    pruning,
+                ),
             },
             map_solve_err,
         )?;
         Ok(CoreSolution::from_solution(solution))
     }
 
-    #[pyo3(signature = (prizes, num_trees, pruning="strong"))]
+    #[pyo3(signature = (prizes, num_trees, pruning="strong", edge_costs=None))]
     fn prize_collecting_forest_sparse(
         &self,
         py: Python<'_>,
         prizes: Vec<(usize, f64)>,
         num_trees: usize,
         pruning: &str,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreSolution> {
         let pruning = parse_pruning(pruning)?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let solution = with_locked_gil_released(
             py,
             &self.inner,
             "solver",
-            move |guard| guard.prize_collecting_forest_sparse(&prizes, num_trees, pruning),
+            move |guard| {
+                guard.prize_collecting_forest_sparse_with_edge_costs(
+                    &prizes,
+                    costs_vec.as_deref(),
+                    num_trees,
+                    pruning,
+                )
+            },
             map_solve_err,
         )?;
         Ok(CoreSolution::from_solution(solution))
     }
 
+    #[pyo3(signature = (terminals, edge_costs=None))]
     fn steiner_tree(
         &self,
         py: Python<'_>,
         terminals: PyReadonlyArray1<'_, i64>,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<CoreSolution> {
         let terms = copy_usize_vec(terminals, "terminals")?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let solution = with_locked_gil_released(
             py,
             &self.inner,
             "solver",
-            move |guard| guard.steiner_tree(&terms),
+            move |guard| guard.steiner_tree_with_edge_costs(&terms, costs_vec.as_deref()),
             map_steiner_tree_err,
         )?;
         Ok(CoreSolution::from_solution(solution))
     }
 
-    #[pyo3(signature = (sources, targets=None, cutoff=None))]
+    #[pyo3(signature = (sources, targets=None, cutoff=None, edge_costs=None))]
     fn multi_source_distances<'py>(
         &self,
         py: Python<'py>,
         sources: PyReadonlyArray1<'_, i64>,
         targets: Option<PyReadonlyArray1<'_, i64>>,
         cutoff: Option<f64>,
+        edge_costs: Option<PyReadonlyArray1<'_, f64>>,
     ) -> PyResult<DistanceArrays<'py>> {
         let (src, tgts) = extract_distance_inputs(sources, targets)?;
+        let costs_vec = edge_costs.map(copy_f64_vec);
         let result = with_locked_gil_released(
             py,
             &self.inner,
             "solver",
-            move |guard| guard.multi_source_distances(&src, tgts.as_deref(), cutoff),
+            move |guard| {
+                guard.multi_source_distances_with_edge_costs(
+                    &src,
+                    tgts.as_deref(),
+                    cutoff,
+                    costs_vec.as_deref(),
+                )
+            },
             map_shortest_path_err,
         )?;
         distance_arrays(py, &result)

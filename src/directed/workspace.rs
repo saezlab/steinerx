@@ -46,6 +46,7 @@ pub(crate) struct DirectedWorkspace {
     pub(crate) sp_dist: EpochArray<(f64, f64)>,
     pub(crate) prize_table: EpochArray<f64>,
     pub(crate) score_marks: EpochSet,
+    pub(crate) canonical_costs: Vec<f64>,
     pub(crate) dijkstra: DijkstraWorkspace,
 }
 
@@ -97,6 +98,7 @@ impl DirectedWorkspace {
             sp_dist: EpochArray::new(num_nodes),
             prize_table: EpochArray::new(num_nodes),
             score_marks: EpochSet::new(num_nodes),
+            canonical_costs: Vec::new(),
             dijkstra,
         })
     }

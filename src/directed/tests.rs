@@ -2549,3 +2549,419 @@ fn extractor_best_dominates_reverse_sph_and_edmonds_on_same_dual() {
         assert_eq!(o_best, o_rev.min(o_edm));
     }
 }
+
+#[test]
+fn directed_edge_cost_overrides_and_masks_match_fresh_digraph_bit_for_bit() {
+    use crate::{DirectedBatchError, EdgeCosts};
+
+    let n = 8usize;
+    let endpoints = vec![
+        [0, 1],
+        [0, 2],
+        [1, 3],
+        [2, 3],
+        [2, 4],
+        [3, 4],
+        [3, 5],
+        [4, 5],
+        [5, 6],
+        [4, 6],
+        [6, 7],
+        [5, 7],
+    ];
+    let m = endpoints.len();
+    let default_costs = vec![10.0; m];
+    let alt_costs = vec![1.0, 2.5, 0.5, 1.5, 0.5, 3.0, 1.0, 0.75, 2.0, 0.5, 0.5, 2.5];
+    let mut neg_zero_costs = alt_costs.clone();
+    neg_zero_costs[0] = -0.0;
+    neg_zero_costs[4] = -0.0;
+    let mut pos_zero_costs = alt_costs.clone();
+    pos_zero_costs[0] = 0.0;
+    pos_zero_costs[4] = 0.0;
+
+    let base_g = Arc::new(DiGraph::new(n, endpoints.clone(), default_costs).unwrap());
+    let alt_g = Arc::new(DiGraph::new(n, endpoints.clone(), alt_costs.clone()).unwrap());
+    let zero_g = Arc::new(DiGraph::new(n, endpoints, pos_zero_costs).unwrap());
+
+    let prizes = vec![0.0, 0.0, 1.0, 4.0, 3.0, 0.0, 5.0, 4.0];
+
+    for extractor in [
+        Extractor::ReverseSph,
+        Extractor::Edmonds,
+        Extractor::ShortestPath,
+        Extractor::Best,
+    ] {
+        let mut base_solver = DiSolver::new(Arc::clone(&base_g)).with_extractor(extractor);
+        let mut alt_solver = DiSolver::new(Arc::clone(&alt_g)).with_extractor(extractor);
+        let mut zero_solver = DiSolver::new(Arc::clone(&zero_g)).with_extractor(extractor);
+
+        for (override_costs, ref_solver) in [
+            (alt_costs.as_slice(), &mut alt_solver),
+            (neg_zero_costs.as_slice(), &mut zero_solver),
+        ] {
+            for orientation in [Orientation::Out, Orientation::In] {
+                let root_specs = match orientation {
+                    Orientation::Out => vec![
+                        RootSpec::Fixed(0),
+                        RootSpec::Candidates(vec![0, 2]),
+                        RootSpec::Any,
+                    ],
+                    Orientation::In => vec![
+                        RootSpec::Fixed(7),
+                        RootSpec::Candidates(vec![6, 7]),
+                        RootSpec::Any,
+                    ],
+                };
+                for root_spec in root_specs {
+                    let got = base_solver
+                        .prize_collecting_arborescence_with_edge_costs(
+                            &prizes,
+                            Some(override_costs),
+                            &[],
+                            root_spec.clone(),
+                            orientation,
+                        )
+                        .unwrap();
+                    let exp = ref_solver
+                        .prize_collecting_arborescence(&prizes, &[], root_spec.clone(), orientation)
+                        .unwrap();
+                    assert_eq!(got.root(), exp.root());
+                    assert_eq!(got.node_indices(), exp.node_indices());
+                    assert_eq!(got.edge_indices(), exp.edge_indices());
+                    assert_eq!(got.objective().to_bits(), exp.objective().to_bits());
+                    assert_eq!(got.dual_bound(), exp.dual_bound());
+                }
+
+                // Exact |T| <= 2 and heuristic |T| = 3 steiner_arborescence.
+                let (r, t_small, t_many) = match orientation {
+                    Orientation::Out => (RootSpec::Fixed(0), vec![5, 7], vec![3, 5, 7]),
+                    Orientation::In => (RootSpec::Fixed(7), vec![0, 2], vec![0, 2, 3]),
+                };
+                for terms in [&t_small, &t_many] {
+                    let got_st = base_solver
+                        .steiner_arborescence_with_edge_costs(
+                            terms,
+                            Some(override_costs),
+                            r.clone(),
+                            orientation,
+                        )
+                        .unwrap();
+                    let exp_st = ref_solver
+                        .steiner_arborescence(terms, r.clone(), orientation)
+                        .unwrap();
+                    assert_eq!(got_st.node_indices(), exp_st.node_indices());
+                    assert_eq!(got_st.edge_indices(), exp_st.edge_indices());
+                    assert_eq!(got_st.objective().to_bits(), exp_st.objective().to_bits());
+                    assert_eq!(got_st.dual_bound(), exp_st.dual_bound());
+                }
+            }
+        }
+    }
+
+    // Directed multi_source_distances override parity.
+    let mut ds_base = DiSolver::new(Arc::clone(&base_g));
+    let mut ds_alt = DiSolver::new(Arc::clone(&alt_g));
+    assert_eq!(
+        ds_base
+            .multi_source_distances_with_edge_costs(
+                &[0],
+                None,
+                None,
+                Orientation::Out,
+                Some(&alt_costs)
+            )
+            .unwrap(),
+        ds_alt
+            .multi_source_distances(&[0], None, None, Orientation::Out)
+            .unwrap()
+    );
+
+    // DiBatchSolver shared & per-query edge costs + DirectedBatchMasks parity across workers.
+    let num_queries = 6usize;
+    let mut dense_prizes = Vec::with_capacity(num_queries * n);
+    let mut per_query_costs = Vec::with_capacity(num_queries * m);
+    for q in 0..num_queries {
+        for v in 0..n {
+            dense_prizes.push(if (v + q) % 2 == 0 {
+                0.0
+            } else {
+                3.0 + v as f64
+            });
+        }
+        for &c in &alt_costs {
+            per_query_costs.push(c * (1.0 + 0.1 * q as f64));
+        }
+    }
+
+    for workers in [1, 2, 4] {
+        let mut dbs = DiBatchSolver::new(Arc::clone(&base_g), workers).unwrap();
+        let sols = dbs
+            .prize_collecting_arborescences_dense_with_edge_costs(
+                &dense_prizes,
+                num_queries,
+                EdgeCosts::PerQuery(&per_query_costs),
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        let masks = dbs
+            .prize_collecting_arborescences_dense_masks(
+                &dense_prizes,
+                num_queries,
+                EdgeCosts::PerQuery(&per_query_costs),
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        assert_eq!(masks.len(), num_queries);
+        assert_eq!(masks.num_nodes(), n);
+        assert_eq!(masks.num_edges(), m);
+        for (q, sol) in sols.iter().enumerate() {
+            assert_eq!(masks.objectives()[q].to_bits(), sol.objective().to_bits());
+            assert_eq!(masks.dual_bounds()[q], sol.dual_bound());
+            assert_eq!(masks.roots()[q], sol.root());
+            let n_row = &masks.node_mask()[q * n..(q + 1) * n];
+            let e_row = &masks.edge_mask()[q * m..(q + 1) * m];
+            let got_nodes: Vec<usize> = n_row
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == 1).then_some(i))
+                .collect();
+            let mut got_edges: Vec<usize> = e_row
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == 1).then_some(i))
+                .collect();
+            let mut exp_edges = sol.edge_indices().to_vec();
+            got_edges.sort_unstable();
+            exp_edges.sort_unstable();
+            assert_eq!(got_nodes, sol.node_indices());
+            assert_eq!(got_edges, exp_edges);
+        }
+
+        // Lowest failing query index on invalid per-query arc costs.
+        let mut bad_pq = per_query_costs.clone();
+        bad_pq[2 * m] = -0.5;
+        bad_pq[4 * m + 1] = f64::INFINITY;
+        let err = dbs
+            .prize_collecting_arborescences_dense_masks(
+                &dense_prizes,
+                num_queries,
+                EdgeCosts::PerQuery(&bad_pq),
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DirectedBatchError::QueryFailed { query_index: 2, .. }),
+            "workers={workers} returned {err:?}"
+        );
+    }
+}
+
+#[test]
+fn reverse_sph_fallback_zero_cost_preserves_seeded_tree_vertices() {
+    // 65-vertex zero-cost graph that triggers the ReverseSph work-budget fallback
+    // with seeded tree vertices interconnected by zero-cost arcs.
+    let r = 32usize;
+    let n = 65usize;
+    let ts: Vec<usize> = (r + 1..n).collect();
+    let mut es: Vec<[usize; 2]> = ts.iter().map(|&t| [r, t]).collect();
+    es.push([r, 0]);
+    es.extend((0..r - 1).map(|x| [x, x + 1]));
+    es.extend(ts.iter().map(|&t| [r - 1, t]));
+    let dg = Arc::new(DiGraph::new(n, es.clone(), vec![0.0; es.len()]).unwrap());
+
+    let sol = steiner_arborescence(dg, ts.clone(), RootSpec::Fixed(r), Orientation::Out).unwrap();
+    assert_eq!(sol.objective(), 0.0);
+    assert!(ts.iter().all(|v| sol.node_indices().contains(v)));
+}
+
+#[test]
+fn best_extractor_allows_rerooting_below_fixed_root_dual_bound() {
+    // When pruning can re-root (`RootSpec::Any` / `RootSpec::Candidates`), the
+    // fixed-root dual lower bound does not certify ReverseSph optimality over Edmonds.
+    let g = Arc::new(
+        DiGraph::new(
+            5,
+            vec![[0, 1], [1, 3], [2, 0], [2, 3], [3, 4]],
+            vec![3.0, 0.0, 4.0, 3.0, 1.0],
+        )
+        .unwrap(),
+    );
+    for root_spec in [RootSpec::Any, RootSpec::Candidates(vec![0, 1, 2, 3, 4])] {
+        let p = DirectedProblem::new(
+            Arc::clone(&g),
+            vec![0.0, 4.0, 6.0, 2.0, 3.0],
+            vec![],
+            root_spec,
+            Orientation::Out,
+        )
+        .unwrap();
+        let obj = |ext| {
+            solve_directed_with_options(
+                &p,
+                DirectedSolveOptions::new()
+                    .with_top_k_roots(Some(1))
+                    .with_extractor(ext),
+            )
+            .unwrap()
+            .objective()
+        };
+        let rev = obj(Extractor::ReverseSph);
+        let edm = obj(Extractor::Edmonds);
+        let best = obj(Extractor::Best);
+        assert_eq!(best, rev.min(edm));
+        assert_eq!(best, 7.0);
+    }
+}
+
+#[test]
+fn dual_ascent_long_chain_maintains_exact_forward_reachability_and_optimum() {
+    for weight in [0.0, 1.0] {
+        let n = 512usize;
+        let edges: Vec<[usize; 2]> = (0..n).map(|i| [i + 1, i]).collect();
+        let g = Arc::new(DiGraph::new(n + 1, edges, vec![weight; n]).unwrap());
+        let terminals: Vec<usize> = (0..n).collect();
+        let mut solver = DiSolver::new(g);
+        let sol = solver
+            .steiner_arborescence(&terminals, RootSpec::Fixed(n), Orientation::Out)
+            .unwrap();
+        assert_eq!(sol.objective(), weight * n as f64);
+        assert_eq!(sol.dual_bound(), Some(weight * n as f64));
+        assert_eq!(sol.node_indices().len(), n + 1);
+    }
+}
+
+#[test]
+fn automatic_root_screening_blocked_bitset_handles_over_256_required_sccs() {
+    // 300 distinct required SCCs spanning two 256-bit blocks (0..256 and 256..300):
+    // - root 0 reaches intermediate hub 1 (reaches 2..258) and hub 2 (reaches 258..302),
+    //   so hub 1 fails block 1 (after passing block 0), hub 2 fails block 0 (even though
+    //   it bridges root 0 to block 1!), and ONLY root 0 reaches all 300 required SCCs.
+    let num_req = 300usize;
+    let n = 3 + num_req;
+    let mut edges = vec![[0, 1], [0, 2]];
+    let mut terminals = Vec::with_capacity(num_req);
+    for i in 0..num_req {
+        let v = 3 + i;
+        terminals.push(v);
+        if i < 200 {
+            edges.push([1, v]);
+        } else {
+            edges.push([2, v]);
+        }
+    }
+    let costs = vec![1.0; edges.len()];
+    let dg = Arc::new(DiGraph::new(n, edges.clone(), costs.clone()).unwrap());
+    let sol = steiner_arborescence(dg, terminals.clone(), RootSpec::Any, Orientation::Out).unwrap();
+    assert_eq!(sol.root(), 0);
+    assert_eq!(sol.objective(), (2 + num_req) as f64);
+
+    // Removing [0, 2] makes block 1 unreachable from any common ancestor -> Infeasible.
+    let infeasible_edges: Vec<[usize; 2]> = edges.into_iter().filter(|&e| e != [0, 2]).collect();
+    let infeasible_dg = Arc::new(
+        DiGraph::new(
+            n,
+            infeasible_edges.clone(),
+            vec![1.0; infeasible_edges.len()],
+        )
+        .unwrap(),
+    );
+    let err = steiner_arborescence(infeasible_dg, terminals, RootSpec::Any, Orientation::Out)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DirectedSolveError::Infeasible { root: None, .. }
+    ));
+}
+
+#[test]
+fn edmonds_handles_deep_nested_cycles_iteratively_and_exactly() {
+    // 2000 nested 2-cycles around vertex 0, anchored by root = n -> 0.
+    // Recursive Edmonds would recurse ~2000 levels and run in O(n^2) time.
+    let n = 2000usize;
+    let mut edges = Vec::with_capacity(2 * n);
+    let mut costs = Vec::with_capacity(2 * n);
+    for i in 1..n {
+        edges.push([0, i]);
+        costs.push(0.0);
+        edges.push([i, 0]);
+        costs.push(0.0);
+    }
+    edges.push([n, 0]);
+    costs.push(0.0);
+    let g = Arc::new(DiGraph::new(n + 1, edges, costs).unwrap());
+    let mut solver = DiSolver::new(g).with_extractor(Extractor::Edmonds);
+    let sol = solver
+        .steiner_arborescence(&[1, 2, n - 1], RootSpec::Fixed(n), Orientation::Out)
+        .unwrap();
+    assert_eq!(sol.objective(), 0.0);
+    assert_eq!(sol.root(), n);
+}
+
+#[test]
+fn edmonds_contraction_preserves_exact_cost_order_across_extreme_scales() {
+    // 1. Two-scale counterexample where naive f64 subtraction rounds both M - 1 and M - 2 to M.
+    let m = 2.0_f64.powi(56);
+    let g = Arc::new(
+        DiGraph::new(
+            4,
+            vec![[0, 2], [0, 1], [1, 2], [2, 1], [0, 3], [0, 1], [0, 2]],
+            vec![m, m, 1.0, 2.0, 7.0, m * 2.0, m * 2.0],
+        )
+        .unwrap(),
+    );
+    let p = DirectedProblem::new(
+        g,
+        vec![0.0; 4],
+        vec![1, 2, 3],
+        RootSpec::Fixed(0),
+        Orientation::Out,
+    )
+    .unwrap();
+    let dual = dual_ascent(&p).unwrap();
+    assert_eq!(&dual.reduced_costs()[..5], &[0.0; 5]);
+    let arb = extract_arborescence(&dual, &p, Extractor::Edmonds).unwrap();
+    // Arcs 1, 2, 4 cost M + 8 (rounds to M); arcs 0, 3, 4 cost M + 9 (rounds to M + 16).
+    assert_eq!(score_directed(&arb, &p).unwrap(), m);
+
+    // 2. Three-scale nested contraction (2^150, 2^80, 1.0) requiring >2 expansion limbs.
+    let big = 2.0_f64.powi(150);
+    let mid = 2.0_f64.powi(80);
+    // Inner cycle {1, 2} with costs 1.0 (1->2) and 2.0 (2->1).
+    // Outer cycle {{1, 2}, 3}: 3->1 (mid), 3->2 (mid), 1->3 (mid).
+    // Entry from root 0: 0->2 (big) vs 0->1 (big), where 0->1 saves 2.0 instead of 1.0.
+    let g3 = Arc::new(
+        DiGraph::new(
+            4,
+            vec![[0, 2], [0, 1], [1, 2], [2, 1], [3, 1], [1, 3]],
+            vec![big, big, 1.0, 2.0, mid, mid],
+        )
+        .unwrap(),
+    );
+    let p3 = DirectedProblem::new(
+        g3,
+        vec![0.0; 4],
+        vec![1, 2, 3],
+        RootSpec::Fixed(0),
+        Orientation::Out,
+    )
+    .unwrap();
+    // Force all arcs tight by passing zero reduced costs directly via a zero-cost dual?
+    // Or test via extract_arborescence on a problem where dual_ascent makes all arcs tight
+    // or check directly that Edmonds picks 0->1 (arc 1) + 1->2 (arc 2) + 1->3 (arc 5).
+    let dual3 = dual_ascent(&p3).unwrap();
+    let arb3 = extract_arborescence(&dual3, &p3, Extractor::Edmonds).unwrap();
+    assert!(
+        arb3.edge_indices().contains(&1),
+        "expected cheaper entry arc 0->1"
+    );
+    assert!(
+        arb3.edge_indices().contains(&2),
+        "expected inner cycle arc 1->2"
+    );
+}

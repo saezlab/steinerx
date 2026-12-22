@@ -8,7 +8,10 @@
 use std::{
     fmt,
     panic::{self, AssertUnwindSafe},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -349,6 +352,345 @@ impl<W: Send> BatchExecutor<W> {
             .map(|slot| slot.expect("every query slot must be populated"))
             .collect())
     }
+
+    /// Executes `f(workspace, query_index, node_row, edge_row, scalar_slot)` for
+    /// `query_index in 0..num_queries`, writing directly into preallocated
+    /// row-major dense output buffers without intermediate per-query heap
+    /// allocations.
+    ///
+    /// Handles `num_nodes == 0` or `num_edges == 0` cleanly, uses zero threading
+    /// overhead when `workers == 1`, catches worker panics (resetting tainted
+    /// workspaces), and reports the lowest failing `query_index` deterministically.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_into_masks<S, E, F>(
+        &mut self,
+        num_queries: usize,
+        node_mask: &mut [u8],
+        num_nodes: usize,
+        edge_mask: &mut [u8],
+        num_edges: usize,
+        scalars: &mut [S],
+        f: F,
+    ) -> Result<(), BatchRunError<E>>
+    where
+        S: Send,
+        E: Send,
+        F: Fn(&mut W, usize, &mut [u8], &mut [u8], &mut S) -> Result<(), E> + Sync,
+    {
+        debug_assert_eq!(node_mask.len(), num_queries * num_nodes);
+        debug_assert_eq!(edge_mask.len(), num_queries * num_edges);
+        debug_assert_eq!(scalars.len(), num_queries);
+
+        if num_queries == 0 {
+            return Ok(());
+        }
+
+        let active_workers = self.workspaces.len().min(num_queries);
+        if active_workers == 1 {
+            for (q, scalar) in scalars.iter_mut().enumerate() {
+                let n_row = &mut node_mask[q * num_nodes..(q + 1) * num_nodes];
+                let e_row = &mut edge_mask[q * num_edges..(q + 1) * num_edges];
+                let workspace = &mut self.workspaces[0];
+                match panic::catch_unwind(AssertUnwindSafe(|| {
+                    f(workspace, q, n_row, e_row, scalar)
+                })) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(source)) => {
+                        return Err(BatchRunError::Query {
+                            query_index: q,
+                            source,
+                        });
+                    }
+                    Err(_) => {
+                        self.workspaces[0] = (self.make_workspace)();
+                        return Err(BatchRunError::WorkerPanicked { query_index: q });
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        struct MaskQueue<'a, S> {
+            next_row: usize,
+            num_rows: usize,
+            num_nodes: usize,
+            num_edges: usize,
+            node_rem: &'a mut [u8],
+            edge_rem: &'a mut [u8],
+            scalar_rem: &'a mut [S],
+        }
+
+        let chunk = (num_queries / (active_workers * 16)).clamp(1, 16);
+        let first_failure = AtomicUsize::new(num_queries);
+        let queue = Mutex::new(MaskQueue {
+            next_row: 0,
+            num_rows: num_queries,
+            num_nodes,
+            num_edges,
+            node_rem: node_mask,
+            edge_rem: edge_mask,
+            scalar_rem: scalars,
+        });
+        let f_ref = &f;
+
+        let run_worker = |workspace: &mut W,
+                          queue_ref: &Mutex<MaskQueue<'_, S>>,
+                          first_failure_ref: &AtomicUsize|
+         -> Result<(), BatchRunError<E>> {
+            loop {
+                let (start, take, n_chunk, e_chunk, s_chunk) = {
+                    let mut guard = queue_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    let limit = first_failure_ref.load(Ordering::Relaxed);
+                    if guard.next_row >= limit || guard.next_row >= guard.num_rows {
+                        return Ok(());
+                    }
+                    let start = guard.next_row;
+                    let take = chunk.min(guard.num_rows - start).min(limit - start);
+                    let n_split = take * guard.num_nodes;
+                    let e_split = take * guard.num_edges;
+                    let n_all = std::mem::take(&mut guard.node_rem);
+                    let (n_head, n_tail) = n_all.split_at_mut(n_split);
+                    guard.node_rem = n_tail;
+                    let e_all = std::mem::take(&mut guard.edge_rem);
+                    let (e_head, e_tail) = e_all.split_at_mut(e_split);
+                    guard.edge_rem = e_tail;
+                    let s_all = std::mem::take(&mut guard.scalar_rem);
+                    let (s_head, s_tail) = s_all.split_at_mut(take);
+                    guard.scalar_rem = s_tail;
+                    guard.next_row = start + take;
+                    (start, take, n_head, e_head, s_head)
+                };
+
+                for (offset, scalar) in s_chunk.iter_mut().enumerate().take(take) {
+                    let q = start + offset;
+                    if q >= first_failure_ref.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let n_row = &mut n_chunk[offset * num_nodes..(offset + 1) * num_nodes];
+                    let e_row = &mut e_chunk[offset * num_edges..(offset + 1) * num_edges];
+                    match panic::catch_unwind(AssertUnwindSafe(|| {
+                        f_ref(workspace, q, n_row, e_row, scalar)
+                    })) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(source)) => {
+                            first_failure_ref.fetch_min(q, Ordering::Relaxed);
+                            return Err(BatchRunError::Query {
+                                query_index: q,
+                                source,
+                            });
+                        }
+                        Err(_) => {
+                            first_failure_ref.fetch_min(q, Ordering::Relaxed);
+                            return Err(BatchRunError::WorkerPanicked { query_index: q });
+                        }
+                    }
+                }
+            }
+        };
+
+        let worker_results: Vec<(usize, Result<(), BatchRunError<E>>)> = thread::scope(|scope| {
+            let (main_ws, rest_ws) = self.workspaces[..active_workers]
+                .split_first_mut()
+                .expect("active_workers > 1");
+            let mut handles = Vec::with_capacity(rest_ws.len());
+            for (offset, workspace) in rest_ws.iter_mut().enumerate() {
+                let worker_idx = offset + 1;
+                let queue_ref = &queue;
+                let first_failure_ref = &first_failure;
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    run_worker(workspace, queue_ref, first_failure_ref)
+                }) {
+                    Ok(handle) => handles.push((worker_idx, handle)),
+                    Err(_) => break,
+                }
+            }
+
+            let mut outcomes = Vec::with_capacity(handles.len() + 1);
+            outcomes.push((0, run_worker(main_ws, &queue, &first_failure)));
+
+            for (worker_idx, handle) in handles {
+                let outcome = match handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(BatchRunError::WorkerPanicked {
+                        query_index: first_failure.load(Ordering::Relaxed).min(num_queries - 1),
+                    }),
+                };
+                outcomes.push((worker_idx, outcome));
+            }
+            outcomes
+        });
+
+        let mut first_err: Option<BatchRunError<E>> = None;
+        for (worker_idx, res) in worker_results {
+            if let Err(err) = res {
+                if matches!(err, BatchRunError::WorkerPanicked { .. }) {
+                    self.workspaces[worker_idx] = (self.make_workspace)();
+                }
+                if first_err
+                    .as_ref()
+                    .is_none_or(|best| err.query_index() < best.query_index())
+                {
+                    first_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Runs an associative worker-local reduction over `0..num_queries`,
+    /// merging worker accumulators in deterministic worker order (`0..workers`).
+    ///
+    /// Intended for associative exact reductions (such as `u32` selection-count
+    /// histograms) that produce bit-identical results across all worker counts.
+    #[allow(dead_code)]
+    pub(crate) fn run_reduce<A, E, Init, Step, Merge>(
+        &mut self,
+        num_queries: usize,
+        init: Init,
+        step: Step,
+        mut merge: Merge,
+    ) -> Result<A, BatchRunError<E>>
+    where
+        A: Send,
+        E: Send,
+        Init: Fn() -> A + Sync,
+        Step: Fn(&mut W, usize, &mut A) -> Result<(), E> + Sync,
+        Merge: FnMut(&mut A, A),
+    {
+        if num_queries == 0 {
+            return Ok(init());
+        }
+
+        let active_workers = self.workspaces.len().min(num_queries);
+        if active_workers == 1 {
+            let mut acc = init();
+            for q in 0..num_queries {
+                let workspace = &mut self.workspaces[0];
+                match panic::catch_unwind(AssertUnwindSafe(|| step(workspace, q, &mut acc))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(source)) => {
+                        return Err(BatchRunError::Query {
+                            query_index: q,
+                            source,
+                        });
+                    }
+                    Err(_) => {
+                        self.workspaces[0] = (self.make_workspace)();
+                        return Err(BatchRunError::WorkerPanicked { query_index: q });
+                    }
+                }
+            }
+            return Ok(acc);
+        }
+
+        let chunk = (num_queries / (active_workers * 16)).clamp(1, 16);
+        let next_idx = AtomicUsize::new(0);
+        let first_failure = AtomicUsize::new(num_queries);
+        let init_ref = &init;
+        let step_ref = &step;
+
+        let run_worker = |workspace: &mut W,
+                          next_ref: &AtomicUsize,
+                          first_failure_ref: &AtomicUsize|
+         -> Result<A, BatchRunError<E>> {
+            let mut acc = init_ref();
+            loop {
+                if next_ref.load(Ordering::Relaxed) >= first_failure_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = next_ref.fetch_add(chunk, Ordering::Relaxed);
+                if start >= first_failure_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let end = (start + chunk).min(num_queries);
+                for q in start..end {
+                    if q >= first_failure_ref.load(Ordering::Relaxed) {
+                        return Ok(acc);
+                    }
+                    match panic::catch_unwind(AssertUnwindSafe(|| step_ref(workspace, q, &mut acc)))
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(source)) => {
+                            first_failure_ref.fetch_min(q, Ordering::Relaxed);
+                            return Err(BatchRunError::Query {
+                                query_index: q,
+                                source,
+                            });
+                        }
+                        Err(_) => {
+                            first_failure_ref.fetch_min(q, Ordering::Relaxed);
+                            return Err(BatchRunError::WorkerPanicked { query_index: q });
+                        }
+                    }
+                }
+            }
+            Ok(acc)
+        };
+
+        let worker_results: Vec<(usize, Result<A, BatchRunError<E>>)> = thread::scope(|scope| {
+            let (main_ws, rest_ws) = self.workspaces[..active_workers]
+                .split_first_mut()
+                .expect("active_workers > 1");
+            let mut handles = Vec::with_capacity(rest_ws.len());
+            for (offset, workspace) in rest_ws.iter_mut().enumerate() {
+                let worker_idx = offset + 1;
+                let next_ref = &next_idx;
+                let first_failure_ref = &first_failure;
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    run_worker(workspace, next_ref, first_failure_ref)
+                }) {
+                    Ok(handle) => handles.push((worker_idx, handle)),
+                    Err(_) => break,
+                }
+            }
+
+            let mut outcomes = Vec::with_capacity(handles.len() + 1);
+            outcomes.push((0, run_worker(main_ws, &next_idx, &first_failure)));
+
+            for (worker_idx, handle) in handles {
+                let outcome = match handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(BatchRunError::WorkerPanicked {
+                        query_index: first_failure.load(Ordering::Relaxed).min(num_queries - 1),
+                    }),
+                };
+                outcomes.push((worker_idx, outcome));
+            }
+            outcomes
+        });
+
+        let mut first_err: Option<BatchRunError<E>> = None;
+        let mut total = init();
+        for (worker_idx, res) in worker_results {
+            match res {
+                Ok(local) => {
+                    if first_err.is_none() {
+                        merge(&mut total, local);
+                    }
+                }
+                Err(err) => {
+                    if matches!(err, BatchRunError::WorkerPanicked { .. }) {
+                        self.workspaces[worker_idx] = (self.make_workspace)();
+                    }
+                    if first_err
+                        .as_ref()
+                        .is_none_or(|best| err.query_index() < best.query_index())
+                    {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(total)
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +785,91 @@ mod tests {
                 .run(16, |ws, _q| -> Result<usize, ()> { Ok(*ws) })
                 .unwrap();
             assert!(observed.iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn run_into_masks_and_run_reduce_are_deterministic_and_panic_safe() {
+        for workers in [1, 2, 4] {
+            let mut exec = BatchExecutor::new(workers, || 0usize).unwrap();
+            let b = 37usize;
+            let n = 8usize;
+            let mut node_mask = vec![0u8; b * n];
+            let mut edge_mask = Vec::new(); // E = 0 edge case
+            let mut scalars = vec![0usize; b];
+
+            exec.run_into_masks(
+                b,
+                &mut node_mask,
+                n,
+                &mut edge_mask,
+                0,
+                &mut scalars,
+                |ws, q, n_row, e_row, slot| -> Result<(), usize> {
+                    assert!(e_row.is_empty());
+                    *ws += 1;
+                    n_row[q % n] = 1;
+                    *slot = q * 3;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            for q in 0..b {
+                assert_eq!(scalars[q], q * 3);
+                for j in 0..n {
+                    assert_eq!(node_mask[q * n + j], u8::from(j == q % n));
+                }
+            }
+
+            // Associative u32 histogram reduction must match identically across worker counts.
+            let counts: Vec<u32> = exec
+                .run_reduce(
+                    b,
+                    || vec![0u32; n],
+                    |_ws, q, acc| -> Result<(), ()> {
+                        acc[q % n] += 1;
+                        Ok(())
+                    },
+                    |total, local| {
+                        for (t, l) in total.iter_mut().zip(local) {
+                            *t += l;
+                        }
+                    },
+                )
+                .unwrap();
+            let mut expected = vec![0u32; n];
+            for q in 0..b {
+                expected[q % n] += 1;
+            }
+            assert_eq!(counts, expected);
+
+            // Panic in run_into_masks resets tainted workspace and reports lowest index.
+            let mut dummy_n = vec![0u8; 16 * 2];
+            let mut dummy_e = vec![0u8; 16 * 2];
+            let mut dummy_s = vec![0usize; 16];
+            let err = exec
+                .run_into_masks(
+                    16,
+                    &mut dummy_n,
+                    2,
+                    &mut dummy_e,
+                    2,
+                    &mut dummy_s,
+                    |ws, q, _, _, _| -> Result<(), ()> {
+                        if q == 4 {
+                            *ws = 999;
+                            panic!("mask worker panic");
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err, BatchRunError::WorkerPanicked { query_index: 4 });
+            let observed = exec
+                .run(16, |ws, _| -> Result<usize, ()> { Ok(*ws) })
+                .unwrap();
+            assert!(observed.iter().all(|&v| v != 999));
         }
     }
 }

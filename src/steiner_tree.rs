@@ -32,6 +32,8 @@
 
 use std::{cmp::Ordering, collections::BinaryHeap, fmt, sync::Arc};
 
+use crate::graph::{CostSlice, EdgeCostError, validate_and_canonicalize_edge_costs};
+use crate::growth::RawSelection;
 use crate::shortest_path::{ShortestPathError, validate_dijkstra_capacity};
 use crate::{
     Forest, Graph, Solution,
@@ -123,6 +125,20 @@ pub enum SteinerTreeError {
         /// Maximum supported vertex count.
         limit: usize,
     },
+    /// An edge-cost override slice length did not match `graph.num_edges()`.
+    EdgeCostLengthMismatch {
+        /// Expected edge count in the graph.
+        num_edges: usize,
+        /// Length of the provided edge-cost slice.
+        num_costs: usize,
+    },
+    /// An overridden edge cost was negative, `NaN`, or infinite.
+    InvalidEdgeCost {
+        /// Edge index carrying the invalid cost.
+        edge_index: usize,
+        /// Invalid edge cost value.
+        cost: f64,
+    },
 }
 
 impl fmt::Display for SteinerTreeError {
@@ -148,6 +164,17 @@ impl fmt::Display for SteinerTreeError {
             Self::CapacityExceeded { requested, limit } => write!(
                 formatter,
                 "dijkstra heap requested capacity {requested} exceeds supported limit {limit}"
+            ),
+            Self::EdgeCostLengthMismatch {
+                num_edges,
+                num_costs,
+            } => write!(
+                formatter,
+                "received {num_costs} edge costs for {num_edges} edges"
+            ),
+            Self::InvalidEdgeCost { edge_index, cost } => write!(
+                formatter,
+                "edge {edge_index} has cost {cost}, which must be finite and nonnegative"
             ),
         }
     }
@@ -232,6 +259,7 @@ pub(crate) struct MehlhornScratch {
     sub_edge_seen: EpochSet,
     sub_nodes: Vec<usize>,
     sub_edges: Vec<usize>,
+    canonical_costs: Vec<f64>,
     last_used_dijkstra: bool,
 }
 
@@ -258,6 +286,7 @@ impl MehlhornScratch {
             sub_edge_seen: EpochSet::new(num_edges),
             sub_nodes: Vec::new(),
             sub_edges: Vec::new(),
+            canonical_costs: Vec::new(),
             last_used_dijkstra: false,
         }
     }
@@ -292,6 +321,29 @@ impl MehlhornScratch {
         dijkstra: &mut DijkstraWorkspace,
         terminals: &[usize],
     ) -> Result<Solution, SteinerTreeError> {
+        self.solve_with_costs(graph, CostSlice::Default, dijkstra, terminals)
+    }
+
+    pub(crate) fn solve_with_costs(
+        &mut self,
+        graph: &Arc<Graph>,
+        edge_costs: CostSlice<'_>,
+        dijkstra: &mut DijkstraWorkspace,
+        terminals: &[usize],
+    ) -> Result<Solution, SteinerTreeError> {
+        let raw = self.solve_to_scratch(graph.as_ref(), edge_costs, dijkstra, terminals)?;
+        let forest =
+            Forest::new_unchecked(Arc::clone(graph), raw.nodes.to_vec(), raw.edges.to_vec());
+        Ok(Solution::from_parts(forest, raw.objective))
+    }
+
+    pub(crate) fn solve_to_scratch(
+        &mut self,
+        graph: &Graph,
+        edge_costs: CostSlice<'_>,
+        dijkstra: &mut DijkstraWorkspace,
+        terminals: &[usize],
+    ) -> Result<RawSelection<'_>, SteinerTreeError> {
         debug_assert_eq!(graph.num_nodes(), self.num_nodes);
         let num_nodes = self.num_nodes;
         if num_nodes == 0 {
@@ -301,50 +353,82 @@ impl MehlhornScratch {
             return Err(SteinerTreeError::EmptyTerminals);
         }
 
-        self.terminal_local.reset();
-        self.unique_terminals.clear();
-        for &node in terminals {
-            if node >= num_nodes {
-                return Err(SteinerTreeError::TerminalOutOfRange { node, num_nodes });
-            }
-            if self
-                .terminal_local
-                .try_insert(node, self.unique_terminals.len())
-            {
-                self.unique_terminals.push(node);
-            }
-        }
+        let mut canonical_scratch = std::mem::take(&mut self.canonical_costs);
+        let res = (|| -> Result<f64, SteinerTreeError> {
+            let costs = match edge_costs {
+                CostSlice::Default => graph.edge_costs(),
+                CostSlice::Validated(valid_costs) => valid_costs,
+                CostSlice::Unvalidated(override_costs) => validate_and_canonicalize_edge_costs(
+                    override_costs,
+                    graph.num_edges(),
+                    &mut canonical_scratch,
+                )
+                .map_err(|err| match err {
+                    EdgeCostError::LengthMismatch {
+                        num_edges,
+                        num_costs,
+                    } => SteinerTreeError::EdgeCostLengthMismatch {
+                        num_edges,
+                        num_costs,
+                    },
+                    EdgeCostError::InvalidCost { edge_index, cost } => {
+                        SteinerTreeError::InvalidEdgeCost { edge_index, cost }
+                    }
+                })?,
+            };
 
-        match self.unique_terminals.len() {
-            1 => {
-                self.last_used_dijkstra = false;
-                let forest = Forest::new_unchecked(
-                    Arc::clone(graph),
-                    vec![self.unique_terminals[0]],
-                    Vec::new(),
-                );
-                Ok(Solution::from_parts(forest, 0.0))
+            self.terminal_local.reset();
+            self.unique_terminals.clear();
+            for &node in terminals {
+                if node >= num_nodes {
+                    return Err(SteinerTreeError::TerminalOutOfRange { node, num_nodes });
+                }
+                if self
+                    .terminal_local
+                    .try_insert(node, self.unique_terminals.len())
+                {
+                    self.unique_terminals.push(node);
+                }
             }
-            2 => {
-                validate_dijkstra_capacity(num_nodes).map_err(map_capacity_err)?;
-                self.solve_two_terminal(graph, dijkstra)
+
+            match self.unique_terminals.len() {
+                1 => {
+                    self.last_used_dijkstra = false;
+                    self.sub_nodes.clear();
+                    self.sub_edges.clear();
+                    self.sub_nodes.push(self.unique_terminals[0]);
+                    Ok(0.0)
+                }
+                2 => {
+                    validate_dijkstra_capacity(num_nodes).map_err(map_capacity_err)?;
+                    self.solve_two_terminal_into_scratch(graph, costs, dijkstra)
+                }
+                _ => {
+                    validate_dijkstra_capacity(num_nodes).map_err(map_capacity_err)?;
+                    self.solve_multi_terminal_into_scratch(graph, costs, dijkstra)
+                }
             }
-            _ => {
-                validate_dijkstra_capacity(num_nodes).map_err(map_capacity_err)?;
-                self.solve_multi_terminal(graph, dijkstra)
-            }
-        }
+        })();
+        self.canonical_costs = canonical_scratch;
+        let objective = res?;
+        Ok(RawSelection {
+            nodes: &self.sub_nodes,
+            edges: &self.sub_edges,
+            num_components: 1,
+            objective,
+        })
     }
 
-    fn solve_two_terminal(
+    fn solve_two_terminal_into_scratch(
         &mut self,
-        graph: &Arc<Graph>,
+        graph: &Graph,
+        costs: &[f64],
         dijkstra: &mut DijkstraWorkspace,
-    ) -> Result<Solution, SteinerTreeError> {
+    ) -> Result<f64, SteinerTreeError> {
         self.last_used_dijkstra = true;
         let s = self.unique_terminals[0];
         let t = self.unique_terminals[1];
-        let bridge_edge = match dijkstra.search_two_terminal(graph, s, t) {
+        let bridge_edge = match dijkstra.search_two_terminal(graph, costs, s, t) {
             TwoTerminalSearch::Connected { edge_index } => edge_index,
             TwoTerminalSearch::NoFinitePath { saw_overflow } => {
                 if saw_overflow && self.terminals_are_connected(graph) {
@@ -369,22 +453,16 @@ impl MehlhornScratch {
 
         debug_assert_eq!(self.sub_edges.len() + 1, self.sub_nodes.len());
 
-        let mut kept_nodes = self.sub_nodes.clone();
-        kept_nodes.sort_unstable();
-        let kept_edges = self.sub_edges.clone();
-
-        let total_cost = sum_edge_costs(&kept_edges, graph.edge_costs())
-            .ok_or(SteinerTreeError::CostOverflow)?;
-
-        let forest = Forest::new_unchecked(Arc::clone(graph), kept_nodes, kept_edges);
-        Ok(Solution::from_parts(forest, total_cost))
+        self.sub_nodes.sort_unstable();
+        sum_edge_costs(&self.sub_edges, costs).ok_or(SteinerTreeError::CostOverflow)
     }
 
-    fn solve_multi_terminal(
+    fn solve_multi_terminal_into_scratch(
         &mut self,
-        graph: &Arc<Graph>,
+        graph: &Graph,
+        costs: &[f64],
         dijkstra: &mut DijkstraWorkspace,
-    ) -> Result<Solution, SteinerTreeError> {
+    ) -> Result<f64, SteinerTreeError> {
         let k = self.unique_terminals.len();
 
         // Step 1 & 2 (fused): Multi-source Voronoi Dijkstra with incremental
@@ -433,7 +511,7 @@ impl MehlhornScratch {
         };
 
         let saw_overflow =
-            dijkstra.search_voronoi_early(graph, &self.unique_terminals, &mut observer);
+            dijkstra.search_voronoi_early(graph, costs, &self.unique_terminals, &mut observer);
 
         // Drain any remaining queued bridges if Dijkstra exhausted the reachable
         // components before `2 * dist_u` reached the final bridge weight.
@@ -457,7 +535,7 @@ impl MehlhornScratch {
         // Because Voronoi regions are vertex-disjoint predecessor trees joined by a tree
         // of k - 1 bridges, the expanded subgraph is already connected, acyclic, and
         // leaf-minimal.
-        self.expand_bridges_to_solution(graph, dijkstra)
+        self.expand_bridges_into_scratch(graph, costs, dijkstra)
     }
 
     fn next_pair_generation(&mut self, k: usize) -> u32 {
@@ -475,11 +553,12 @@ impl MehlhornScratch {
         self.pair_gen_counter
     }
 
-    fn expand_bridges_to_solution(
+    fn expand_bridges_into_scratch(
         &mut self,
-        graph: &Arc<Graph>,
+        graph: &Graph,
+        costs: &[f64],
         dijkstra: &DijkstraWorkspace,
-    ) -> Result<Solution, SteinerTreeError> {
+    ) -> Result<f64, SteinerTreeError> {
         self.sub_node_seen.reset();
         self.sub_edge_seen.reset();
         self.sub_nodes.clear();
@@ -512,15 +591,8 @@ impl MehlhornScratch {
 
         debug_assert_eq!(self.sub_edges.len() + 1, self.sub_nodes.len());
 
-        let mut kept_nodes = self.sub_nodes.clone();
-        kept_nodes.sort_unstable();
-        let kept_edges = self.sub_edges.clone();
-
-        let total_cost = sum_edge_costs(&kept_edges, graph.edge_costs())
-            .ok_or(SteinerTreeError::CostOverflow)?;
-
-        let forest = Forest::new_unchecked(Arc::clone(graph), kept_nodes, kept_edges);
-        Ok(Solution::from_parts(forest, total_cost))
+        self.sub_nodes.sort_unstable();
+        sum_edge_costs(&self.sub_edges, costs).ok_or(SteinerTreeError::CostOverflow)
     }
 
     #[cold]
@@ -613,7 +685,9 @@ impl MehlhornScratch {
                     SteinerTreeError::TerminalOutOfRange { node, num_nodes }
                 }
                 ShortestPathError::TargetOutOfRange { .. }
-                | ShortestPathError::InvalidCutoff { .. } => unreachable!(),
+                | ShortestPathError::InvalidCutoff { .. }
+                | ShortestPathError::EdgeCostLengthMismatch { .. }
+                | ShortestPathError::InvalidEdgeCost { .. } => unreachable!(),
             })?;
 
         self.boundary_edges.clear();
@@ -691,7 +765,14 @@ impl MehlhornScratch {
             return Err(SteinerTreeError::DisconnectedTerminals);
         }
 
-        self.expand_bridges_to_solution(graph, dijkstra)
+        let total_cost =
+            self.expand_bridges_into_scratch(graph.as_ref(), graph.edge_costs(), dijkstra)?;
+        let forest = Forest::new_unchecked(
+            Arc::clone(graph),
+            self.sub_nodes.clone(),
+            self.sub_edges.clone(),
+        );
+        Ok(Solution::from_parts(forest, total_cost))
     }
 }
 
@@ -804,7 +885,9 @@ fn for_each_voronoi_boundary_edge(
             if su == sv {
                 return;
             }
-            let Some(weight) = dijkstra.compute_bridge_weight(graph, u, du, v, edge_index) else {
+            let Some(weight) =
+                dijkstra.compute_bridge_weight(graph, graph.edge_costs(), u, du, v, edge_index)
+            else {
                 saw_overflow_boundary = true;
                 return;
             };

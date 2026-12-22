@@ -19,8 +19,10 @@ pub(crate) const DEFAULT_TOP_K_ROOTS: usize = 64;
 /// 5. Ranks candidates by bottom-up distance-discounted reachable prize (and
 ///    backward stem distance to $T$ when $T \neq \emptyset$) and returns up to
 ///    `top_k_roots` deterministic candidates.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn screen_any_roots(
     graph: &DiGraph,
+    costs: &[f64],
     orientation: Orientation,
     positive_prizes: &[(usize, f64)],
     required_terminals: &[usize],
@@ -72,7 +74,6 @@ pub(crate) fn screen_any_roots(
 
     // Build compact local CSR over V_anc(K) (keeping min cost per distinct (u, v) pair)
     // and track distinct outgoing degree in V_anc(K) + min outgoing arc cost per vertex.
-    let costs = graph.edge_costs();
     let mut adj_offsets = Vec::with_capacity(k + 1);
     let mut adj_targets = Vec::new();
     let mut adj_costs = Vec::new();
@@ -193,6 +194,8 @@ pub(crate) fn screen_any_roots(
     }
 
     // 3. Common-ancestor filter on condensation DAG when required_terminals is non-empty.
+    // Process required SCCs in fixed-width bitset blocks (64-bit fast path or 256-bit
+    // chunks) so peak memory stays O(|SCCs|) instead of O(|SCCs| * |T_scc|).
     let mut scc_feasible = vec![true; num_sccs];
     if !required_terminals.is_empty() {
         let mut req_sccs: Vec<usize> = required_terminals
@@ -202,47 +205,76 @@ pub(crate) fn screen_any_roots(
         req_sccs.sort_unstable();
         req_sccs.dedup();
 
-        let num_req = req_sccs.len();
-        let words = num_req.div_ceil(64);
-        let mut reach_bits = vec![0u64; num_sccs * words];
-        for (bit_i, &scc_id) in req_sccs.iter().enumerate() {
-            reach_bits[scc_id * words + (bit_i / 64)] |= 1u64 << (bit_i % 64);
-        }
+        if req_sccs.len() <= 64 {
+            let mut reach = vec![0u64; num_sccs];
+            let mut target = 0u64;
+            for (bit_i, &scc_id) in req_sccs.iter().enumerate() {
+                let bit = 1u64 << bit_i;
+                reach[scc_id] |= bit;
+                target |= bit;
+            }
 
-        let last_word_mask = if num_req % 64 == 0 {
-            u64::MAX
+            let mut any_feasible = false;
+            for c in 0..num_sccs {
+                let mut acc = reach[c];
+                for &(_, d, _) in &dag_raw[dag_offsets[c]..dag_offsets[c + 1]] {
+                    acc |= reach[d];
+                }
+                reach[c] = acc;
+                let full = acc == target;
+                scc_feasible[c] = full;
+                any_feasible |= full;
+            }
+
+            if !any_feasible {
+                return Err(DirectedSolveError::Infeasible {
+                    root: None,
+                    unreachable_terminal: required_terminals[0],
+                });
+            }
         } else {
-            (1u64 << (num_req % 64)) - 1
-        };
+            const BLOCK_WORDS: usize = 4;
+            const BLOCK_BITS: usize = BLOCK_WORDS * 64;
+            let mut reach = vec![[0u64; BLOCK_WORDS]; num_sccs];
 
-        let mut any_feasible = false;
-        for c in 0..num_sccs {
-            let c_base = c * words;
-            for &(_, d, _) in &dag_raw[dag_offsets[c]..dag_offsets[c + 1]] {
-                let d_base = d * words;
-                for w in 0..words {
-                    reach_bits[c_base + w] |= reach_bits[d_base + w];
+            for (chunk_idx, chunk) in req_sccs.chunks(BLOCK_BITS).enumerate() {
+                if chunk_idx > 0 {
+                    reach.fill([0u64; BLOCK_WORDS]);
+                }
+                let mut target = [0u64; BLOCK_WORDS];
+                for (bit_i, &scc_id) in chunk.iter().enumerate() {
+                    let w = bit_i >> 6;
+                    let bit = 1u64 << (bit_i & 63);
+                    reach[scc_id][w] |= bit;
+                    target[w] |= bit;
+                }
+
+                let mut any_feasible = false;
+                for c in 0..num_sccs {
+                    let mut acc = reach[c];
+                    for &(_, d, _) in &dag_raw[dag_offsets[c]..dag_offsets[c + 1]] {
+                        let rd = reach[d];
+                        for w in 0..BLOCK_WORDS {
+                            acc[w] |= rd[w];
+                        }
+                    }
+                    reach[c] = acc;
+                    if scc_feasible[c] {
+                        if acc == target {
+                            any_feasible = true;
+                        } else {
+                            scc_feasible[c] = false;
+                        }
+                    }
+                }
+
+                if !any_feasible {
+                    return Err(DirectedSolveError::Infeasible {
+                        root: None,
+                        unreachable_terminal: required_terminals[0],
+                    });
                 }
             }
-            let mut full = true;
-            for w in 0..(words - 1) {
-                if reach_bits[c_base + w] != u64::MAX {
-                    full = false;
-                    break;
-                }
-            }
-            if full && reach_bits[c_base + words - 1] != last_word_mask {
-                full = false;
-            }
-            scc_feasible[c] = full;
-            any_feasible |= full;
-        }
-
-        if !any_feasible {
-            return Err(DirectedSolveError::Infeasible {
-                root: None,
-                unreachable_terminal: required_terminals[0],
-            });
         }
     }
 
@@ -293,7 +325,7 @@ pub(crate) fn screen_any_roots(
         let step = required_terminals.len() / sample_count;
         for s_idx in 0..sample_count {
             let t = required_terminals[s_idx * step];
-            let _ = search_oriented(&mut ws.dijkstra, graph, rev, &[t], None, None, false);
+            let _ = search_oriented(&mut ws.dijkstra, graph, costs, rev, &[t], None, None, false);
             for &lu in &candidates_local {
                 let gv = anc_nodes[lu];
                 if let Some(d_sum) = ws.dijkstra.exact_node_sum(costs, gv) {

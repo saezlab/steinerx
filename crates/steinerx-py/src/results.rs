@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use numpy::{PyArray1, PyReadonlyArray1};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::prelude::*;
 use steinerx::experimental::GrowthResult;
-use steinerx::{BatchSummary, Forest, MultiSourceDistances, Solution};
+use steinerx::{BatchMasks, BatchSummary, Forest, MultiSourceDistances, Solution};
 
 use crate::arrays::{
-    copy_usize_vec, readonly_f64_array, readonly_i64_array, readonly_optional_i64_array,
+    copy_usize_vec, readonly_f64_array, readonly_f64_vec, readonly_i64_array,
+    readonly_optional_i64_array, readonly_u8_matrix,
 };
 use crate::errors::map_forest_err;
 use crate::graph::CoreGraph;
@@ -173,5 +174,62 @@ impl CoreBatchSummary {
     #[getter]
     fn component_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
         readonly_i64_array(py, self.inner.component_counts())
+    }
+}
+
+/// Native dense binary indicator masks returned by [`crate::batch::CoreBatchSolver`].
+#[pyclass(frozen, name = "BatchMasks", module = "steinerx._core")]
+pub(crate) struct CoreBatchMasks {
+    len: usize,
+    node_mask: Py<PyArray2<u8>>,
+    edge_mask: Py<PyArray2<u8>>,
+    objectives: Py<PyArray1<f64>>,
+    component_counts: Py<PyArray1<i64>>,
+}
+
+impl CoreBatchMasks {
+    pub(crate) fn from_masks(py: Python<'_>, masks: BatchMasks) -> PyResult<Self> {
+        let len = masks.len();
+        let num_nodes = masks.num_nodes();
+        let num_edges = masks.num_edges();
+        let (node_vec, edge_vec, obj_vec, comp_vec) = masks.into_parts();
+        let node_mask = readonly_u8_matrix(py, node_vec, len, num_nodes)?.unbind();
+        let edge_mask = readonly_u8_matrix(py, edge_vec, len, num_edges)?.unbind();
+        let objectives = readonly_f64_vec(py, obj_vec)?.unbind();
+        let component_counts = readonly_i64_array(py, &comp_vec)?.unbind();
+        Ok(Self {
+            len,
+            node_mask,
+            edge_mask,
+            objectives,
+            component_counts,
+        })
+    }
+}
+
+#[pymethods]
+impl CoreBatchMasks {
+    fn __len__(&self) -> usize {
+        self.len
+    }
+
+    #[getter]
+    fn node_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
+        self.node_mask.bind(py).clone()
+    }
+
+    #[getter]
+    fn edge_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
+        self.edge_mask.bind(py).clone()
+    }
+
+    #[getter]
+    fn objectives<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.objectives.bind(py).clone()
+    }
+
+    #[getter]
+    fn component_counts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        self.component_counts.bind(py).clone()
     }
 }

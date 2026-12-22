@@ -18,6 +18,19 @@ use crate::{
     storage::EpochSet,
 };
 
+/// Halves a nonnegative edge cost or remainder while preserving strict
+/// positivity for the smallest positive subnormal (`f64::from_bits(1)`), so
+/// positive-cost edges never collapse to zero-cost event timestamps.
+#[inline]
+fn halve_positive_preserving(x: f64) -> f64 {
+    let half = x * 0.5;
+    if half == 0.0 && x > 0.0 {
+        f64::from_bits(1)
+    } else {
+        half
+    }
+}
+
 /// Zero-cost event hook for recording growth traces in tests.
 pub(super) trait GrowthObserver {
     fn on_merge(&mut self, time: f64, edge_index: usize);
@@ -65,6 +78,7 @@ impl GrowthObserver for TraceObserver {
 /// Disjointly borrowed state required to execute one adaptive GW moat growth run.
 pub(super) struct GrowthEngine<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> {
     pub(super) graph: &'a Graph,
+    pub(super) edge_costs: &'a [f64],
     pub(super) clusters: &'a mut C,
     pub(super) edge_parts: &'a mut E,
     pub(super) heap_arena: &'a mut PairingHeapArena,
@@ -148,7 +162,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
         active_singletons: &[usize],
     ) -> Result<&'a IncidentParts, GrowthError> {
         let endpoints = self.graph.endpoints();
-        let costs = self.graph.edge_costs();
+        let costs = self.edge_costs;
         let csr = self.graph.incident_parts();
         for &node in active_singletons {
             let mut heap = PairingHeap::new();
@@ -157,7 +171,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
                 let other_node = endpoints[edge_index][(part ^ 1) & 1];
                 let cost = costs[edge_index];
                 let val = if self.clusters.is_active(other_node) {
-                    cost / 2.0
+                    halve_positive_preserving(cost)
                 } else {
                     cost
                 };
@@ -179,7 +193,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
 
     fn init_eager_edge_parts(&mut self, active_singletons: &[usize]) -> Result<(), GrowthError> {
         let endpoints = self.graph.endpoints();
-        let costs = self.graph.edge_costs();
+        let costs = self.edge_costs;
         self.clusters.materialize_all_singletons_eager();
         for (edge_index, (&[u, v], &cost)) in endpoints.iter().zip(costs).enumerate() {
             if u == v {
@@ -188,7 +202,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
             let u_active = self.clusters.get(u).active;
             let v_active = self.clusters.get(v).active;
             let (u_val, v_val) = if u_active && v_active {
-                let half = cost / 2.0;
+                let half = halve_positive_preserving(cost);
                 (half, half)
             } else if u_active {
                 (cost, 0.0)
@@ -253,7 +267,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
         let endpoints = self.graph.endpoints();
         let edge_index = next_edge_part_index / 2;
         let other_edge_part_index = next_edge_part_index ^ 1;
-        let current_edge_cost = self.graph.edge_costs()[edge_index];
+        let current_edge_cost = self.edge_costs[edge_index];
 
         let (sum_current, cur_finished_moat_sum, current_cluster_index) =
             self.get_sum_on_edge_part(endpoints, next_edge_part_index, time);
@@ -268,7 +282,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
         let remainder = current_edge_cost - sum_current - sum_other;
         let other_active = self.clusters.is_active(other_cluster_index);
         let delta = if other_active {
-            remainder / 2.0
+            halve_positive_preserving(remainder)
         } else {
             remainder
         };
@@ -712,7 +726,7 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
         debug_assert!(current_time.is_finite());
 
         let endpoints = self.graph.endpoints();
-        let costs = self.graph.edge_costs();
+        let costs = self.edge_costs;
         let mut heap = PairingHeap::new();
         incident_parts.for_each_part(node, |part| {
             if self.edge_parts.is_deleted(part) {
@@ -824,11 +838,11 @@ impl<'a, C: ClusterStore, E: EdgePartStore, O: GrowthObserver> GrowthEngine<'a, 
     }
 }
 
-/// Extracts the surviving candidate [`Forest`] in O(|T| log |T| + |merges|)
-/// without scanning all `num_nodes` vertices.
+/// Extracts the surviving candidate vertex/edge slices in O(|T| log |T| + |merges|)
+/// into reusable workspace buffers without dropping vector capacity.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn extract_candidate_forest<C: ClusterStore>(
-    graph: &Arc<Graph>,
+pub(super) fn extract_candidate_into_scratch<C: ClusterStore>(
+    graph: &Graph,
     clusters: &C,
     clusters_deactivation: &IndexedMinHeap,
     required_node: Option<usize>,
@@ -839,7 +853,7 @@ pub(super) fn extract_candidate_forest<C: ClusterStore>(
     candidate_nodes: &mut Vec<usize>,
     candidate_edges: &mut Vec<usize>,
     candidate_edge_inactive_merge: &mut Vec<usize>,
-) -> Forest {
+) {
     node_marks.reset();
     surviving_roots.clear();
     candidate_nodes.clear();
@@ -868,7 +882,37 @@ pub(super) fn extract_candidate_forest<C: ClusterStore>(
             candidate_edge_inactive_merge.push(merge_event_idx);
         }
     }
+}
 
+/// Extracts the surviving candidate [`Forest`] in O(|T| log |T| + |merges|)
+/// without scanning all `num_nodes` vertices.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_candidate_forest<C: ClusterStore>(
+    graph: &Arc<Graph>,
+    clusters: &C,
+    clusters_deactivation: &IndexedMinHeap,
+    required_node: Option<usize>,
+    phase1_edges: &[(usize, usize)],
+    node_marks: &mut EpochSet,
+    queue: &mut Vec<usize>,
+    surviving_roots: &mut Vec<usize>,
+    candidate_nodes: &mut Vec<usize>,
+    candidate_edges: &mut Vec<usize>,
+    candidate_edge_inactive_merge: &mut Vec<usize>,
+) -> Forest {
+    extract_candidate_into_scratch(
+        graph.as_ref(),
+        clusters,
+        clusters_deactivation,
+        required_node,
+        phase1_edges,
+        node_marks,
+        queue,
+        surviving_roots,
+        candidate_nodes,
+        candidate_edges,
+        candidate_edge_inactive_merge,
+    );
     Forest::new_unchecked(
         Arc::clone(graph),
         std::mem::take(candidate_nodes),

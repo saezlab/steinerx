@@ -4,8 +4,10 @@ use std::{fmt, sync::Arc};
 use crate::steiner_tree::SteinerTreeStats;
 use crate::{
     Constraint, Forest, Graph, GrowthError, MultiSourceDistances, Problem, ProblemError,
-    PruneError, ScoreError, ShortestPathError, SteinerTreeError, grow_moats,
-    growth::{GrowthWorkspace, policy::LAZY_CSR_MIN_EDGES},
+    PruneError, ScoreError, ShortestPathError, SteinerTreeError,
+    graph::{CostSlice, EdgeCostError, WeightedAdjacency, validate_and_canonicalize_edge_costs},
+    grow_moats,
+    growth::{GrowthWorkspace, InternalPruning, RawSelection, policy::lazy_csr_eligible},
     gw_prune,
     problem::{validate_and_canonicalize_prize, validate_dense_prize_len},
     score,
@@ -37,11 +39,18 @@ impl Solution {
     }
 
     /// Returns the selected acyclic subgraph as a [`Forest`].
+    ///
+    /// Note that for solves using per-query or shared edge-cost overrides
+    /// (`*_with_edge_costs`), `forest().graph().edge_costs()` still refers to
+    /// the base graph's default costs, while [`Solution::objective`] reflects
+    /// the overridden costs used for the solve.
     pub fn forest(&self) -> &Forest {
         &self.forest
     }
 
     /// Consumes the solution and returns its underlying [`Forest`].
+    ///
+    /// See [`Solution::forest`] regarding overridden edge costs.
     pub fn into_forest(self) -> Forest {
         self.forest
     }
@@ -106,6 +115,7 @@ pub struct Solver {
     growth: Option<Box<GrowthWorkspace>>,
     dijkstra: Option<Box<DijkstraWorkspace>>,
     mehlhorn: Option<Box<MehlhornScratch>>,
+    canonical_costs: Vec<f64>,
 }
 
 impl Solver {
@@ -116,6 +126,7 @@ impl Solver {
             growth: None,
             dijkstra: None,
             mehlhorn: None,
+            canonical_costs: Vec::new(),
         }
     }
 
@@ -146,9 +157,22 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
+        self.prize_collecting_tree_with_edge_costs(prizes, None, required_node, pruning)
+    }
+
+    /// Solves a prize-collecting Steiner tree problem with a dense prize slice
+    /// and optional per-query edge-cost overrides.
+    pub fn prize_collecting_tree_with_edge_costs(
+        &mut self,
+        prizes: &[f64],
+        edge_costs: Option<&[f64]>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
         let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
-        ws.solve_dense(
+        ws.solve_dense_with_costs(
             &self.graph,
+            CostSlice::from_optional(edge_costs),
             prizes,
             Constraint::Tree { required_node },
             pruning,
@@ -165,9 +189,22 @@ impl Solver {
         required_node: Option<usize>,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
+        self.prize_collecting_tree_sparse_with_edge_costs(prizes, None, required_node, pruning)
+    }
+
+    /// Solves a prize-collecting Steiner tree problem with sparse `(node_index, prize)` entries
+    /// and optional per-query edge-cost overrides.
+    pub fn prize_collecting_tree_sparse_with_edge_costs(
+        &mut self,
+        prizes: &[(usize, f64)],
+        edge_costs: Option<&[f64]>,
+        required_node: Option<usize>,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
         let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
-        ws.solve_sparse(
+        ws.solve_sparse_with_costs(
             &self.graph,
+            CostSlice::from_optional(edge_costs),
             prizes,
             Constraint::Tree { required_node },
             pruning,
@@ -181,9 +218,22 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
+        self.prize_collecting_forest_with_edge_costs(prizes, None, num_trees, pruning)
+    }
+
+    /// Solves a prize-collecting Steiner forest problem with a dense prize slice
+    /// and optional per-query edge-cost overrides.
+    pub fn prize_collecting_forest_with_edge_costs(
+        &mut self,
+        prizes: &[f64],
+        edge_costs: Option<&[f64]>,
+        num_trees: usize,
+        pruning: Pruning,
+    ) -> Result<Solution, SolveError> {
         let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
-        ws.solve_dense(
+        ws.solve_dense_with_costs(
             &self.graph,
+            CostSlice::from_optional(edge_costs),
             prizes,
             Constraint::Forest { num_trees },
             pruning,
@@ -197,45 +247,54 @@ impl Solver {
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
-        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
-        ws.solve_sparse(
-            &self.graph,
-            prizes,
-            Constraint::Forest { num_trees },
-            pruning,
-        )
+        self.prize_collecting_forest_sparse_with_edge_costs(prizes, None, num_trees, pruning)
     }
 
-    pub(crate) fn prize_collecting_tree_sparse_slices(
+    /// Solves a prize-collecting Steiner forest problem with sparse `(node_index, prize)` entries
+    /// and optional per-query edge-cost overrides.
+    pub fn prize_collecting_forest_sparse_with_edge_costs(
         &mut self,
-        nodes: &[usize],
-        prizes: &[f64],
-        required_node: Option<usize>,
-        pruning: Pruning,
-    ) -> Result<Solution, SolveError> {
-        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
-        ws.solve_sparse_slices(
-            &self.graph,
-            nodes,
-            prizes,
-            Constraint::Tree { required_node },
-            pruning,
-        )
-    }
-
-    pub(crate) fn prize_collecting_forest_sparse_slices(
-        &mut self,
-        nodes: &[usize],
-        prizes: &[f64],
+        prizes: &[(usize, f64)],
+        edge_costs: Option<&[f64]>,
         num_trees: usize,
         pruning: Pruning,
     ) -> Result<Solution, SolveError> {
         let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
-        ws.solve_sparse_slices(
+        ws.solve_sparse_with_costs(
             &self.graph,
-            nodes,
+            CostSlice::from_optional(edge_costs),
             prizes,
             Constraint::Forest { num_trees },
+            pruning,
+        )
+    }
+
+    pub(crate) fn prize_collecting_dense_to_scratch(
+        &mut self,
+        edge_costs: CostSlice<'_>,
+        prizes: &[f64],
+        constraint: Constraint,
+        pruning: InternalPruning,
+    ) -> Result<RawSelection<'_>, SolveError> {
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
+        ws.solve_dense_to_scratch(self.graph.as_ref(), edge_costs, prizes, constraint, pruning)
+    }
+
+    pub(crate) fn prize_collecting_sparse_slices_to_scratch(
+        &mut self,
+        edge_costs: CostSlice<'_>,
+        nodes: &[usize],
+        prizes: &[f64],
+        constraint: Constraint,
+        pruning: InternalPruning,
+    ) -> Result<RawSelection<'_>, SolveError> {
+        let ws = Self::ensure_growth_workspace(&self.graph, &mut self.growth)?;
+        ws.solve_sparse_slices_to_scratch(
+            self.graph.as_ref(),
+            edge_costs,
+            nodes,
+            prizes,
+            constraint,
             pruning,
         )
     }
@@ -254,13 +313,42 @@ impl Solver {
     /// (or an exact bidirectional shortest-path search for two distinct terminals),
     /// sharing the lazily initialized Dijkstra workspace with [`Solver::multi_source_distances`].
     pub fn steiner_tree(&mut self, terminals: &[usize]) -> Result<Solution, SteinerTreeError> {
+        self.steiner_tree_with_edge_costs(terminals, None)
+    }
+
+    /// Solves a mandatory-terminal Steiner tree problem with optional per-query
+    /// edge-cost overrides.
+    pub fn steiner_tree_with_edge_costs(
+        &mut self,
+        terminals: &[usize],
+        edge_costs: Option<&[f64]>,
+    ) -> Result<Solution, SteinerTreeError> {
         let graph = &self.graph;
         let dijkstra = Self::ensure_dijkstra_workspace(graph, &mut self.dijkstra)
             .map_err(crate::steiner_tree::map_capacity_err)?;
         let scratch = self
             .mehlhorn
             .get_or_insert_with(|| Box::new(MehlhornScratch::new(graph)));
-        scratch.solve(graph, dijkstra, terminals)
+        scratch.solve_with_costs(
+            graph,
+            CostSlice::from_optional(edge_costs),
+            dijkstra,
+            terminals,
+        )
+    }
+
+    pub(crate) fn steiner_tree_to_scratch(
+        &mut self,
+        terminals: &[usize],
+        edge_costs: CostSlice<'_>,
+    ) -> Result<RawSelection<'_>, SteinerTreeError> {
+        let graph = &self.graph;
+        let dijkstra = Self::ensure_dijkstra_workspace(graph, &mut self.dijkstra)
+            .map_err(crate::steiner_tree::map_capacity_err)?;
+        let scratch = self
+            .mehlhorn
+            .get_or_insert_with(|| Box::new(MehlhornScratch::new(graph)));
+        scratch.solve_to_scratch(graph.as_ref(), edge_costs, dijkstra, terminals)
     }
 
     /// Solves a mandatory-terminal Steiner tree problem and returns exploration
@@ -306,10 +394,42 @@ impl Solver {
         targets: Option<&[usize]>,
         cutoff: Option<f64>,
     ) -> Result<MultiSourceDistances, ShortestPathError> {
+        self.multi_source_distances_with_edge_costs(sources, targets, cutoff, None)
+    }
+
+    /// Computes multi-source shortest distances and Voronoi nearest-source labels
+    /// with optional per-query edge-cost overrides.
+    pub fn multi_source_distances_with_edge_costs(
+        &mut self,
+        sources: &[usize],
+        targets: Option<&[usize]>,
+        cutoff: Option<f64>,
+        edge_costs: Option<&[f64]>,
+    ) -> Result<MultiSourceDistances, ShortestPathError> {
         let graph = &self.graph;
         let dijkstra = Self::ensure_dijkstra_workspace(graph, &mut self.dijkstra)?;
-        dijkstra.search(graph, sources, targets, cutoff, true)?;
-        let costs = graph.edge_costs();
+        let costs = match edge_costs {
+            None => graph.edge_costs(),
+            Some(override_costs) => validate_and_canonicalize_edge_costs(
+                override_costs,
+                graph.num_edges(),
+                &mut self.canonical_costs,
+            )
+            .map_err(|err| match err {
+                EdgeCostError::LengthMismatch {
+                    num_edges,
+                    num_costs,
+                } => ShortestPathError::EdgeCostLengthMismatch {
+                    num_edges,
+                    num_costs,
+                },
+                EdgeCostError::InvalidCost { edge_index, cost } => {
+                    ShortestPathError::InvalidEdgeCost { edge_index, cost }
+                }
+            })?,
+        };
+        let view = WeightedAdjacency::new(graph.as_ref(), costs);
+        dijkstra.search(&view, sources, targets, cutoff, true)?;
         Ok(match targets {
             Some(tgts) => dijkstra.export_for_targets(tgts, costs),
             None => dijkstra.export_dense(costs),
@@ -395,7 +515,7 @@ fn solve_one_shot(
 ) -> Result<Solution, SolveError> {
     let num_nodes = graph.num_nodes();
     constraint.validate(num_nodes)?;
-    if graph.num_edges() >= LAZY_CSR_MIN_EDGES {
+    if lazy_csr_eligible(num_nodes, graph.num_edges()) {
         if let Some(sparse) = try_extract_sparse_prizes(num_nodes, &prizes)? {
             let mut solver = Solver::new(graph);
             return match constraint {
@@ -722,5 +842,277 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn solver_edge_cost_overrides_and_neg_zero_match_fresh_graph_bit_for_bit() {
+        use super::{SolveError, Solver};
+        use crate::{Graph, ProblemError, Pruning, ShortestPathError, SteinerTreeError};
+
+        let n = 16usize;
+        let endpoints = vec![
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 4],
+            [0, 4],
+            [1, 5],
+            [5, 6],
+            [6, 7],
+            [2, 6],
+            [4, 7],
+            [7, 8],
+            [8, 9],
+            [9, 10],
+            [10, 11],
+            [8, 11],
+            [3, 9],
+            [11, 12],
+            [12, 13],
+            [13, 14],
+            [14, 15],
+            [12, 15],
+        ];
+        let default_costs = vec![10.0; endpoints.len()];
+        let alt_costs = vec![
+            1.0, 0.5, 2.5, 1.0, 6.0, 0.75, 1.25, 0.5, 3.0, 2.0, 0.5, 1.5, 0.25, 2.0, 1.0, 4.0, 0.5,
+            0.5, 1.0, 0.5, 3.0,
+        ];
+        let mut neg_zero_costs = alt_costs.clone();
+        neg_zero_costs[0] = -0.0;
+        neg_zero_costs[7] = -0.0;
+        let mut pos_zero_costs = alt_costs.clone();
+        pos_zero_costs[0] = 0.0;
+        pos_zero_costs[7] = 0.0;
+
+        let base_graph = Arc::new(Graph::new(n, endpoints.clone(), default_costs).unwrap());
+        let alt_graph = Arc::new(Graph::new(n, endpoints.clone(), alt_costs.clone()).unwrap());
+        let zero_graph = Arc::new(Graph::new(n, endpoints, pos_zero_costs).unwrap());
+
+        let mut base_solver = Solver::new(Arc::clone(&base_graph));
+        let mut alt_solver = Solver::new(Arc::clone(&alt_graph));
+        let mut zero_solver = Solver::new(Arc::clone(&zero_graph));
+
+        let dense_prizes = vec![
+            3.0, 0.0, 2.0, 0.0, 5.0, 1.0, 0.0, 4.0, 0.0, 3.5, 0.0, 2.0, 0.0, 1.5, 0.0, 4.0,
+        ];
+        let sparse_prizes = [(0, 3.0), (4, 5.0), (7, 4.0), (15, 4.0)];
+
+        for (override_costs, ref_solver) in [
+            (alt_costs.as_slice(), &mut alt_solver),
+            (neg_zero_costs.as_slice(), &mut zero_solver),
+        ] {
+            for pruning in [Pruning::Strong, Pruning::Gw] {
+                for req in [None, Some(0), Some(7)] {
+                    let got = base_solver
+                        .prize_collecting_tree_with_edge_costs(
+                            &dense_prizes,
+                            Some(override_costs),
+                            req,
+                            pruning,
+                        )
+                        .unwrap();
+                    let exp = ref_solver
+                        .prize_collecting_tree(&dense_prizes, req, pruning)
+                        .unwrap();
+                    assert_eq!(got.node_indices(), exp.node_indices());
+                    assert_eq!(got.edge_indices(), exp.edge_indices());
+                    assert_eq!(got.objective().to_bits(), exp.objective().to_bits());
+
+                    let got_sp = base_solver
+                        .prize_collecting_tree_sparse_with_edge_costs(
+                            &sparse_prizes,
+                            Some(override_costs),
+                            req,
+                            pruning,
+                        )
+                        .unwrap();
+                    let exp_sp = ref_solver
+                        .prize_collecting_tree_sparse(&sparse_prizes, req, pruning)
+                        .unwrap();
+                    assert_eq!(got_sp.node_indices(), exp_sp.node_indices());
+                    assert_eq!(got_sp.edge_indices(), exp_sp.edge_indices());
+                    assert_eq!(got_sp.objective().to_bits(), exp_sp.objective().to_bits());
+                }
+
+                let got_f = base_solver
+                    .prize_collecting_forest_with_edge_costs(
+                        &dense_prizes,
+                        Some(override_costs),
+                        3,
+                        pruning,
+                    )
+                    .unwrap();
+                let exp_f = ref_solver
+                    .prize_collecting_forest(&dense_prizes, 3, pruning)
+                    .unwrap();
+                assert_eq!(got_f.node_indices(), exp_f.node_indices());
+                assert_eq!(got_f.edge_indices(), exp_f.edge_indices());
+                assert_eq!(got_f.objective().to_bits(), exp_f.objective().to_bits());
+            }
+
+            // Mehlhorn: 2-terminal and multi-terminal.
+            for terms in [vec![0, 15], vec![0, 4, 7, 11, 15]] {
+                let got_st = base_solver
+                    .steiner_tree_with_edge_costs(&terms, Some(override_costs))
+                    .unwrap();
+                let exp_st = ref_solver.steiner_tree(&terms).unwrap();
+                assert_eq!(got_st.node_indices(), exp_st.node_indices());
+                assert_eq!(got_st.edge_indices(), exp_st.edge_indices());
+                assert_eq!(got_st.objective().to_bits(), exp_st.objective().to_bits());
+            }
+
+            // Multi-source distances: dense, targeted, and cutoff.
+            let got_d = base_solver
+                .multi_source_distances_with_edge_costs(
+                    &[0, 12],
+                    None,
+                    Some(4.0),
+                    Some(override_costs),
+                )
+                .unwrap();
+            let exp_d = ref_solver
+                .multi_source_distances(&[0, 12], None, Some(4.0))
+                .unwrap();
+            assert_eq!(got_d, exp_d);
+        }
+
+        // Validation errors including invalid element after `-0.0` in cold canonicalization path.
+        assert!(matches!(
+            base_solver.prize_collecting_tree_with_edge_costs(
+                &dense_prizes,
+                Some(&[1.0, 2.0]),
+                None,
+                Pruning::Strong,
+            ),
+            Err(SolveError::Problem(
+                ProblemError::EdgeCostLengthMismatch { .. }
+            ))
+        ));
+        let mut neg_zero_then_bad = alt_costs.clone();
+        neg_zero_then_bad[1] = -0.0;
+        neg_zero_then_bad[5] = -0.25;
+        assert!(matches!(
+            base_solver.prize_collecting_tree_with_edge_costs(
+                &dense_prizes,
+                Some(&neg_zero_then_bad),
+                None,
+                Pruning::Strong,
+            ),
+            Err(SolveError::Problem(ProblemError::InvalidEdgeCost {
+                edge_index: 5,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            base_solver.steiner_tree_with_edge_costs(&[0, 15], Some(&neg_zero_then_bad)),
+            Err(SteinerTreeError::InvalidEdgeCost { edge_index: 5, .. })
+        ));
+        assert!(matches!(
+            base_solver.multi_source_distances_with_edge_costs(
+                &[0],
+                None,
+                None,
+                Some(&neg_zero_then_bad),
+            ),
+            Err(ShortestPathError::InvalidEdgeCost { edge_index: 5, .. })
+        ));
+    }
+
+    #[test]
+    fn workspace_repeated_prize_scale_and_unpruned_match_fresh_solves() {
+        use crate::{
+            Constraint, Graph, Problem, ProblemError, SolveError, grow_moats,
+            growth::{GrowthWorkspace, InternalPruning},
+        };
+
+        let graph = Arc::new(
+            Graph::new(
+                6,
+                vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [0, 5]],
+                vec![1.0, 3.0, 1.0, 2.0, 1.0, 5.0],
+            )
+            .unwrap(),
+        );
+        let base_prizes = vec![4.0, 0.5, 3.0, 0.0, 2.5, 1.0];
+        let mut ws = GrowthWorkspace::try_new(&graph).unwrap();
+        ws.reset_prizes();
+        ws.ingest_dense_prizes(&base_prizes).unwrap();
+
+        for scale in [0.0, 0.25, 0.5, 1.0, 2.0, 5.0] {
+            let scaled_prizes: Vec<f64> = base_prizes.iter().map(|&p| p * scale).collect();
+            let prob = Problem::tree(Arc::clone(&graph), scaled_prizes, None).unwrap();
+
+            for (internal_p, exp_sol) in [
+                (
+                    InternalPruning::Strong,
+                    super::solve(&prob, super::Pruning::Strong).unwrap(),
+                ),
+                (
+                    InternalPruning::Gw,
+                    super::solve(&prob, super::Pruning::Gw).unwrap(),
+                ),
+            ] {
+                let raw = ws
+                    .solve_ingested_to_scratch(
+                        &graph,
+                        graph.edge_costs(),
+                        scale,
+                        Constraint::Tree {
+                            required_node: None,
+                        },
+                        internal_p,
+                    )
+                    .unwrap();
+                assert_eq!(raw.nodes, exp_sol.node_indices());
+                assert_eq!(raw.edges, exp_sol.edge_indices());
+                assert_eq!(raw.num_components, exp_sol.num_components());
+                assert_eq!(raw.objective.to_bits(), exp_sol.objective().to_bits());
+            }
+
+            let raw_none = ws
+                .solve_ingested_to_scratch(
+                    &graph,
+                    graph.edge_costs(),
+                    scale,
+                    Constraint::Tree {
+                        required_node: None,
+                    },
+                    InternalPruning::None,
+                )
+                .unwrap();
+            let growth = grow_moats(&prob).unwrap();
+            assert_eq!(raw_none.nodes, growth.candidate().node_indices());
+            assert_eq!(raw_none.edges, growth.candidate().edge_indices());
+        }
+
+        // Overflowing prize * prize_scale must fail cleanly before ExactPayoff/GrowthEngine.
+        ws.reset_prizes();
+        ws.ingest_dense_prizes(&[1e300, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        assert!(matches!(
+            ws.solve_ingested_to_scratch(
+                &graph,
+                graph.edge_costs(),
+                1e20,
+                Constraint::Tree {
+                    required_node: None,
+                },
+                InternalPruning::Strong,
+            ),
+            Err(SolveError::Problem(ProblemError::InvalidPrizeScale { .. }))
+        ));
+        assert!(matches!(
+            ws.solve_ingested_to_scratch(
+                &graph,
+                graph.edge_costs(),
+                -1.0,
+                Constraint::Tree {
+                    required_node: None,
+                },
+                InternalPruning::Strong,
+            ),
+            Err(SolveError::Problem(ProblemError::InvalidPrizeScale { .. }))
+        ));
     }
 }

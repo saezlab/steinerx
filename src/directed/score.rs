@@ -68,6 +68,7 @@ pub fn score_directed(
 /// is strictly `<= exact_sum` in real arithmetic (`finish_floor()`).
 pub(crate) fn score_directed_sparse_validated_with_floor(
     selection: &Arborescence,
+    costs: &[f64],
     positive_prizes: &[(usize, f64)],
     node_marks: &mut EpochSet,
 ) -> Result<(f64, f64), DirectedScoreError> {
@@ -81,7 +82,6 @@ pub(crate) fn score_directed_sparse_validated_with_floor(
             total.add(prize);
         }
     }
-    let costs = selection.graph().edge_costs();
     for &arc in selection.edge_indices() {
         total.add(costs[arc]);
     }
@@ -97,10 +97,11 @@ pub(crate) fn score_directed_sparse_validated_with_floor(
 /// avoiding `O(num_nodes)` scans on sparse queries.
 pub(crate) fn score_directed_sparse_validated(
     selection: &Arborescence,
+    costs: &[f64],
     positive_prizes: &[(usize, f64)],
     node_marks: &mut EpochSet,
 ) -> Result<f64, DirectedScoreError> {
-    score_directed_sparse_validated_with_floor(selection, positive_prizes, node_marks)
+    score_directed_sparse_validated_with_floor(selection, costs, positive_prizes, node_marks)
         .map(|(obj, _)| obj)
 }
 

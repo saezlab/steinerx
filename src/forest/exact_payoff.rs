@@ -25,6 +25,78 @@ impl ExactPayoff {
         Self::One(if value == 0.0 { 0.0 } else { value })
     }
 
+    /// Returns `true` iff the exact value is zero.
+    #[inline]
+    pub(crate) fn is_zero(&self) -> bool {
+        matches!(self, Self::One(x) if *x == 0.0)
+    }
+
+    /// Subtracts nonnegative `other` from nonnegative `self` exactly, clamping
+    /// to zero whenever `self <= other`.
+    #[inline]
+    pub(crate) fn sub_assign_saturating(&mut self, other: &Self) {
+        if other.is_zero() {
+            return;
+        }
+        if let (Self::One(a), Self::One(b)) = (&*self, other) {
+            if *a <= *b {
+                *self = Self::One(0.0);
+            } else {
+                let (hi, lo) = two_sum(*a, -*b);
+                debug_assert!(hi.is_finite() && hi > 0.0);
+                *self = if lo == 0.0 {
+                    Self::One(hi)
+                } else {
+                    Self::Two(lo, hi)
+                };
+            }
+            return;
+        }
+        if self.cmp_exact(other) != Ordering::Greater {
+            *self = Self::One(0.0);
+            return;
+        }
+        match other {
+            Self::One(b) => {
+                self.add_f64(-*b)
+                    .expect("positive difference of finite nonnegative values cannot overflow");
+            }
+            Self::Two(b_lo, b_hi) => {
+                // Subtract the largest limb first so intermediate sums stay strictly
+                // bounded by `f64::MAX` in magnitude even when `b_lo < 0.0`.
+                self.add_f64(-*b_hi)
+                    .expect("positive difference of finite nonnegative values cannot overflow");
+                self.add_f64(-*b_lo)
+                    .expect("positive difference of finite nonnegative values cannot overflow");
+            }
+            Self::Many(b_limbs) => {
+                let mut limbs = match std::mem::replace(self, Self::One(0.0)) {
+                    Self::One(a) => {
+                        let mut v = Vec::with_capacity(b_limbs.len() + 1);
+                        if a != 0.0 {
+                            v.push(a);
+                        }
+                        v
+                    }
+                    Self::Two(lo, hi) => {
+                        let mut v = Vec::with_capacity(b_limbs.len() + 2);
+                        v.push(lo);
+                        v.push(hi);
+                        v
+                    }
+                    Self::Many(v) => v,
+                };
+                for &b in b_limbs.iter().rev() {
+                    grow_expansion(&mut limbs, -b)
+                        .expect("positive difference of finite nonnegative values cannot overflow");
+                }
+                compress_expansion(&mut limbs)
+                    .expect("compressed positive difference cannot overflow");
+                *self = Self::from_compressed_vec(limbs);
+            }
+        }
+    }
+
     /// Computes `self - cost` and returns `Some(gain)` iff the exact difference
     /// is strictly positive.
     ///
@@ -1446,5 +1518,75 @@ pub(crate) mod tests {
             assert_eq!(sums[i].clone().finish(), sums[0].clone().finish());
             assert_eq!(sums[i].finish_floor(), sums[0].finish_floor());
         }
+    }
+
+    #[test]
+    fn exact_payoff_sub_assign_saturating_matches_dyadic_oracle() {
+        let mut rng = 0x5EED_FACE_CAFE_BEEFu64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let pool = [
+            0.0,
+            f64::from_bits(1),
+            1.0,
+            2.0,
+            7.0,
+            2.0_f64.powi(56),
+            2.0_f64.powi(80),
+            2.0_f64.powi(150),
+            2.0_f64.powi(500),
+            f64::MAX / 4.0,
+            f64::MAX / 2.0,
+        ];
+
+        for _ in 0..100 {
+            let mut a = ExactPayoff::from_nonneg_f64(0.0);
+            let mut oa = ExactDyadic::zero();
+            let mut b = ExactPayoff::from_nonneg_f64(0.0);
+            let mut ob = ExactDyadic::zero();
+
+            for _ in 0..4 {
+                let va = pool[(next_u64() as usize) % pool.len()];
+                if a.add_f64(va).is_ok() {
+                    oa = oa.add(&ExactDyadic::from_f64(va));
+                }
+                let vb = pool[(next_u64() as usize) % pool.len()];
+                if b.add_f64(vb).is_ok() {
+                    ob = ob.add(&ExactDyadic::from_f64(vb));
+                }
+            }
+            // Introduce negative lower limbs via single-f64 subtractions.
+            if let Some(a2) = a.clone().into_positive_gain(1.0) {
+                a = a2;
+                oa = oa.sub(&ExactDyadic::from_f64(1.0));
+            }
+            if let Some(b2) = b.clone().into_positive_gain(2.0) {
+                b = b2;
+                ob = ob.sub(&ExactDyadic::from_f64(2.0));
+            }
+
+            let mut diff = a.clone();
+            diff.sub_assign_saturating(&b);
+            if oa.cmp_exact(&ob) == Ordering::Greater {
+                assert_eq!(ExactDyadic::from_payoff(&diff), oa.sub(&ob));
+            } else {
+                assert!(diff.is_zero());
+            }
+        }
+
+        // Explicit extreme boundary: f64::MAX minus (f64::MAX - 2.0) == 2.0.
+        let mut a = ExactPayoff::from_nonneg_f64(f64::MAX);
+        let b = ExactPayoff::from_nonneg_f64(f64::MAX)
+            .into_positive_gain(2.0)
+            .unwrap();
+        a.sub_assign_saturating(&b);
+        assert_eq!(
+            a.cmp_exact(&ExactPayoff::from_nonneg_f64(2.0)),
+            Ordering::Equal
+        );
     }
 }

@@ -27,8 +27,8 @@
 
 | Symbol | Purpose |
 | :--- | :--- |
-| `Solver(graph)` / `DiSolver(digraph)` | Reusable workspaces for repeated undirected or directed queries. |
-| `BatchSolver(graph, workers=1)` / `DiBatchSolver(digraph, workers=1)` | Parallel GIL-releasing batch solvers (dense, mapping, CSR sparse, and terminal batches). |
+| `Solver(graph)` / `DiSolver(digraph)` | Reusable workspaces for repeated undirected or directed queries, with optional per-query `edge_costs` overrides. |
+| `BatchSolver(graph, workers=1)` / `DiBatchSolver(digraph, workers=1)` | Parallel GIL-releasing batch solvers (dense, mapping, CSR sparse, and terminal batches) supporting shared 1D or per-query 2D `edge_costs` overrides and `return_masks=True`. |
 
 ## Results and errors
 
@@ -37,6 +37,7 @@
 | `Solution` | Undirected result exposing `.objective`, `.nodes`, `.edges`, `.node_indices`, `.edge_indices`, `.num_components`, `.to_networkx(...)`, and `.to_rustworkx(...)`. |
 | `DirectedSolution` | Directed result exposing `.root`, `.orientation`, `.objective`, `.dual_bound`, `.nodes`, `.edges`, `.node_indices`, `.edge_indices`, `.to_networkx(...)`, and `.to_rustworkx(...)`. |
 | `BatchSummary` / `DirectedBatchSummary` | Compact NumPy summary arrays when `return_solution=False`. |
+| `BatchMasks` / `DirectedBatchMasks` | Zero-copy dense binary `uint8` indicator matrices (`.node_mask`, `.edge_mask`) and per-query scalars when `return_masks=True`. |
 | `InfeasibleError` | `ValueError` subclass raised when required directed terminals cannot be reached from any allowed root. |
 
 ## Experimental stages
@@ -47,4 +48,4 @@
 
 ## Rust
 
-The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust API (`Graph`, `DiGraph`, `Solver`, `DiSolver`, `BatchSolver`, `DiBatchSolver`, `prize_collecting_tree`, `prize_collecting_forest`, `steiner_tree`, `prize_collecting_arborescence`, `steiner_arborescence`, `multi_source_distances`, `directed_multi_source_distances`, and stage functions in `steinerx::experimental`) with zero external crate dependencies.
+The Rust core crate (`steinerx` in `Cargo.toml`) exposes the corresponding Rust API (`Graph`, `DiGraph`, `EdgeCosts`, `Solver`, `DiSolver`, `BatchSolver`, `DiBatchSolver`, `BatchMasks`, `DirectedBatchMasks`, `prize_collecting_tree`, `prize_collecting_forest`, `steiner_tree`, `prize_collecting_arborescence`, `steiner_arborescence`, `multi_source_distances`, `directed_multi_source_distances`, and stage functions in `steinerx::experimental`) with zero external crate dependencies.

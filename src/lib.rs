@@ -92,15 +92,17 @@ mod storage;
 #[cfg(test)]
 mod growth_tests;
 
-pub use batch::{BatchError, BatchSolver, BatchSummary, SparsePrizeBatch, TerminalBatch};
+pub use batch::{
+    BatchError, BatchMasks, BatchSolver, BatchSummary, SparsePrizeBatch, TerminalBatch,
+};
 pub use digraph::{DiGraph, Orientation};
 pub use directed::{
     Arborescence, ArborescenceError, DiBatchSolver, DiSolver, DirectedBatchError,
-    DirectedBatchSummary, DirectedSolution, DirectedSolveError, DirectedSolveOptions, Extractor,
-    RootSpec, prize_collecting_arborescence, steiner_arborescence,
+    DirectedBatchMasks, DirectedBatchSummary, DirectedSolution, DirectedSolveError,
+    DirectedSolveOptions, Extractor, RootSpec, prize_collecting_arborescence, steiner_arborescence,
 };
 pub use forest::{Forest, ForestError};
-pub use graph::{Graph, GraphError};
+pub use graph::{EdgeCosts, Graph, GraphError};
 #[cfg(feature = "petgraph")]
 pub use petgraph_adapter::{PetgraphDiSnapshot, PetgraphMapError, PetgraphSnapshot};
 pub use shortest_path::{
