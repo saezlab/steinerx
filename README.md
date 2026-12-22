@@ -60,6 +60,21 @@ For [directed trees](docs/guide.md#directed-trees), use `DiGraph` and choose pat
 
 **How far from optimal?** The 28–80× comparison uses `steinerpy` with `exact=False`. In a separate [comparison against its exact HiGHS solver](benchmarks/README.md#directed-optimality-gaps), SteinerX matched **16 of 36** fixed-root optima within tolerance on synthetic graphs with 88–90 vertices. The median gap was **0.35%**. The worst gap was **43.08%** on an adversarial shared-hub graph.
 
+### How big of a network can it handle?
+
+Measured on a 32 GB laptop (Apple M5). Every standard human interactome fits easily in memory and runs in seconds; directed runtimes depend mainly on how many feedback loops are in the network rather than memory.
+
+| Use case | Network size tested | Typical runtime | Peak RAM |
+|---|---|---:|---:|
+| Human STRING v12.0 (full, 500 hit genes) | 19.6k proteins / 6.9M edges | ~2 s | 0.5 GB |
+| Human STRING v12.0 (full, all genes scored) | 19.6k proteins / 6.9M edges | ~15–18 s | 0.7–0.9 GB |
+| Large undirected knowledge graph (500 hits) | 10M nodes / 50M edges | ~3 s | 3.3 GB |
+| Directed signaling pathways (fixed root) | 3M nodes / 9.5M arcs | <0.01 s | 0.5 GB |
+| Directed PKN with feedback loops (fixed root) | 150k nodes / 666k arcs | ~5–6 s | 0.06 GB |
+| Directed PPI + GRN hybrid (fixed root) | 60k nodes / 450k arcs | ~4 s | 0.04 GB |
+
+See the [large-scale biological benchmarks](benchmarks/README.md#large-scale-biological-networks-and-capacity-limits) for prize-regime breakdowns, directed dual-gap bounds, and reproduction commands.
+
 [Full benchmarks](benchmarks/README.md) include results by problem type, memory use, scaling plots and reproduction commands.
 
 ## More resources

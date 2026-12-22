@@ -17,3 +17,4 @@ dist/
 !/docs/api.md
 !/docs/methods.md
 /benchmarks/results/
+/benchmarks/data/

@@ -7,6 +7,7 @@
 | Prize-collecting trees and forests | [Python vs C++](#python-solve-times) · [Native runs and memory](#native-solve-times) · [Solution quality](#validate-parity-and-solution-quality) · [Scaling plots](#reproducible-scalability-benchmarks-and-plots) |
 | Mandatory-terminal trees | [NetworkX comparison](#steiner-trees-vs-networkx) · [Localized searches](#measure-localized-mehlhorn-steiner-trees) |
 | Directed trees | [Optimality gaps](#directed-optimality-gaps) · [Exact solver and filtering](#directed-trees-vs-highs) · [Heuristic comparison](#directed-heuristics) · [Larger graphs and batches](#directed-scaling) |
+| Large-scale biological limits | [Capacity guide & STRING v12.0](#large-scale-biological-networks-and-capacity-limits) · [Undirected up to 50M edges](#undirected-biological-frontier-up-to-50m-edges) · [Directed frontier](#directed-biological-pkn-frontier) · [Planted recovery](#planted-pathway-recovery-and-how-optimality-is-checked-at-scale) |
 
 Run commands from the repository root. The results below come from optimized builds. Compare timings within a workload because graph setup, query counts and reference solvers vary.
 
@@ -418,3 +419,108 @@ Suite 3 — Biological PKN scalability (`n = 1k..15k`, warm `DiSolver`, 50 heavy
 - **Parallel batches (`bio_bowtie_pkn`, `n = 5,000`, `m = 21,254`):**
   - `Rooted DPCST (Q=64)`: `436.5 ms` (1w) $\to$ `240.8 ms` (2w, **1.81x**) $\to$ `136.2 ms` (4w, **3.21x**) $\to$ `94.3 ms` (8w, **4.63x**, **`678.6 QPS`**), bit-for-bit identical objectives.
   - `Cand(8) DPCST (Q=16)`: `908.8 ms` (1w) $\to$ `523.9 ms` (2w, **1.73x**) $\to$ `314.8 ms` (4w, **2.89x**) $\to$ `201.7 ms` (8w, **4.51x**, **`79.3 QPS`**).
+
+## Large-scale biological networks and capacity limits
+
+```bash
+# Synthetic biological frontier (offline, runs native Rust bench in isolated subprocesses):
+pixi run python benchmarks/bench_large_scale.py --suites undirected,directed,regimes,planted --preset full
+
+# Real human STRING v12.0 interactome (CC BY 4.0; downloads ~79 MB on demand into gitignored benchmarks/data/):
+pixi run python benchmarks/bench_large_scale.py --suites string --timeout 60
+```
+
+`benchmarks/bench_large_scale.py` runs the zero-dependency Rust harness `benches/scale_frontier.rs` with one `(topology, size, regime, root_mode)` per fresh subprocess so OS peak RSS (`getrusage`) and live graph RSS (`mach_task_basic_info` / `/proc/self/statm`) stay uncontaminated. All results below were measured on a **32 GB Apple M5** (`macOS-27.2.1-arm64`, `rustc 1.100.1 --release`).
+
+### Plain-language summary
+
+- **Undirected networks (STRING, BioGRID, co-expression, knowledge graphs):** Memory is the main scaling factor (~33–37 B/edge for the immutable `Graph` + CSR, ~55–205 B/edge peak RSS depending on prize density). The full unfiltered human **STRING v12.0** interactome (19,622 proteins, 6.86M unique edges) solves in **~1–2 s** (~0.5 GB RAM) for 20–500 hit genes, or **~15–18 s** (<1 GB RAM) when every protein carries a score. On sparse/omics queries, synthetic scale-free graphs up to **50M edges (10M nodes)** solve in **0.3–2.9 s** using **2.7–3.3 GB RAM**.
+- **Directed networks (OmniPath, Reactome, TF–target GRNs):** Memory use is small (<100 MB on typical human networks), so runtime depends mainly on how strongly connected (cyclic) the network is. Mostly feed-forward signaling pathways scale to **millions of arcs** in **milliseconds**; mixed signaling + GRN bowties with cyclic kinase cores scale to **~150k nodes / 666k arcs** in **~5 s**; heavily bidirectional PPI+GRN hybrids scale to **~60k nodes / 450k arcs** in **~4 s**. Searching multiple candidate or automatic roots scales roughly linearly with the number of roots tested.
+
+### Real human STRING v12.0 interactome
+
+Data adapted from the [STRING database](https://string-db.org/) v12.0 (`9606.protein.links.v12.0.txt.gz`), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Symmetric pairs `(A, B)` / `(B, A)` are deduplicated to unique undirected edges and transformed with edge cost $-\ln(\text{combined\_score} / 1000)$ (clipped to `[1e-4, 0.9999]`).
+
+| STRING Cutoff | $n$ | $m$ (unique) | Regime | Build | Cold | Warm Median | Graph RSS | Peak RSS | B/edge | Selected Nodes |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `>= 900` | 19.6k | 100.9k | `omics_500` | 0.6 ms | 39.3 ms | 39.0 ms | 6.2 MB | 15.4 MB | 160 | 820 |
+| `>= 900` | 19.6k | 100.9k | `dense_100pct` | 0.6 ms | 113.2 ms | 93.0 ms | 5.8 MB | 21.7 MB | 225 | 9,339 |
+| `>= 900` | 19.6k | 100.9k | `mandatory_20` | 0.5 ms | 5.1 ms | 3.6 ms | 6.1 MB | 7.7 MB | 80 | 91 |
+| `>= 700` | 19.6k | 236.9k | `omics_500` | 1.3 ms | 123.8 ms | 112.5 ms | 10.4 MB | 27.0 MB | 119 | 1,129 |
+| `>= 700` | 19.6k | 236.9k | `dense_100pct` | 2.3 ms | 439.8 ms | 381.3 ms | 10.4 MB | 37.9 MB | 168 | 12,899 |
+| `>= 700` | 19.6k | 236.9k | `mandatory_20` | 1.7 ms | 12.4 ms | 23.1 ms | 12.6 MB | 13.8 MB | 61 | 107 |
+| `>= 400` | 19.6k | 929.5k | `omics_500` | 7.6 ms | 748.2 ms | 850.4 ms | 31.9 MB | 82.7 MB | 93 | 1,450 |
+| `>= 400` | 19.6k | 929.5k | `dense_100pct` | 4.7 ms | 1.40 s | 1.53 s | 31.6 MB | 113.2 MB | 128 | 17,612 |
+| `>= 400` | 19.6k | 929.5k | `mandatory_20` | 5.5 ms | 37.7 ms | 39.6 ms | 31.8 MB | 33.2 MB | 37 | 102 |
+| **`>= 150` (full)** | **19.6k** | **6.86M** | `mandatory_20` | 32.4 ms | 296.1 ms | **240.0 ms** | 212.7 MB | **214.2 MB** | **33** | 116 |
+| **`>= 150` (full)** | **19.6k** | **6.86M** | `sparse_20` | 40.4 ms | 1.26 s | **1.11 s** | 212.9 MB | **525.8 MB** | **80** | 116 |
+| **`>= 150` (full)** | **19.6k** | **6.86M** | `omics_500` | 35.4 ms | 1.86 s | **2.05 s** | 212.5 MB | **547.6 MB** | **84** | 1,510 |
+| **`>= 150` (full)** | **19.6k** | **6.86M** | `dense_25pct` | 34.5 ms | 8.23 s | **11.46 s** | 212.5 MB | **812.1 MB** | **124** | 7,417 |
+| **`>= 150` (full)** | **19.6k** | **6.86M** | `dense_100pct` | 37.1 ms | 16.76 s | **17.99 s** | 212.5 MB | **749.8 MB** | **115** | 19,246 |
+
+- **Python API (`Graph.from_arrays` + `Solver`) on STRING v12.0:**
+  - `>= 700` (236.9k edges): build **3.6 ms**, `omics_500` warm **98.2 ms**, `dense_100pct` **195.2 ms**, peak **77.1 MB**.
+  - `>= 400` (929.5k edges): build **8.5 ms**, `omics_500` warm **613.0 ms**, `dense_100pct` **1.41 s**, peak **165.8 MB**.
+  - `>= 150` (6.86M edges): build **61.6 ms**, `omics_500` warm **2.87 s**, `dense_100pct` **15.11 s**, peak **939.5 MB**.
+- **Bidirected `DiSolver` stress test on STRING (expanded to antiparallel arcs, giant SCC):**
+  - `>= 900` (201.7k arcs): `sparse_20` **335.0 ms** (16.0 MB, **0.21%** dual gap); `omics_200` **433.0 ms** (16.1 MB, **0.13%** dual gap).
+  - `>= 700` (473.9k arcs): `sparse_20` **1.91 s** (32.7 MB, **0.04%** dual gap); `omics_200` **2.15 s** (33.1 MB, **0.09%** dual gap).
+
+### Undirected biological frontier (up to 50M edges)
+
+| Topology | Regime | $n$ | $m$ | Build | Solve (warm / 1q) | Graph RSS | Peak RSS | B/edge | Selected Nodes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bio_ppi_scalefree` | `sparse_20` | 1.00M | 5.00M | 33.6 ms | 38.0 ms | 177.7 MB | 283.6 MB | 60 | 54 |
+| `bio_ppi_scalefree` | `sparse_20` | 4.00M | 20.00M | 176.0 ms | 186.5 ms | 704.1 MB | 1.11 GB | 58 | 68 |
+| `bio_ppi_scalefree` | `sparse_20` | **10.00M** | **50.00M** | 579.0 ms | **324.8 ms** *(1q)* | 1.76 GB | **2.66 GB** | **56** | 56 |
+| `bio_ppi_scalefree` | `omics_500` | 1.00M | 5.00M | 33.7 ms | 708.0 ms | 177.7 MB | 424.5 MB | 89 | 1,093 |
+| `bio_ppi_scalefree` | `omics_500` | 4.00M | 20.00M | 189.1 ms | 2.43 s | 704.1 MB | 1.50 GB | 79 | 1,248 |
+| `bio_ppi_scalefree` | `omics_500` | **10.00M** | **50.00M** | 522.5 ms | **2.88 s** *(1q)* | 1.76 GB | **3.26 GB** | **69** | 1,204 |
+| `bio_ppi_scalefree` | `mandatory_20` | 4.00M | 20.00M | 157.2 ms | 174.4 ms | 837.7 MB | 973.6 MB | 51 | 104 |
+| `bio_ppi_scalefree` | `dense_25pct` | 500k | 5.00M | — | 5.53 s | — | 801.9 MB | 168 | 147,262 |
+| `bio_ppi_scalefree` | `dense_100pct` | 1.00M | 5.00M | 36.3 ms | 15.18 s *(1q)* | 177.7 MB | 1.01 GB | 212 | 905,074 |
+| `bio_modular_pathways` | `omics_500` | 4.00M | 19.96M | 29.7 ms | 16.96 s | 825.5 MB | 1.99 GB | 105 | 884 |
+| `bio_modular_pathways` | `dense_25pct` | 1.25M | 6.23M | 9.9 ms | 11.24 s | 259.4 MB | 1.28 GB | 215 | 330,844 |
+| `bio_dense_ppi` | `omics_500` | 20k | 10.00M | 36.9 ms | 463.9 ms | 728.6 MB | 923.3 MB | 97 | 788 |
+| `bio_dense_ppi` | `dense_100pct` | 20k | 10.00M | 38.5 ms | 4.35 s | 728.6 MB | 1.35 GB | 141 | 20,000 |
+
+### Directed biological PKN frontier
+
+| Topology | Regime | Root | $n$ | $m$ | Build | Cold | Warm Median | Peak RSS | Certified Dual Gap | Selected Nodes |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bio_signaling_modules` | `sparse_20` | `fixed` | 1.50M | 4.75M | 24.7 ms | 1.9 ms | 0.2 ms | 272.4 MB | 1.06% | 22 |
+| `bio_signaling_modules` | `omics_200` | `fixed` | **3.00M** | **9.54M** | 50.6 ms | 3.4 ms | **0.5 ms** | 542.3 MB | **0.36%** | 190 |
+| `bio_signaling_modules` | `omics_500` | `fixed` | 800k | 2.53M | 13.2 ms | 1.7 ms | 0.7 ms | 147.7 MB | 1.10% | 473 |
+| `bio_signaling_modules` | `omics_200` | `cand8` | 800k | 2.53M | 3.2 ms | 12.0 ms | 0.7 ms | 156.3 MB | — | 261 |
+| `bio_bowtie_pkn` | `sparse_20` | `fixed` | 50k | 216.6k | 0.2 ms | 650.9 ms | 764.5 ms | 20.3 MB | 0.93% | 39 |
+| `bio_bowtie_pkn` | `sparse_20` | `fixed` | **150k** | **666.4k** | 4.1 ms | 5.33 s | **4.61 s** | 55.7 MB | **0.53%** | 40 |
+| `bio_bowtie_pkn` | `omics_200` | `fixed` | **150k** | **666.4k** | 4.2 ms | 6.70 s | **5.91 s** | 55.8 MB | **0.47%** | 277 |
+| `bio_bowtie_pkn` | `omics_500` | `fixed` | **150k** | **666.4k** | 4.1 ms | 7.63 s | **6.54 s** | 55.9 MB | **0.39%** | 668 |
+| `bio_bowtie_pkn` | `omics_200` | `cand8` | 50k | 216.6k | 0.3 ms | 6.49 s | 5.98 s | 21.5 MB | — | 287 |
+| `bio_bowtie_pkn` | `omics_200` | `any16` | 50k | 216.6k | 0.3 ms | 17.31 s | 16.82 s | 24.7 MB | — | 286 |
+| `bio_hybrid_ppi_grn` | `omics_200` | `fixed` | 20k | 149.4k | 0.2 ms | 528.7 ms | 380.3 ms | 15.2 MB | 1.10% | 321 |
+| `bio_hybrid_ppi_grn` | `omics_200` | `fixed` | **60k** | **448.8k** | 2.6 ms | 19.74 s | **4.02 s** | 37.1 MB | **1.50%** | 295 |
+| `bio_hybrid_ppi_grn` | `omics_500` | `fixed` | **60k** | **448.8k** | 0.6 ms | 17.56 s | **2.80 s** | 37.0 MB | **1.54%** | 712 |
+| `bio_hybrid_ppi_grn` | `omics_200` | `cand8` | 20k | 149.4k | 0.2 ms | 12.42 s | 11.15 s | 16.0 MB | — | 292 |
+
+### Prize-regime phase sweep ($\beta$ scaling)
+
+- **Undirected `bio_ppi_scalefree` ($n = 500\text{k}, m = 5.00\text{M}$):** `beta_low` (0% collected) **18.1 ms** (261 MB) → `beta_mid` (82% collected) **468.1 ms** (376 MB) → `beta_high` (100% collected) **424.7 ms** (409 MB); `omics_2pct` (10k prizes, 86% collected) **1.60 s** (507 MB); `dense_25pct` **5.53 s** (802 MB); `dense_100pct` **11.62 s** (747 MB); `mandatory_20` **25.6 ms** (197 MB); `mandatory_200` **134.4 ms** (201 MB).
+- **Directed `bio_bowtie_pkn` ($n = 50\text{k}, m = 219.8\text{k}$, fixed root):** `beta_low` **2.0 ms** (0.00% dual gap) → `beta_mid` **413.0 ms** (0.12% dual gap) → `beta_high` **455.4 ms** (0.47% dual gap); `mandatory_20` **596.3 ms** (0.34% dual gap); `mandatory_100` **703.5 ms** (0.66% dual gap).
+
+### Planted-pathway recovery and how optimality is checked at scale
+
+Exact MIP solvers (`steinerpy` / HiGHS) cannot run on million-edge graphs. At large scale, solution quality is checked in two independent ways without a MIP solver:
+
+1. **Certified dual lower bounds (directed, fixed root):** Every fixed-root directed solve returns `solution.dual_bound` ($L \le \text{OPT}$), computed with directed-rounding-safe arithmetic. The reported dual gap $100(U - L)/L$ is a valid mathematical upper bound on distance from the true optimum at any graph size.
+2. **Planted ground-truth pathways (undirected & directed, up to 10M edges):** A 40-node branching signaling tree $T^*$ is embedded inside a large biological background with 1,000 decoy prizes. In `exact` mode, every planted edge costs `0.05–0.10` (total tree cost $\le 3.9$), every background edge costs $\ge 4.5$, decoy prizes are `0.1–0.8`, and planted leaf prizes are `6.0–10.0`. Adding any decoy vertex costs at least one background edge ($\ge 4.5$) for at most $0.8$ prize, and using any background chord exceeds the cost of the entire planted tree—so $T^*$ is provably the unique global optimum by construction. This verifies large-scale signal recovery rather than worst-case adversarial performance; `hard` mode keeps the generator's natural overlapping background costs (`[0.4, 5.0]`) against planted edges (`[0.15, 0.45]`).
+
+| Kind | Topology | Mode | $m$ | Solve | Peak RSS | Gap vs. Planted | Dual Gap | Node F1 | Edge F1 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `planted_undirected` | `bio_ppi_scalefree` | `exact` | 1.00M | 5.4 ms | 41.8 MB | 0.00% | — | 1.000 | 1.000 |
+| `planted_undirected` | `bio_ppi_scalefree` | `exact` | 5.00M | 28.0 ms | 183.7 MB | 0.00% | — | 1.000 | 1.000 |
+| `planted_undirected` | `bio_ppi_scalefree` | `exact` | **10.00M** | **62.8 ms** | 361.9 MB | **0.00%** | — | **1.000** | **1.000** |
+| `planted_undirected` | `bio_ppi_scalefree` | `hard` | 5.00M | 27.5 ms | 183.8 MB | 0.00% | — | 1.000 | 1.000 |
+| `planted_directed` | `bio_signaling_modules` | `exact` | **2.53M** | **15.6 ms** | 151.7 MB | **0.00%** | **0.00%** | **1.000** | **1.000** |
+| `planted_directed` | `bio_bowtie_pkn` | `exact` | **1.09M** | **24.0 ms** | 82.2 MB | **0.00%** | **0.00%** | **1.000** | **1.000** |
+| `planted_directed` | `bio_bowtie_pkn` | `hard` | 522.7k | 9.8 ms | 39.8 MB | 0.00% | 0.00% | 1.000 | 1.000 |

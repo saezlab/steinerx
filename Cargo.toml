@@ -47,6 +47,11 @@ harness = false
 test = false
 required-features = ["bench-internals"]
 
+[[bench]]
+name = "scale_frontier"
+harness = false
+test = false
+
 [profile.release]
 # Disable Cargo's default debuginfo stripping on release artifacts to prevent
 # Mach-O LINKEDIT string-pool misalignment when building cdylib wheels with
