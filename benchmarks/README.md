@@ -41,7 +41,7 @@ Each run writes `metadata.json` (git commits for SteinerX and `pcst_fast`, `rust
 
 1. `fig1_size_scaling`: Log-log runtime vs edges $m$ (with $O(m \log n)$ slope guide) and speedup ratio across **2D Grid**, **Barabási–Albert**, **Erdős–Rényi**, and **2D Geometric k-NN**.
 2. `fig2_memory_scaling`: Peak RSS (MB) scaling across all four topologies (native C++, native Rust, and Python NumPy).
-3. `fig3_density_and_sparsity`: Edge-density sensitivity ($\bar{d} \in \{3, 6, 12, 24, 48\}$) and terminal-sparsity sweeps for both Barabási–Albert and 2D Grid (sparse GraphRAG 5 terminals → dense), comparing Rust and Python NumPy across `strong` and `gw` pruning.
+3. `fig3_density_and_sparsity`: Edge-density sensitivity ($\bar{d} \in \lbrace 3, 6, 12, 24, 48 \rbrace$) and terminal-sparsity sweeps for both Barabási–Albert and 2D Grid (sparse GraphRAG 5 terminals → dense), comparing Rust and Python NumPy across `strong` and `gw` pruning.
 4. `fig4_repeated_queries`: Cumulative wall time and speedup over $Q = 1 \dots 32/64$ queries on a shared graph, comparing native C++ `pcst_fast` against SteinerX Rust, Python NumPy, and Python Labeled (plus Python `pcst_fast` automatically when importable).
 5. `fig5_modes_summary`: Speedup across problem constraints (`unrooted`, `rooted`, `4-tree forest`, `16-tree forest`) and pruning modes (`strong`, `gw`) for both Rust and Python NumPy.
 
@@ -292,7 +292,7 @@ pixi run -e bench-exact python benchmarks/compare_steinerpy.py --sizes 60 90 120
 - **`cyclic`:** directed Erdős–Rényi digraphs with a rooted spanning backbone and cycles (average out-degree $\approx 6$).
 - **`layered_dag`:** 5-layer feed-forward signaling cascade DAGs (receptors $\to$ adaptors $\to$ kinases $\to$ downstream transcription factors), with mandatory terminals and prizes concentrated in downstream layers so unrooted solves must identify upstream branching roots.
 
-For every instance, the script independently validates that SteinerX returns a feasible directed arborescence in the source NetworkX `DiGraph` with exact objective matching edge costs plus omitted prizes, verifies dual lower-bound soundness ($\text{LB} \le \text{OPT}$), and on all rooted instances (`DST` with $k = 10$ mandatory terminals and `DPCST` with $\sim 25\%$ prized nodes) applies certified reduced-cost arc elimination (`dual.reduced_costs <= dual.gap_upper_bound(sol.objective)`) before re-solving the pruned graph with HiGHS, asserting exact optimum preservation (`|OPT_pruned - OPT| <= 1e-5`).
+For every instance, the script independently validates that SteinerX returns a feasible directed arborescence in the source NetworkX `DiGraph` with exact objective matching edge costs plus omitted prizes, verifies dual lower-bound soundness ($\text{LB} \le \text{OPT}$), and on all rooted instances (`DST` with $k = 10$ mandatory terminals and `DPCST` with ~25% prized nodes) applies certified reduced-cost arc elimination (`dual.reduced_costs <= dual.gap_upper_bound(sol.objective)`) before re-solving the pruned graph with HiGHS, asserting exact optimum preservation (`|OPT_pruned - OPT| <= 1e-5`).
 
 ### Verified directed exact-MIP results (Apple M5, Python 3.13, `steinerpy 1.1.0` / HiGHS, single-threaded)
 
@@ -439,7 +439,7 @@ pixi run python benchmarks/bench_large_scale.py --suites string --timeout 60
 
 ### Real human STRING v12.0 interactome
 
-Data adapted from the [STRING database](https://string-db.org/) v12.0 (`9606.protein.links.v12.0.txt.gz`), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Symmetric pairs `(A, B)` / `(B, A)` are deduplicated to unique undirected edges and transformed with edge cost $-\ln(\text{combined\_score} / 1000)$ (clipped to `[1e-4, 0.9999]`).
+Data adapted from the [STRING database](https://string-db.org/) v12.0 (`9606.protein.links.v12.0.txt.gz`), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Symmetric pairs `(A, B)` / `(B, A)` are deduplicated to unique undirected edges and transformed from `combined_score` with edge cost $-\ln(\text{score} / 1000)$ (clipped to `[1e-4, 0.9999]`).
 
 | STRING Cutoff | $n$ | $m$ (unique) | Regime | Build | Cold | Warm Median | Graph RSS | Peak RSS | B/edge | Selected Nodes |
 |---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
@@ -513,7 +513,7 @@ Data adapted from the [STRING database](https://string-db.org/) v12.0 (`9606.pro
 Exact MIP solvers (`steinerpy` / HiGHS) cannot run on million-edge graphs. At large scale, solution quality is checked in two independent ways without a MIP solver:
 
 1. **Certified dual lower bounds (directed, fixed root):** Every fixed-root directed solve returns `solution.dual_bound` ($L \le \text{OPT}$), computed with directed-rounding-safe arithmetic. The reported dual gap $100(U - L)/L$ is a valid mathematical upper bound on distance from the true optimum at any graph size.
-2. **Planted ground-truth pathways (undirected & directed, up to 10M edges):** A 40-node branching signaling tree $T^*$ is embedded inside a large biological background with 1,000 decoy prizes. In `exact` mode, every planted edge costs `0.05–0.10` (total tree cost $\le 3.9$), every background edge costs $\ge 4.5$, decoy prizes are `0.1–0.8`, and planted leaf prizes are `6.0–10.0`. Adding any decoy vertex costs at least one background edge ($\ge 4.5$) for at most $0.8$ prize, and using any background chord exceeds the cost of the entire planted tree—so $T^*$ is provably the unique global optimum by construction. This verifies large-scale signal recovery rather than worst-case adversarial performance; `hard` mode keeps the generator's natural overlapping background costs (`[0.4, 5.0]`) against planted edges (`[0.15, 0.45]`).
+2. **Planted ground-truth pathways (undirected & directed, up to 10M edges):** A 40-node branching signaling tree $T^{\ast}$ is embedded inside a large biological background with 1,000 decoy prizes. In `exact` mode, every planted edge costs `0.05–0.10` (total tree cost $\le 3.9$), every background edge costs $\ge 4.5$, decoy prizes are `0.1–0.8`, and planted leaf prizes are `6.0–10.0`. Adding any decoy vertex costs at least one background edge ($\ge 4.5$) for at most $0.8$ prize, and using any background chord exceeds the cost of the entire planted tree—so $T^{\ast}$ is provably the unique global optimum by construction. This verifies large-scale signal recovery rather than worst-case adversarial performance; `hard` mode keeps the generator's natural overlapping background costs (`[0.4, 5.0]`) against planted edges (`[0.15, 0.45]`).
 
 | Kind | Topology | Mode | $m$ | Solve | Peak RSS | Gap vs. Planted | Dual Gap | Node F1 | Edge F1 |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|

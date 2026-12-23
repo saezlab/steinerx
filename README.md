@@ -58,6 +58,8 @@ For [directed trees](docs/guide.md#directed-trees), use `DiGraph` and choose pat
 | [Mandatory terminals](benchmarks/README.md#steiner-trees-vs-networkx), 2k–16k vertices | Reused `Solver` vs NetworkX Mehlhorn | **69–175×** |
 | [Directed trees](benchmarks/README.md#directed-heuristics), five synthetic graph families near 1k vertices | SteinerX vs `steinerpy` heuristic | **28–80×** |
 
+*Warm NumPy queries* measure repeated solves with NumPy prize arrays on an already-built `Graph`, excluding one-time graph construction and first-call startup overhead.
+
 **How far from optimal?** The 28–80× comparison uses `steinerpy` with `exact=False`. In a separate [comparison against its exact HiGHS solver](benchmarks/README.md#directed-optimality-gaps), SteinerX matched **16 of 36** fixed-root optima within tolerance on synthetic graphs with 88–90 vertices. The median gap was **0.35%**. The worst gap was **43.08%** on an adversarial shared-hub graph.
 
 ### How big of a network can it handle?
@@ -80,6 +82,8 @@ See the [large-scale biological benchmarks](benchmarks/README.md#large-scale-bio
 ## More resources
 
 [Notebook](examples/quickstart.ipynb) · [NetworkX](docs/guide.md#networkx-integration) · [rustworkx](docs/guide.md#rustworkx-integration) · [Rust and petgraph](docs/guide.md#rust-and-petgraph) · [Development](docs/guide.md#development) · [How to cite](docs/methods.md#how-to-cite)
+
+Need exact optimal solutions or additional Steiner variants? See [`steinerpy`](https://github.com/berendmarkhorst/SteinerPy) (also used as our directed benchmark reference).
 
 Early alpha (`0.2.1`). APIs may change before `1.0`.
 
