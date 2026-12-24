@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "steinerx"
-version = "0.2.1"
+version = "0.2.2"
 description = "Fast Steiner tree, prize-collecting Steiner, and shortest-path routines implemented in Rust"
 readme = "README.md"
 license = "MIT"
