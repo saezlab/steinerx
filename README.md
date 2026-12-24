@@ -1,4 +1,4 @@
-# SteinerX
+<h1><img src="assets/logo.svg" alt="SteinerX" width="182" height="48"></h1>
 
 Find low-cost trees and forests in weighted networks with Python or Rust. Connect required vertices, let the solver decide which optional ones are worth reaching, or follow directed paths from a common root.
 

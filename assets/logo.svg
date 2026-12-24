@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 10 166 44" width="182" height="48" role="img" aria-labelledby="title desc">
+  <title id="title">SteinerX</title>
+  <desc id="desc">SteinerX wordmark where the X is formed by an exact 120-degree four-terminal Steiner tree through two hollow bridge nodes.</desc>
+  <style>
+    .ink { fill: #172038 }
+    .grad-a { stop-color: #4f46e5 }
+    .grad-b { stop-color: #7c3aed }
+    .bridge { stroke: #5850ec }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #f0f3ff }
+      .grad-a { stop-color: #8b85ff }
+      .grad-b { stop-color: #c084fc }
+      .bridge { stroke: #9d97ff }
+    }
+  </style>
+  <defs>
+    <linearGradient id="steinerGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4f46e5" class="grad-a"/>
+      <stop offset="100%" stop-color="#7c3aed" class="grad-b"/>
+    </linearGradient>
+    <mask id="bridgeCutout" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#ffffff"/>
+      <circle cx="26.12" cy="32" r="3.6" fill="#000000"/>
+      <circle cx="37.88" cy="32" r="3.6" fill="#000000"/>
+    </mask>
+  </defs>
+  <text x="130" y="46" text-anchor="end" class="ink"
+        font-family="Inter, -apple-system, BlinkMacSystemFont, Helvetica Neue, Helvetica, Arial, sans-serif"
+        font-size="40" font-weight="700" letter-spacing="-1.3">Steiner</text>
+  <g transform="translate(127, 11.7) scale(0.62)">
+    <path d="M14 11 L26.12 32 L14 53 M50 11 L37.88 32 L50 53 M26.12 32 L37.88 32"
+          fill="none" stroke="url(#steinerGrad)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"
+          mask="url(#bridgeCutout)"/>
+    <g fill="url(#steinerGrad)">
+      <circle cx="14" cy="11" r="5.3"/>
+      <circle cx="50" cy="11" r="5.3"/>
+      <circle cx="14" cy="53" r="5.3"/>
+      <circle cx="50" cy="53" r="5.3"/>
+    </g>
+    <g fill="none" class="bridge" stroke="#5850ec" stroke-width="2.5">
+      <circle cx="26.12" cy="32" r="3.6"/>
+      <circle cx="37.88" cy="32" r="3.6"/>
+    </g>
+  </g>
+</svg>
