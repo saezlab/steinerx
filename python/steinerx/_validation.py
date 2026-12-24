@@ -129,10 +129,19 @@ def _validate_batch_return_mode(
     *,
     return_solution: bool,
     return_masks: bool,
+    return_counts: bool = False,
 ) -> None:
+    if return_masks and return_counts:
+        raise ValueError(
+            "return_masks=True cannot be combined with return_counts=True"
+        )
     if return_masks and not return_solution:
         raise ValueError(
             "return_masks=True cannot be combined with return_solution=False"
+        )
+    if return_counts and not return_solution:
+        raise ValueError(
+            "return_counts=True cannot be combined with return_solution=False"
         )
 
 

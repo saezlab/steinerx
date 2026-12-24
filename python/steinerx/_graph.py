@@ -47,6 +47,7 @@ class Graph:
         "_label_to_index",
         "_source_edge_ids",
         "_strict_int_labels",
+        "_degrees_cache",
     )
 
     def __init__(
@@ -63,6 +64,7 @@ class Graph:
         self._label_to_index = label_to_index
         self._source_edge_ids = source_edge_ids
         self._strict_int_labels = strict_int_labels
+        self._degrees_cache: Optional[np.ndarray] = None
 
     @classmethod
     def from_arrays(
@@ -200,6 +202,21 @@ class Graph:
     @property
     def source_edge_ids(self) -> Optional[Tuple[Any, ...]]:
         return self._source_edge_ids
+
+    def degree(self, node: Any) -> int:
+        """Return the non-self-loop degree of ``node``."""
+        if node is None:
+            raise KeyError(None)
+        idx = self._resolve_required_node(node)
+        assert idx is not None
+        return self._core.degree(idx)
+
+    @property
+    def degrees(self) -> np.ndarray:
+        """Read-only ``int64`` array of non-self-loop degrees aligned with dense vertex IDs."""
+        if self._degrees_cache is None:
+            self._degrees_cache = self._core.degrees
+        return self._degrees_cache
 
     def _node_label(self, index: int) -> Any:
         if self._node_labels is None:

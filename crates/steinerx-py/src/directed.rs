@@ -9,15 +9,16 @@ use steinerx::experimental::{
     score_directed, solve_directed_with_options,
 };
 use steinerx::{
-    Arborescence, DiBatchSolver, DiGraph, DiSolver, DirectedBatchError, DirectedBatchMasks,
-    DirectedBatchSummary, DirectedSolution, DirectedSolveOptions, EdgeCosts, Extractor,
-    Orientation, RootSpec, SparsePrizeBatch, TerminalBatch, directed_multi_source_distances,
+    Arborescence, DiBatchSolver, DiGraph, DiSolver, DirectedBatchCounts, DirectedBatchError,
+    DirectedBatchMasks, DirectedBatchSummary, DirectedSolution, DirectedSolveOptions, EdgeCosts,
+    Extractor, Orientation, RootSpec, SparsePrizeBatch, TerminalBatch,
+    directed_multi_source_distances,
 };
 
 use crate::arrays::{
     ExtractedPrizes, copy_edges_vec, copy_f64_2d_flat, copy_f64_vec, copy_usize_vec,
     extract_batch_edge_costs, extract_dense_or_sparse_prizes, readonly_f64_array, readonly_f64_vec,
-    readonly_i64_array, readonly_u8_matrix,
+    readonly_i64_array, readonly_u8_matrix, readonly_u32_vec,
 };
 use crate::errors::{
     map_arborescence_err, map_batch_err, map_directed_batch_err, map_directed_problem_err,
@@ -249,6 +250,18 @@ impl CoreDiGraph {
             )));
         }
         Ok(self.inner.in_degree(node))
+    }
+
+    #[getter]
+    fn out_degrees<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let degs = self.inner.out_degrees();
+        readonly_i64_array(py, &degs)
+    }
+
+    #[getter]
+    fn in_degrees<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let degs = self.inner.in_degrees();
+        readonly_i64_array(py, &degs)
     }
 }
 
@@ -966,6 +979,69 @@ impl CoreDirectedBatchMasks {
     }
 }
 
+/// Native streaming per-vertex and per-arc selection counts returned by
+/// [`CoreDiBatchSolver`].
+#[pyclass(frozen, name = "DirectedBatchCounts", module = "steinerx._core")]
+pub(crate) struct CoreDirectedBatchCounts {
+    len: usize,
+    node_counts: Py<PyArray1<u32>>,
+    edge_counts: Py<PyArray1<u32>>,
+    objectives: Py<PyArray1<f64>>,
+    dual_bounds: Vec<Option<f64>>,
+    roots: Py<PyArray1<i64>>,
+}
+
+impl CoreDirectedBatchCounts {
+    pub(crate) fn from_counts(py: Python<'_>, counts: DirectedBatchCounts) -> PyResult<Self> {
+        let len = counts.len();
+        let (node_vec, edge_vec, obj_vec, dual_bounds, roots_vec) = counts.into_parts();
+        let node_counts = readonly_u32_vec(py, node_vec)?.unbind();
+        let edge_counts = readonly_u32_vec(py, edge_vec)?.unbind();
+        let objectives = readonly_f64_vec(py, obj_vec)?.unbind();
+        let roots = readonly_i64_array(py, &roots_vec)?.unbind();
+        Ok(Self {
+            len,
+            node_counts,
+            edge_counts,
+            objectives,
+            dual_bounds,
+            roots,
+        })
+    }
+}
+
+#[pymethods]
+impl CoreDirectedBatchCounts {
+    fn __len__(&self) -> usize {
+        self.len
+    }
+
+    #[getter]
+    fn node_counts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.node_counts.bind(py).clone()
+    }
+
+    #[getter]
+    fn edge_counts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.edge_counts.bind(py).clone()
+    }
+
+    #[getter]
+    fn objectives<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.objectives.bind(py).clone()
+    }
+
+    #[getter]
+    fn dual_bounds(&self) -> Vec<Option<f64>> {
+        self.dual_bounds.clone()
+    }
+
+    #[getter]
+    fn roots<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        self.roots.bind(py).clone()
+    }
+}
+
 /// Native reusable multi-worker directed batch solver bound to a shared [`CoreDiGraph`].
 #[pyclass(name = "DiBatchSolver", module = "steinerx._core")]
 pub(crate) struct CoreDiBatchSolver {
@@ -1272,6 +1348,39 @@ impl CoreDiBatchSolver {
         CoreDirectedBatchMasks::from_masks(py, masks)
     }
 
+    #[pyo3(signature = (offsets, nodes, prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn counts_arborescences_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        required_terminals: PyReadonlyArray1<'_, i64>,
+        root: Option<usize>,
+        candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
+        orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreDirectedBatchCounts> {
+        let counts = self.run_sparse_prizes(
+            py,
+            offsets,
+            nodes,
+            prizes,
+            required_terminals,
+            root,
+            candidate_roots,
+            orientation,
+            edge_costs,
+            |guard, batch, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_sparse_counts(
+                    batch, costs, req, root_spec, orient,
+                )
+            },
+        )?;
+        CoreDirectedBatchCounts::from_counts(py, counts)
+    }
+
     #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     #[allow(clippy::too_many_arguments)]
     fn prize_collecting_arborescences_dense(
@@ -1359,6 +1468,35 @@ impl CoreDiBatchSolver {
         CoreDirectedBatchMasks::from_masks(py, masks)
     }
 
+    #[pyo3(signature = (prizes, required_terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn counts_arborescences_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        required_terminals: PyReadonlyArray1<'_, i64>,
+        root: Option<usize>,
+        candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
+        orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreDirectedBatchCounts> {
+        let counts = self.run_dense_prizes(
+            py,
+            prizes,
+            required_terminals,
+            root,
+            candidate_roots,
+            orientation,
+            edge_costs,
+            |guard, flat, rows, costs, req, root_spec, orient| {
+                guard.prize_collecting_arborescences_dense_counts(
+                    flat, rows, costs, req, root_spec, orient,
+                )
+            },
+        )?;
+        CoreDirectedBatchCounts::from_counts(py, counts)
+    }
+
     #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
     #[allow(clippy::too_many_arguments)]
     fn steiner_arborescences(
@@ -1438,5 +1576,32 @@ impl CoreDiBatchSolver {
             },
         )?;
         CoreDirectedBatchMasks::from_masks(py, masks)
+    }
+
+    #[pyo3(signature = (offsets, terminals, root=None, candidate_roots=None, orientation="out", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn counts_steiner_arborescences(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        terminals: PyReadonlyArray1<'_, i64>,
+        root: Option<usize>,
+        candidate_roots: Option<PyReadonlyArray1<'_, i64>>,
+        orientation: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreDirectedBatchCounts> {
+        let counts = self.run_terminals(
+            py,
+            offsets,
+            terminals,
+            root,
+            candidate_roots,
+            orientation,
+            edge_costs,
+            |guard, batch, costs, root_spec, orient| {
+                guard.steiner_arborescences_counts(batch, costs, root_spec, orient)
+            },
+        )?;
+        CoreDirectedBatchCounts::from_counts(py, counts)
     }
 }

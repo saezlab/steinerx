@@ -310,6 +310,44 @@ impl DiGraph {
         self.in_arcs().degree(node)
     }
 
+    /// Returns the non-self-loop out-degree of every vertex (`0..num_nodes`).
+    ///
+    /// Reads directly from the forward CSR index in `O(num_nodes)` when already
+    /// initialized; otherwise computes out-degrees in a single pass over
+    /// [`DiGraph::endpoints`] without triggering CSR allocation.
+    pub fn out_degrees(&self) -> Vec<usize> {
+        if let Some(csr) = self.out_arcs.get() {
+            (0..self.num_nodes).map(|u| csr.degree(u)).collect()
+        } else {
+            let mut deg = vec![0usize; self.num_nodes];
+            for &[u, v] in &self.endpoints {
+                if u != v {
+                    deg[u] += 1;
+                }
+            }
+            deg
+        }
+    }
+
+    /// Returns the non-self-loop in-degree of every vertex (`0..num_nodes`).
+    ///
+    /// Reads directly from the reverse CSR index in `O(num_nodes)` when already
+    /// initialized; otherwise computes in-degrees in a single pass over
+    /// [`DiGraph::endpoints`] without triggering CSR allocation.
+    pub fn in_degrees(&self) -> Vec<usize> {
+        if let Some(csr) = self.in_arcs.get() {
+            (0..self.num_nodes).map(|u| csr.degree(u)).collect()
+        } else {
+            let mut deg = vec![0usize; self.num_nodes];
+            for &[u, v] in &self.endpoints {
+                if u != v {
+                    deg[v] += 1;
+                }
+            }
+            deg
+        }
+    }
+
     /// Visits every non-self-loop outgoing arc `(arc_index, head)` leaving `node`
     /// in original input order.
     #[inline]
@@ -472,6 +510,11 @@ mod tests {
         assert_eq!(g.edge_cost(0), 0.0);
         assert!(!g.has_out_arcs());
         assert!(!g.has_in_arcs());
+        // Bulk degree vectors skip self-loops and avoid forcing CSR allocation.
+        assert_eq!(g.out_degrees(), vec![2, 1, 0, 0]);
+        assert_eq!(g.in_degrees(), vec![0, 2, 1, 0]);
+        assert!(!g.has_out_arcs());
+        assert!(!g.has_in_arcs());
 
         // Lazy CSR skips self-loops and preserves parallel arc input order.
         let mut out_0 = Vec::new();
@@ -481,6 +524,7 @@ mod tests {
         assert!(!g.has_in_arcs());
         assert_eq!(g.out_degree(2), 0); // self-loop excluded from CSR
         assert_eq!(g.out_degree(3), 0); // isolated vertex
+        assert_eq!(g.out_degrees(), vec![2, 1, 0, 0]);
 
         let mut in_1 = Vec::new();
         g.for_each_in(1, |e, u| in_1.push((e, u)));
@@ -488,6 +532,7 @@ mod tests {
         assert!(g.has_in_arcs());
         assert_eq!(g.in_degree(2), 1);
         assert_eq!(g.in_degree(0), 0);
+        assert_eq!(g.in_degrees(), vec![0, 2, 1, 0]);
     }
 
     #[test]

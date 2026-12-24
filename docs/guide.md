@@ -104,9 +104,57 @@ solutions = batch.prize_collecting_tree(prizes=queries)
 # Compact summary arrays for sweeps / permutation tests without allocating Solution objects
 summary = batch.prize_collecting_tree(prizes=queries, return_solution=False)
 print(summary.objectives, summary.node_counts, summary.edge_counts)
+
+# Streaming per-vertex and per-edge selection counts in O(|V| + |E|) memory
+counts = batch.prize_collecting_tree(prizes=queries, return_counts=True)
+node_freq = counts.node_counts / len(counts)
+edge_freq = counts.edge_counts / len(counts)
 ```
 
 For large sparse numeric batches, `BatchSolver.prize_collecting_tree_sparse`, `BatchSolver.prize_collecting_forest_sparse`, and `BatchSolver.steiner_tree_sparse` accept CSR-encoded arrays directly.
+
+### Permutation tests and robustness sweeps
+
+SteinerX intentionally leaves sampling and null-model choices (uniform, degree-matched, covariate-stratified, or edge-cost jittering) to caller code so they stay domain-specific and reusable across methods. Pair `graph.degrees` (or `digraph.in_degrees` / `digraph.out_degrees`) with `BatchSolver(..., return_counts=True)` to run large permutation sweeps without materializing `(num_permutations, num_edges)` masks:
+
+```python
+import numpy as np
+from steinerx import BatchSolver
+
+rng = np.random.default_rng(42)
+num_perms = 1000
+obs_nodes = np.array([0, 3, 5])
+obs_prizes = np.array([4.0, 5.0, 3.5])
+
+# Group vertices into log2-degree bins using the graph's dense degree array
+bins = np.floor(np.log2(np.maximum(graph.degrees, 1))).astype(np.int64)
+pools = {int(b): np.flatnonzero(bins == b) for b in np.unique(bins)}
+obs_bins = bins[obs_nodes]
+bin_positions = {int(b): np.flatnonzero(obs_bins == b) for b in np.unique(obs_bins)}
+
+# Build a CSR sparse batch of degree-matched prize permutations
+k = len(obs_nodes)
+offsets = np.arange(0, (num_perms + 1) * k, k, dtype=np.int64)
+perm_nodes = np.empty((num_perms, k), dtype=np.int64)
+perm_prizes = np.tile(obs_prizes, num_perms)
+
+for q in range(num_perms):
+    for b, pos in bin_positions.items():
+        perm_nodes[q, pos] = rng.choice(pools[b], size=len(pos), replace=False)
+
+# Stream selection frequencies across all permutations in parallel
+batch = BatchSolver(graph, workers=4)
+counts = batch.prize_collecting_tree_sparse(
+    offsets=offsets,
+    nodes=perm_nodes.ravel(),
+    prizes=perm_prizes,
+    return_counts=True,
+)
+null_node_freq = counts.node_counts / len(counts)
+null_objectives = counts.objectives
+```
+
+For very large ensembles (or per-query noisy `edge_costs` sweeps), split permutations into chunks and sum `counts.node_counts` / `counts.edge_counts` across chunks.
 
 ## Mandatory terminals and distances
 

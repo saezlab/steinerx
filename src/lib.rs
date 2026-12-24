@@ -93,13 +93,14 @@ mod storage;
 mod growth_tests;
 
 pub use batch::{
-    BatchError, BatchMasks, BatchSolver, BatchSummary, SparsePrizeBatch, TerminalBatch,
+    BatchCounts, BatchError, BatchMasks, BatchSolver, BatchSummary, SparsePrizeBatch, TerminalBatch,
 };
 pub use digraph::{DiGraph, Orientation};
 pub use directed::{
-    Arborescence, ArborescenceError, DiBatchSolver, DiSolver, DirectedBatchError,
-    DirectedBatchMasks, DirectedBatchSummary, DirectedSolution, DirectedSolveError,
-    DirectedSolveOptions, Extractor, RootSpec, prize_collecting_arborescence, steiner_arborescence,
+    Arborescence, ArborescenceError, DiBatchSolver, DiSolver, DirectedBatchCounts,
+    DirectedBatchError, DirectedBatchMasks, DirectedBatchSummary, DirectedSolution,
+    DirectedSolveError, DirectedSolveOptions, Extractor, RootSpec, prize_collecting_arborescence,
+    steiner_arborescence,
 };
 pub use forest::{Forest, ForestError};
 pub use graph::{EdgeCosts, Graph, GraphError};

@@ -8,6 +8,7 @@ from steinerx._directed import (
     DiBatchSolver,
     DiGraph,
     DiSolver,
+    DirectedBatchCounts,
     DirectedBatchMasks,
     DirectedBatchSummary,
     DirectedSolution,
@@ -16,7 +17,7 @@ from steinerx._directed import (
     steiner_arborescence,
 )
 from steinerx._graph import Graph, _use_one_shot_sparse_mapping
-from steinerx._results import BatchMasks, BatchSummary, Forest, Solution
+from steinerx._results import BatchCounts, BatchMasks, BatchSummary, Forest, Solution
 from steinerx._solver import (
     Solver,
     multi_source_distances,
@@ -28,12 +29,14 @@ from steinerx._validation import ExtractorMode, OrientationMode, PruningMethod
 
 __all__ = [
     "Arborescence",
+    "BatchCounts",
     "BatchMasks",
     "BatchSolver",
     "BatchSummary",
     "DiBatchSolver",
     "DiGraph",
     "DiSolver",
+    "DirectedBatchCounts",
     "DirectedBatchMasks",
     "DirectedBatchSummary",
     "DirectedSolution",

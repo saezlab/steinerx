@@ -95,6 +95,88 @@ impl DirectedBatchMasks {
     }
 }
 
+/// Streaming per-vertex and per-arc selection counts aggregated directly across
+/// a directed batch without materializing dense `(num_queries, num_nodes)` or
+/// `(num_queries, num_edges)` binary masks.
+#[derive(Debug, PartialEq)]
+pub struct DirectedBatchCounts {
+    num_queries: usize,
+    node_counts: Vec<u32>,
+    edge_counts: Vec<u32>,
+    objectives: Vec<f64>,
+    dual_bounds: Vec<Option<f64>>,
+    roots: Vec<usize>,
+}
+
+impl DirectedBatchCounts {
+    /// Returns the number of solved queries accumulated in these counts.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.num_queries
+    }
+
+    /// Returns `true` if the batch contained zero queries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_queries == 0
+    }
+
+    /// Returns the number of vertices (`graph.num_nodes()`).
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.node_counts.len()
+    }
+
+    /// Returns the number of arcs (`graph.num_edges()`).
+    #[inline]
+    pub fn num_edges(&self) -> usize {
+        self.edge_counts.len()
+    }
+
+    /// Returns the per-vertex selection counts of length `num_nodes()`.
+    #[inline]
+    pub fn node_counts(&self) -> &[u32] {
+        &self.node_counts
+    }
+
+    /// Returns the per-arc selection counts of length `num_edges()`.
+    #[inline]
+    pub fn edge_counts(&self) -> &[u32] {
+        &self.edge_counts
+    }
+
+    /// Returns the per-query objective values in input order.
+    #[inline]
+    pub fn objectives(&self) -> &[f64] {
+        &self.objectives
+    }
+
+    /// Returns the per-query certified dual bounds in input order.
+    #[inline]
+    pub fn dual_bounds(&self) -> &[Option<f64>] {
+        &self.dual_bounds
+    }
+
+    /// Returns the per-query selected root vertex IDs in input order.
+    #[inline]
+    pub fn roots(&self) -> &[usize] {
+        &self.roots
+    }
+
+    /// Consumes `self` and returns owned `(node_counts, edge_counts, objectives, dual_bounds, roots)`
+    /// buffers for zero-copy transfer into external array containers.
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(self) -> (Vec<u32>, Vec<u32>, Vec<f64>, Vec<Option<f64>>, Vec<usize>) {
+        (
+            self.node_counts,
+            self.edge_counts,
+            self.objectives,
+            self.dual_bounds,
+            self.roots,
+        )
+    }
+}
+
 /// Aggregated per-query statistics for directed arborescence batches when full
 /// [`DirectedSolution`] objects are not needed.
 ///
@@ -601,6 +683,48 @@ impl DiBatchSolver {
         ))
     }
 
+    /// Solves a CSR-encoded [`SparsePrizeBatch`] in parallel, streaming
+    /// per-vertex and per-arc selection counts directly into
+    /// `O(num_nodes + num_edges)` accumulators.
+    pub fn prize_collecting_arborescences_sparse_counts(
+        &mut self,
+        batch: SparsePrizeBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        required_terminals: &[usize],
+        root: RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedBatchCounts, DirectedBatchError> {
+        let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let num_nodes = self.graph.num_nodes();
+        let num_edges = self.graph.num_edges();
+        if num_queries == 0 {
+            return Ok(empty_directed_counts(num_nodes, num_edges));
+        }
+        if num_nodes == 0 {
+            return Err(DirectedBatchError::Problem(
+                DirectedProblemError::EmptyGraph,
+            ));
+        }
+        let req = validate_terminals(num_nodes, required_terminals).map_err(map_shared_err)?;
+        let root_spec = validate_root_spec(num_nodes, root).map_err(map_shared_err)?;
+
+        self.prewarm_csr_if_parallel(num_queries);
+        self.run_directed_counts(num_queries, |worker, q, acc| {
+            let (nodes, prizes) = batch.query_slices(q);
+            let sol = worker.prize_collecting_arborescence_sparse_slices(
+                nodes,
+                prizes,
+                resolved_costs.for_query(q),
+                &req,
+                &root_spec,
+                orientation,
+            )?;
+            record_directed_counts(acc, q, &sol);
+            Ok(())
+        })
+    }
+
     /// Solves a row-major dense prize matrix (`prizes.len() == num_queries * graph.num_nodes()`)
     /// in parallel and returns full [`DirectedSolution`]s in exact input order.
     pub fn prize_collecting_arborescences_dense(
@@ -842,6 +966,60 @@ impl DiBatchSolver {
         ))
     }
 
+    /// Solves a row-major dense prize matrix in parallel, streaming per-vertex
+    /// and per-arc selection counts directly into `O(num_nodes + num_edges)`
+    /// accumulators.
+    pub fn prize_collecting_arborescences_dense_counts(
+        &mut self,
+        prizes: &[f64],
+        num_queries: usize,
+        edge_costs: EdgeCosts<'_>,
+        required_terminals: &[usize],
+        root: RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedBatchCounts, DirectedBatchError> {
+        let num_nodes = self.graph.num_nodes();
+        let num_edges = self.graph.num_edges();
+        let expected_values =
+            num_queries
+                .checked_mul(num_nodes)
+                .ok_or(DirectedBatchError::DenseLengthMismatch {
+                    num_values: prizes.len(),
+                    expected_values: usize::MAX,
+                })?;
+        if prizes.len() != expected_values {
+            return Err(DirectedBatchError::DenseLengthMismatch {
+                num_values: prizes.len(),
+                expected_values,
+            });
+        }
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        if num_queries == 0 {
+            return Ok(empty_directed_counts(num_nodes, num_edges));
+        }
+        if num_nodes == 0 {
+            return Err(DirectedBatchError::Problem(
+                DirectedProblemError::EmptyGraph,
+            ));
+        }
+        let req = validate_terminals(num_nodes, required_terminals).map_err(map_shared_err)?;
+        let root_spec = validate_root_spec(num_nodes, root).map_err(map_shared_err)?;
+
+        self.prewarm_csr_if_parallel(num_queries);
+        self.run_directed_counts(num_queries, |worker, q, acc| {
+            let row = &prizes[q * num_nodes..(q + 1) * num_nodes];
+            let sol = worker.prize_collecting_arborescence_dense_with_validated_root(
+                row,
+                resolved_costs.for_query(q),
+                &req,
+                &root_spec,
+                orientation,
+            )?;
+            record_directed_counts(acc, q, &sol);
+            Ok(())
+        })
+    }
+
     /// Solves a CSR-encoded [`TerminalBatch`] (mandatory terminals, zero prizes)
     /// in parallel and returns full [`DirectedSolution`]s in exact input order.
     pub fn steiner_arborescences(
@@ -1020,6 +1198,138 @@ impl DiBatchSolver {
             edge_mask,
             scalars,
         ))
+    }
+
+    /// Solves a CSR-encoded [`TerminalBatch`] in parallel, streaming per-vertex
+    /// and per-arc selection counts directly into `O(num_nodes + num_edges)`
+    /// accumulators.
+    pub fn steiner_arborescences_counts(
+        &mut self,
+        batch: TerminalBatch<'_>,
+        edge_costs: EdgeCosts<'_>,
+        root: RootSpec,
+        orientation: Orientation,
+    ) -> Result<DirectedBatchCounts, DirectedBatchError> {
+        let num_queries = batch.num_queries();
+        let resolved_costs = self.resolve_batch_edge_costs(edge_costs, num_queries)?;
+        let num_nodes = self.graph.num_nodes();
+        let num_edges = self.graph.num_edges();
+        if num_queries == 0 {
+            return Ok(empty_directed_counts(num_nodes, num_edges));
+        }
+        if num_nodes == 0 {
+            return Err(DirectedBatchError::Problem(
+                DirectedProblemError::EmptyGraph,
+            ));
+        }
+        let root_spec = validate_root_spec(num_nodes, root).map_err(map_shared_err)?;
+
+        self.prewarm_csr_if_parallel(num_queries);
+        self.run_directed_counts(num_queries, |worker, q, acc| {
+            let terminals = batch.query_terminals(q);
+            let sol = worker.steiner_arborescence_with_validated_root(
+                terminals,
+                resolved_costs.for_query(q),
+                &root_spec,
+                orientation,
+            )?;
+            record_directed_counts(acc, q, &sol);
+            Ok(())
+        })
+    }
+
+    fn run_directed_counts<F>(
+        &mut self,
+        num_queries: usize,
+        step: F,
+    ) -> Result<DirectedBatchCounts, DirectedBatchError>
+    where
+        F: Fn(
+                &mut DiSolver,
+                usize,
+                &mut DirectedCountAccumulator,
+            ) -> Result<(), DirectedSolveError>
+            + Sync,
+    {
+        assert!(
+            num_queries <= u32::MAX as usize,
+            "batch query count ({num_queries}) exceeds u32::MAX"
+        );
+        let num_nodes = self.graph.num_nodes();
+        let num_edges = self.graph.num_edges();
+        let acc = self
+            .executor
+            .run_reduce(
+                num_queries,
+                || DirectedCountAccumulator {
+                    node_counts: vec![0u32; num_nodes],
+                    edge_counts: vec![0u32; num_edges],
+                    scalars: Vec::new(),
+                },
+                step,
+                |total, local| {
+                    for (dst, &src) in total.node_counts.iter_mut().zip(&local.node_counts) {
+                        *dst += src;
+                    }
+                    for (dst, &src) in total.edge_counts.iter_mut().zip(&local.edge_counts) {
+                        *dst += src;
+                    }
+                    total.scalars.extend(local.scalars);
+                },
+            )
+            .map_err(map_batch_run_err)?;
+        Ok(finalize_directed_counts(num_queries, acc))
+    }
+}
+
+struct DirectedCountAccumulator {
+    node_counts: Vec<u32>,
+    edge_counts: Vec<u32>,
+    scalars: Vec<(usize, f64, Option<f64>, usize)>,
+}
+
+#[inline]
+fn record_directed_counts(acc: &mut DirectedCountAccumulator, q: usize, sol: &DirectedSolution) {
+    for &v in sol.node_indices() {
+        acc.node_counts[v] += 1;
+    }
+    for &e in sol.edge_indices() {
+        acc.edge_counts[e] += 1;
+    }
+    acc.scalars
+        .push((q, sol.objective(), sol.dual_bound(), sol.root()));
+}
+
+fn empty_directed_counts(num_nodes: usize, num_edges: usize) -> DirectedBatchCounts {
+    DirectedBatchCounts {
+        num_queries: 0,
+        node_counts: vec![0u32; num_nodes],
+        edge_counts: vec![0u32; num_edges],
+        objectives: Vec::new(),
+        dual_bounds: Vec::new(),
+        roots: Vec::new(),
+    }
+}
+
+fn finalize_directed_counts(
+    num_queries: usize,
+    acc: DirectedCountAccumulator,
+) -> DirectedBatchCounts {
+    let mut objectives = vec![0.0_f64; num_queries];
+    let mut dual_bounds = vec![None; num_queries];
+    let mut roots = vec![0usize; num_queries];
+    for (q, obj, db, r) in acc.scalars {
+        objectives[q] = obj;
+        dual_bounds[q] = db;
+        roots[q] = r;
+    }
+    DirectedBatchCounts {
+        num_queries,
+        node_counts: acc.node_counts,
+        edge_counts: acc.edge_counts,
+        objectives,
+        dual_bounds,
+        roots,
     }
 }
 

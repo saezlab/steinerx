@@ -3,11 +3,11 @@ use std::sync::Arc;
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::prelude::*;
 use steinerx::experimental::GrowthResult;
-use steinerx::{BatchMasks, BatchSummary, Forest, MultiSourceDistances, Solution};
+use steinerx::{BatchCounts, BatchMasks, BatchSummary, Forest, MultiSourceDistances, Solution};
 
 use crate::arrays::{
     copy_usize_vec, readonly_f64_array, readonly_f64_vec, readonly_i64_array,
-    readonly_optional_i64_array, readonly_u8_matrix,
+    readonly_optional_i64_array, readonly_u8_matrix, readonly_u32_vec,
 };
 use crate::errors::map_forest_err;
 use crate::graph::CoreGraph;
@@ -221,6 +221,62 @@ impl CoreBatchMasks {
     #[getter]
     fn edge_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u8>> {
         self.edge_mask.bind(py).clone()
+    }
+
+    #[getter]
+    fn objectives<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.objectives.bind(py).clone()
+    }
+
+    #[getter]
+    fn component_counts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        self.component_counts.bind(py).clone()
+    }
+}
+
+/// Native streaming per-vertex and per-edge selection counts returned by
+/// [`crate::batch::CoreBatchSolver`].
+#[pyclass(frozen, name = "BatchCounts", module = "steinerx._core")]
+pub(crate) struct CoreBatchCounts {
+    len: usize,
+    node_counts: Py<PyArray1<u32>>,
+    edge_counts: Py<PyArray1<u32>>,
+    objectives: Py<PyArray1<f64>>,
+    component_counts: Py<PyArray1<i64>>,
+}
+
+impl CoreBatchCounts {
+    pub(crate) fn from_counts(py: Python<'_>, counts: BatchCounts) -> PyResult<Self> {
+        let len = counts.len();
+        let (node_vec, edge_vec, obj_vec, comp_vec) = counts.into_parts();
+        let node_counts = readonly_u32_vec(py, node_vec)?.unbind();
+        let edge_counts = readonly_u32_vec(py, edge_vec)?.unbind();
+        let objectives = readonly_f64_vec(py, obj_vec)?.unbind();
+        let component_counts = readonly_i64_array(py, &comp_vec)?.unbind();
+        Ok(Self {
+            len,
+            node_counts,
+            edge_counts,
+            objectives,
+            component_counts,
+        })
+    }
+}
+
+#[pymethods]
+impl CoreBatchCounts {
+    fn __len__(&self) -> usize {
+        self.len
+    }
+
+    #[getter]
+    fn node_counts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.node_counts.bind(py).clone()
+    }
+
+    #[getter]
+    fn edge_counts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.edge_counts.bind(py).clone()
     }
 
     #[getter]

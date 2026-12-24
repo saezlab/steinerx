@@ -405,10 +405,33 @@ impl Graph {
 
     /// Returns the number of non-self-loop edges incident to `node` using the
     /// lazily built CSR incidence index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node >= self.num_nodes()`.
     #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn degree(&self, node: usize) -> usize {
+    pub fn degree(&self, node: usize) -> usize {
         self.incident_parts().degree(node)
+    }
+
+    /// Returns the non-self-loop degree of every vertex (`0..num_nodes`).
+    ///
+    /// Reads directly from the CSR index in `O(num_nodes)` when already
+    /// initialized; otherwise computes degrees in a single pass over
+    /// [`Graph::endpoints`] without triggering CSR allocation.
+    pub fn degrees(&self) -> Vec<usize> {
+        if let Some(csr) = self.incident_parts.get() {
+            (0..self.num_nodes).map(|u| csr.degree(u)).collect()
+        } else {
+            let mut deg = vec![0usize; self.num_nodes];
+            for &[u, v] in &self.endpoints {
+                if u != v {
+                    deg[u] += 1;
+                    deg[v] += 1;
+                }
+            }
+            deg
+        }
     }
 
     /// Visits every non-self-loop edge incident to `node` in input order as
@@ -582,9 +605,16 @@ mod tests {
         )
         .unwrap();
         assert!(!graph.has_incident_parts());
+        // degrees() computes non-self-loop counts without forcing CSR allocation.
+        assert_eq!(graph.degrees(), vec![3, 2, 0, 1]);
+        assert!(!graph.has_incident_parts());
 
         let csr = graph.incident_parts();
         assert!(graph.has_incident_parts());
+        assert_eq!(graph.degrees(), vec![3, 2, 0, 1]);
+        for u in 0..graph.num_nodes() {
+            assert_eq!(graph.degree(u), graph.degrees()[u]);
+        }
 
         let collect = |node| {
             let mut out = Vec::new();

@@ -39,6 +39,13 @@ pub(crate) fn readonly_f64_vec<'py>(
     mark_readonly_1d(py, PyArray1::from_vec(py, values))
 }
 
+pub(crate) fn readonly_u32_vec<'py>(
+    py: Python<'py>,
+    values: Vec<u32>,
+) -> PyResult<Bound<'py, PyArray1<u32>>> {
+    mark_readonly_1d(py, PyArray1::from_vec(py, values))
+}
+
 pub(crate) fn readonly_u8_matrix<'py>(
     py: Python<'py>,
     values: Vec<u8>,

@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use numpy::{PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use steinerx::Graph;
 
-use crate::arrays::{copy_edges_vec, copy_f64_vec};
+use crate::arrays::{copy_edges_vec, copy_f64_vec, readonly_i64_array};
 use crate::errors::map_graph_err;
 
 /// Native immutable weighted undirected multigraph.
@@ -200,5 +200,20 @@ impl CoreGraph {
         })?;
         let cost = self.inner.edge_costs()[edge_index];
         Ok((u, v, cost))
+    }
+
+    fn degree(&self, node: usize) -> PyResult<usize> {
+        if node >= self.inner.num_nodes() {
+            return Err(PyIndexError::new_err(format!(
+                "node index {node} out of range"
+            )));
+        }
+        Ok(self.inner.degree(node))
+    }
+
+    #[getter]
+    fn degrees<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let degs = self.inner.degrees();
+        readonly_i64_array(py, &degs)
     }
 }

@@ -590,3 +590,168 @@ def test_directed_overridden_edge_costs_propagated_to_edges_and_exports() -> Non
     rx_edge_map = {(rx_g[u], rx_g[v]): w for u, v, w in rx_g.weighted_edge_list()}
     assert rx_edge_map == {("r", "m"): 0.5, ("m", "t"): 0.0}
     assert math.copysign(1.0, rx_edge_map[("m", "t")]) > 0.0
+
+
+def test_digraph_degree_arrays() -> None:
+    dg = DiGraph.from_edges(
+        [("r", "a", 1.0), ("r", "a", 2.0), ("a", "b", 1.5), ("b", "b", 0.5)],
+        nodes=["iso", "r", "a", "b"],
+    )
+    out_d = dg.out_degrees
+    in_d = dg.in_degrees
+    assert out_d.dtype == np.int64
+    assert in_d.dtype == np.int64
+    assert not out_d.flags.writeable
+    assert not in_d.flags.writeable
+    assert np.array_equal(out_d, [0, 2, 1, 0])
+    assert np.array_equal(in_d, [0, 0, 2, 1])
+    assert dg.out_degrees is out_d
+    assert dg.in_degrees is in_d
+    for idx, label in enumerate(dg.node_labels):
+        assert dg.out_degree(label) == int(out_d[idx])
+        assert dg.in_degree(label) == int(in_d[idx])
+
+
+def test_directed_batch_solver_return_counts() -> None:
+    dg = DiGraph.from_edges(
+        [
+            ("r", "a", 1.0),
+            ("a", "t1", 1.0),
+            ("r", "b", 2.0),
+            ("b", "t1", 1.0),
+            ("b", "t2", 1.0),
+        ]
+    )
+    prize_dicts = [
+        {"t1": 6.0},
+        {"t1": 6.0, "t2": 6.0},
+        {"t2": 5.0},
+    ]
+    prize_mat = np.zeros((3, dg.num_nodes), dtype=np.float64)
+    label_idx = {lbl: i for i, lbl in enumerate(dg.node_labels)}
+    for q, d in enumerate(prize_dicts):
+        for lbl, val in d.items():
+            prize_mat[q, label_idx[lbl]] = val
+
+    per_query_costs = np.array(
+        [
+            [1.0, 1.0, 2.0, 1.0, 1.0],
+            [5.0, 5.0, 0.5, 0.5, 0.5],
+            [1.0, 1.0, 1.0, 1.0, 0.5],
+        ],
+        dtype=np.float64,
+    )
+
+    for workers in (1, 2):
+        dbs = DiBatchSolver(dg, workers=workers)
+        m_pc = dbs.prize_collecting_arborescence(
+            prizes=prize_mat,
+            root="r",
+            edge_costs=per_query_costs,
+            return_masks=True,
+        )
+        c_pc_dn = dbs.prize_collecting_arborescence(
+            prizes=prize_mat,
+            root="r",
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        c_pc_map = dbs.prize_collecting_arborescence(
+            prizes=prize_dicts,
+            root="r",
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        c_pc_sp = dbs.prize_collecting_arborescence_sparse(
+            offsets=[0, 1, 3, 4],
+            nodes=[
+                label_idx["t1"],
+                label_idx["t1"],
+                label_idx["t2"],
+                label_idx["t2"],
+            ],
+            prizes=[6.0, 6.0, 6.0, 5.0],
+            root="r",
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        assert isinstance(c_pc_dn, steinerx.DirectedBatchCounts)
+        for c in (c_pc_dn, c_pc_map, c_pc_sp):
+            assert len(c) == 3
+            assert c.node_counts.dtype == np.uint32
+            assert c.edge_counts.dtype == np.uint32
+            assert not c.node_counts.flags.writeable
+            assert not c.edge_counts.flags.writeable
+            assert np.array_equal(c.node_counts, m_pc.node_mask.sum(axis=0))
+            assert np.array_equal(c.edge_counts, m_pc.edge_mask.sum(axis=0))
+            assert np.array_equal(c.objectives, m_pc.objectives)
+            assert c.dual_bounds == m_pc.dual_bounds
+            assert c.roots == m_pc.roots
+            assert np.array_equal(c.root_indices, m_pc.root_indices)
+
+        m_st = dbs.steiner_arborescence(
+            terminals=[["t1"], ["t1", "t2"], ["t2"]],
+            root="r",
+            edge_costs=per_query_costs,
+            return_masks=True,
+        )
+        c_st = dbs.steiner_arborescence(
+            terminals=[["t1"], ["t1", "t2"], ["t2"]],
+            root="r",
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        c_st_sp = dbs.steiner_arborescence_sparse(
+            offsets=[0, 1, 3, 4],
+            terminals=[
+                label_idx["t1"],
+                label_idx["t1"],
+                label_idx["t2"],
+                label_idx["t2"],
+            ],
+            root="r",
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        for c in (c_st, c_st_sp):
+            assert np.array_equal(c.node_counts, m_st.node_mask.sum(axis=0))
+            assert np.array_equal(c.edge_counts, m_st.edge_mask.sum(axis=0))
+            assert np.array_equal(c.objectives, m_st.objectives)
+            assert c.roots == m_st.roots
+
+        # Empty batch
+        c_empty = dbs.prize_collecting_arborescence(
+            prizes=np.empty((0, dg.num_nodes), dtype=np.float64),
+            root="r",
+            return_counts=True,
+        )
+        assert len(c_empty) == 0
+        assert np.array_equal(
+            c_empty.node_counts, np.zeros(dg.num_nodes, dtype=np.uint32)
+        )
+        assert np.array_equal(
+            c_empty.edge_counts, np.zeros(dg.num_edges, dtype=np.uint32)
+        )
+
+        # Contradictory return mode combinations raise ValueError
+        with pytest.raises(ValueError, match="return_counts=True"):
+            dbs.prize_collecting_arborescence(
+                prizes=prize_dicts,
+                root="r",
+                return_masks=True,
+                return_counts=True,
+            )
+        with pytest.raises(ValueError, match="return_counts=True"):
+            dbs.prize_collecting_arborescence(
+                prizes=prize_dicts,
+                root="r",
+                return_solution=False,
+                return_counts=True,
+            )
+        with pytest.raises(ValueError, match="return_counts=True"):
+            dbs.steiner_arborescence(
+                terminals=[["t1"]],
+                root="r",
+                return_masks=True,
+                return_counts=True,
+            )

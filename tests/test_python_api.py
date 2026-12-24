@@ -1514,3 +1514,193 @@ def test_overridden_edge_costs_propagated_to_edges_and_exports() -> None:
     }
     assert rx_edge_map == {frozenset(("a", "b")): 0.5, frozenset(("b", "c")): 0.0}
     assert math.copysign(1.0, rx_edge_map[frozenset(("b", "c"))]) > 0.0
+
+
+def test_graph_degree_accessors() -> None:
+    g = Graph.from_edges(
+        [("a", "b", 1.0), ("a", "b", 2.0), ("b", "c", 1.5), ("c", "c", 0.5)],
+        nodes=["iso", "a", "b", "c"],
+    )
+    assert g.degree("iso") == 0
+    assert g.degree("a") == 2
+    assert g.degree("b") == 3
+    assert g.degree("c") == 1  # self-loop excluded
+
+    degs = g.degrees
+    assert degs.dtype == np.int64
+    assert not degs.flags.writeable
+    assert np.array_equal(degs, [0, 2, 3, 1])
+    assert g.degrees is degs  # cached immutable array
+
+    with pytest.raises(KeyError):
+        g.degree("missing")
+    with pytest.raises(KeyError):
+        g.degree(None)
+
+    g_arr = Graph.from_arrays(
+        [[0, 1], [1, 2], [2, 2]], edge_costs=[1.0, 2.0, 0.0], num_nodes=4
+    )
+    assert g_arr.degree(0) == 1
+    assert g_arr.degree(1) == 2
+    assert g_arr.degree(2) == 1
+    assert g_arr.degree(3) == 0
+    assert np.array_equal(g_arr.degrees, [1, 2, 1, 0])
+    with pytest.raises(KeyError):
+        g_arr.degree(4)
+    with pytest.raises(KeyError):
+        g_arr.degree(-1)
+
+
+def test_batch_solver_return_counts() -> None:
+    edges = np.array([[0, 1], [1, 2], [2, 3], [0, 3], [1, 3]], dtype=np.int64)
+    base_costs = np.array([1.0, 1.0, 1.0, 5.0, 2.0], dtype=np.float64)
+    g = Graph.from_arrays(edges, edge_costs=base_costs, num_nodes=4)
+
+    prize_mat = np.array(
+        [
+            [5.0, 0.0, 5.0, 0.0],
+            [0.0, 4.0, 0.0, 4.0],
+            [3.0, 3.0, 3.0, 3.0],
+        ],
+        dtype=np.float64,
+    )
+    prize_dicts = [
+        {0: 5.0, 2: 5.0},
+        {1: 4.0, 3: 4.0},
+        {0: 3.0, 1: 3.0, 2: 3.0, 3: 3.0},
+    ]
+    per_query_costs = np.array(
+        [
+            [1.0, 1.0, 1.0, 5.0, 2.0],
+            [5.0, 5.0, 5.0, 0.5, 0.25],
+            [0.5, 0.5, 0.5, 0.25, 4.0],
+        ],
+        dtype=np.float64,
+    )
+    shared_costs = np.array([2.0, 0.5, 0.5, 1.0, 3.0], dtype=np.float64)
+
+    for workers in (1, 2):
+        bs = BatchSolver(g, workers=workers)
+
+        # Dense + mapping + CSR sparse trees
+        m_tree = bs.prize_collecting_tree(
+            prizes=prize_mat, edge_costs=per_query_costs, return_masks=True
+        )
+        c_tree_dn = bs.prize_collecting_tree(
+            prizes=prize_mat, edge_costs=per_query_costs, return_counts=True
+        )
+        c_tree_map = bs.prize_collecting_tree(
+            prizes=prize_dicts, edge_costs=per_query_costs, return_counts=True
+        )
+        c_tree_sp = bs.prize_collecting_tree_sparse(
+            offsets=[0, 2, 4, 8],
+            nodes=[0, 2, 1, 3, 0, 1, 2, 3],
+            prizes=[5.0, 5.0, 4.0, 4.0, 3.0, 3.0, 3.0, 3.0],
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        assert isinstance(c_tree_dn, steinerx.BatchCounts)
+        for c in (c_tree_dn, c_tree_map, c_tree_sp):
+            assert len(c) == 3
+            assert c.node_counts.dtype == np.uint32
+            assert c.edge_counts.dtype == np.uint32
+            assert not c.node_counts.flags.writeable
+            assert not c.edge_counts.flags.writeable
+            assert np.array_equal(c.node_counts, m_tree.node_mask.sum(axis=0))
+            assert np.array_equal(c.edge_counts, m_tree.edge_mask.sum(axis=0))
+            assert np.array_equal(c.objectives, m_tree.objectives)
+            assert np.array_equal(c.component_counts, m_tree.component_counts)
+
+        # Dense + sparse forests with shared edge costs
+        m_forest = bs.prize_collecting_forest(
+            prizes=prize_mat,
+            num_trees=2,
+            pruning="gw",
+            edge_costs=shared_costs,
+            return_masks=True,
+        )
+        c_forest_dn = bs.prize_collecting_forest(
+            prizes=prize_mat,
+            num_trees=2,
+            pruning="gw",
+            edge_costs=shared_costs,
+            return_counts=True,
+        )
+        c_forest_sp = bs.prize_collecting_forest_sparse(
+            offsets=[0, 2, 4, 8],
+            nodes=[0, 2, 1, 3, 0, 1, 2, 3],
+            prizes=[5.0, 5.0, 4.0, 4.0, 3.0, 3.0, 3.0, 3.0],
+            num_trees=2,
+            pruning="gw",
+            edge_costs=shared_costs,
+            return_counts=True,
+        )
+        for c in (c_forest_dn, c_forest_sp):
+            assert np.array_equal(c.node_counts, m_forest.node_mask.sum(axis=0))
+            assert np.array_equal(c.edge_counts, m_forest.edge_mask.sum(axis=0))
+            assert np.array_equal(c.objectives, m_forest.objectives)
+            assert np.array_equal(c.component_counts, m_forest.component_counts)
+
+        # Mandatory-terminal Steiner trees (list + CSR sparse)
+        m_st = bs.steiner_tree(
+            terminals=[[0, 2], [1, 3], [0, 2, 3]],
+            edge_costs=per_query_costs,
+            return_masks=True,
+        )
+        c_st = bs.steiner_tree(
+            terminals=[[0, 2], [1, 3], [0, 2, 3]],
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        c_st_sp = bs.steiner_tree_sparse(
+            offsets=[0, 2, 4, 7],
+            terminals=[0, 2, 1, 3, 0, 2, 3],
+            edge_costs=per_query_costs,
+            return_counts=True,
+        )
+        for c in (c_st, c_st_sp):
+            assert np.array_equal(c.node_counts, m_st.node_mask.sum(axis=0))
+            assert np.array_equal(c.edge_counts, m_st.edge_mask.sum(axis=0))
+            assert np.array_equal(c.objectives, m_st.objectives)
+
+        # Empty batch
+        c_empty = bs.prize_collecting_tree(
+            prizes=np.empty((0, 4), dtype=np.float64), return_counts=True
+        )
+        assert len(c_empty) == 0
+        assert np.array_equal(c_empty.node_counts, np.zeros(4, dtype=np.uint32))
+        assert np.array_equal(c_empty.edge_counts, np.zeros(5, dtype=np.uint32))
+        assert c_empty.objectives.shape == (0,)
+
+        # Contradictory return mode combinations raise ValueError
+        with pytest.raises(ValueError, match="return_counts=True"):
+            bs.prize_collecting_tree(
+                prizes=prize_dicts, return_masks=True, return_counts=True
+            )
+        with pytest.raises(ValueError, match="return_counts=True"):
+            bs.prize_collecting_tree(
+                prizes=prize_dicts, return_solution=False, return_counts=True
+            )
+        with pytest.raises(ValueError, match="return_counts=True"):
+            bs.prize_collecting_forest(
+                prizes=prize_dicts,
+                num_trees=1,
+                return_solution=False,
+                return_counts=True,
+            )
+        with pytest.raises(ValueError, match="return_counts=True"):
+            bs.steiner_tree(
+                terminals=[[0, 1]], return_masks=True, return_counts=True
+            )
+
+    # Zero-edge graph
+    g_e0 = Graph.from_arrays([], edge_costs=[], num_nodes=3)
+    bs_e0 = BatchSolver(g_e0, workers=2)
+    c_e0 = bs_e0.prize_collecting_tree(
+        prizes=[[1.0, 5.0, 2.0], [4.0, 0.0, 1.0]],
+        edge_costs=[],
+        return_counts=True,
+    )
+    assert np.array_equal(c_e0.node_counts, [1, 1, 0])
+    assert c_e0.edge_counts.shape == (0,)
+    assert np.array_equal(c_e0.objectives, [3.0, 1.0])

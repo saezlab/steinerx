@@ -16,7 +16,10 @@ mod workspace;
 mod tests;
 
 pub use arborescence::{Arborescence, ArborescenceError};
-pub use batch::{DiBatchSolver, DirectedBatchError, DirectedBatchMasks, DirectedBatchSummary};
+pub use batch::{
+    DiBatchSolver, DirectedBatchCounts, DirectedBatchError, DirectedBatchMasks,
+    DirectedBatchSummary,
+};
 pub use di_solver::DiSolver;
 pub use dual_ascent::{DualAscentError, DualAscentResult, dual_ascent};
 pub use extract::{ExtractError, Extractor, extract_arborescence};

@@ -8,7 +8,7 @@ use steinerx::{BatchError, BatchSolver, EdgeCosts, Pruning, SparsePrizeBatch, Te
 use crate::arrays::{copy_f64_2d_flat, copy_f64_vec, copy_usize_vec, extract_batch_edge_costs};
 use crate::errors::{map_batch_err, with_locked_gil_released};
 use crate::graph::CoreGraph;
-use crate::results::{CoreBatchMasks, CoreBatchSummary, CoreSolution};
+use crate::results::{CoreBatchCounts, CoreBatchMasks, CoreBatchSummary, CoreSolution};
 use crate::solver::parse_pruning;
 
 /// Native reusable multi-worker batch solver bound to a shared [`CoreGraph`].
@@ -258,6 +258,32 @@ impl CoreBatchSolver {
         CoreBatchMasks::from_masks(py, masks)
     }
 
+    #[pyo3(signature = (offsets, nodes, prizes, required_node=None, pruning="strong", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn counts_trees_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreBatchCounts> {
+        let counts = self.run_sparse_prizes(
+            py,
+            offsets,
+            nodes,
+            prizes,
+            edge_costs,
+            pruning,
+            move |guard, batch, costs, pruning| {
+                guard.prize_collecting_trees_sparse_counts(batch, costs, required_node, pruning)
+            },
+        )?;
+        CoreBatchCounts::from_counts(py, counts)
+    }
+
     #[pyo3(signature = (prizes, required_node=None, pruning="strong", edge_costs=None))]
     fn prize_collecting_trees_dense(
         &self,
@@ -331,6 +357,27 @@ impl CoreBatchSolver {
             },
         )?;
         CoreBatchMasks::from_masks(py, masks)
+    }
+
+    #[pyo3(signature = (prizes, required_node=None, pruning="strong", edge_costs=None))]
+    fn counts_trees_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        required_node: Option<usize>,
+        pruning: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreBatchCounts> {
+        let counts = self.run_dense_prizes(
+            py,
+            prizes,
+            edge_costs,
+            pruning,
+            move |guard, flat, rows, costs, pruning| {
+                guard.prize_collecting_trees_dense_counts(flat, rows, costs, required_node, pruning)
+            },
+        )?;
+        CoreBatchCounts::from_counts(py, counts)
     }
 
     #[pyo3(signature = (offsets, nodes, prizes, num_trees, pruning="strong", edge_costs=None))]
@@ -413,6 +460,32 @@ impl CoreBatchSolver {
         CoreBatchMasks::from_masks(py, masks)
     }
 
+    #[pyo3(signature = (offsets, nodes, prizes, num_trees, pruning="strong", edge_costs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn counts_forests_sparse(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        nodes: PyReadonlyArray1<'_, i64>,
+        prizes: PyReadonlyArray1<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreBatchCounts> {
+        let counts = self.run_sparse_prizes(
+            py,
+            offsets,
+            nodes,
+            prizes,
+            edge_costs,
+            pruning,
+            move |guard, batch, costs, pruning| {
+                guard.prize_collecting_forests_sparse_counts(batch, costs, num_trees, pruning)
+            },
+        )?;
+        CoreBatchCounts::from_counts(py, counts)
+    }
+
     #[pyo3(signature = (prizes, num_trees, pruning="strong", edge_costs=None))]
     fn prize_collecting_forests_dense(
         &self,
@@ -478,6 +551,27 @@ impl CoreBatchSolver {
         CoreBatchMasks::from_masks(py, masks)
     }
 
+    #[pyo3(signature = (prizes, num_trees, pruning="strong", edge_costs=None))]
+    fn counts_forests_dense(
+        &self,
+        py: Python<'_>,
+        prizes: PyReadonlyArray2<'_, f64>,
+        num_trees: usize,
+        pruning: &str,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreBatchCounts> {
+        let counts = self.run_dense_prizes(
+            py,
+            prizes,
+            edge_costs,
+            pruning,
+            move |guard, flat, rows, costs, pruning| {
+                guard.prize_collecting_forests_dense_counts(flat, rows, costs, num_trees, pruning)
+            },
+        )?;
+        CoreBatchCounts::from_counts(py, counts)
+    }
+
     #[pyo3(signature = (offsets, terminals, edge_costs=None))]
     fn steiner_trees(
         &self,
@@ -521,5 +615,20 @@ impl CoreBatchSolver {
                 guard.steiner_trees_masks(batch, costs)
             })?;
         CoreBatchMasks::from_masks(py, masks)
+    }
+
+    #[pyo3(signature = (offsets, terminals, edge_costs=None))]
+    fn counts_steiner_trees(
+        &self,
+        py: Python<'_>,
+        offsets: PyReadonlyArray1<'_, i64>,
+        terminals: PyReadonlyArray1<'_, i64>,
+        edge_costs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<CoreBatchCounts> {
+        let counts =
+            self.run_terminals(py, offsets, terminals, edge_costs, |guard, batch, costs| {
+                guard.steiner_trees_counts(batch, costs)
+            })?;
+        CoreBatchCounts::from_counts(py, counts)
     }
 }

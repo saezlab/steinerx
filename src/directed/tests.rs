@@ -2787,6 +2787,133 @@ fn directed_edge_cost_overrides_and_masks_match_fresh_digraph_bit_for_bit() {
             matches!(err, DirectedBatchError::QueryFailed { query_index: 2, .. }),
             "workers={workers} returned {err:?}"
         );
+
+        // DirectedBatchCounts matches mask sums, objectives, dual_bounds, and roots.
+        let counts_dn = dbs
+            .prize_collecting_arborescences_dense_counts(
+                &dense_prizes,
+                num_queries,
+                EdgeCosts::PerQuery(&per_query_costs),
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        let mut exp_nc = vec![0u32; n];
+        let mut exp_ec = vec![0u32; m];
+        for q in 0..num_queries {
+            for (i, &b) in masks.node_mask()[q * n..(q + 1) * n].iter().enumerate() {
+                exp_nc[i] += u32::from(b);
+            }
+            for (i, &b) in masks.edge_mask()[q * m..(q + 1) * m].iter().enumerate() {
+                exp_ec[i] += u32::from(b);
+            }
+        }
+        assert_eq!(counts_dn.len(), num_queries);
+        assert_eq!(counts_dn.num_nodes(), n);
+        assert_eq!(counts_dn.num_edges(), m);
+        assert_eq!(counts_dn.node_counts(), exp_nc.as_slice());
+        assert_eq!(counts_dn.edge_counts(), exp_ec.as_slice());
+        assert_eq!(counts_dn.objectives(), masks.objectives());
+        assert_eq!(counts_dn.dual_bounds(), masks.dual_bounds());
+        assert_eq!(counts_dn.roots(), masks.roots());
+
+        // Sparse prize counts and mandatory Steiner arborescence counts.
+        let mut sp_offsets = vec![0usize];
+        let mut sp_nodes = Vec::new();
+        let mut sp_prizes = Vec::new();
+        let mut term_offsets = vec![0usize];
+        let mut terms = Vec::new();
+        for q in 0..num_queries {
+            for u in 0..n {
+                let p = dense_prizes[q * n + u];
+                if p > 0.0 {
+                    sp_nodes.push(u);
+                    sp_prizes.push(p);
+                    terms.push(u);
+                }
+            }
+            sp_offsets.push(sp_nodes.len());
+            term_offsets.push(terms.len());
+        }
+        let sp_batch = SparsePrizeBatch::new(&sp_offsets, &sp_nodes, &sp_prizes).unwrap();
+        let counts_sp = dbs
+            .prize_collecting_arborescences_sparse_counts(
+                sp_batch,
+                EdgeCosts::PerQuery(&per_query_costs),
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        assert_eq!(counts_sp, counts_dn);
+
+        let term_batch = TerminalBatch::new(&term_offsets, &terms).unwrap();
+        let st_masks = dbs
+            .steiner_arborescences_masks(
+                term_batch,
+                EdgeCosts::PerQuery(&per_query_costs),
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        let st_counts = dbs
+            .steiner_arborescences_counts(
+                term_batch,
+                EdgeCosts::PerQuery(&per_query_costs),
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        let mut exp_st_nc = vec![0u32; n];
+        let mut exp_st_ec = vec![0u32; m];
+        for q in 0..num_queries {
+            for (i, &b) in st_masks.node_mask()[q * n..(q + 1) * n].iter().enumerate() {
+                exp_st_nc[i] += u32::from(b);
+            }
+            for (i, &b) in st_masks.edge_mask()[q * m..(q + 1) * m].iter().enumerate() {
+                exp_st_ec[i] += u32::from(b);
+            }
+        }
+        assert_eq!(st_counts.node_counts(), exp_st_nc.as_slice());
+        assert_eq!(st_counts.edge_counts(), exp_st_ec.as_slice());
+        assert_eq!(st_counts.objectives(), st_masks.objectives());
+        assert_eq!(st_counts.dual_bounds(), st_masks.dual_bounds());
+        assert_eq!(st_counts.roots(), st_masks.roots());
+
+        // Empty batch returns zeroed node/edge count arrays.
+        let empty_counts = dbs
+            .prize_collecting_arborescences_dense_counts(
+                &[],
+                0,
+                EdgeCosts::Default,
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap();
+        assert!(empty_counts.is_empty());
+        assert_eq!(empty_counts.node_counts(), vec![0u32; n].as_slice());
+        assert_eq!(empty_counts.edge_counts(), vec![0u32; m].as_slice());
+
+        // Deterministic lowest failing query index for counts.
+        let err_c = dbs
+            .prize_collecting_arborescences_dense_counts(
+                &dense_prizes,
+                num_queries,
+                EdgeCosts::PerQuery(&bad_pq),
+                &[],
+                RootSpec::Fixed(0),
+                Orientation::Out,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_c,
+                DirectedBatchError::QueryFailed { query_index: 2, .. }
+            ),
+            "workers={workers} returned {err_c:?}"
+        );
     }
 }
 

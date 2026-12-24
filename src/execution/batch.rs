@@ -546,7 +546,6 @@ impl<W: Send> BatchExecutor<W> {
     ///
     /// Intended for associative exact reductions (such as `u32` selection-count
     /// histograms) that produce bit-identical results across all worker counts.
-    #[allow(dead_code)]
     pub(crate) fn run_reduce<A, E, Init, Step, Merge>(
         &mut self,
         num_queries: usize,
@@ -664,12 +663,15 @@ impl<W: Send> BatchExecutor<W> {
         });
 
         let mut first_err: Option<BatchRunError<E>> = None;
-        let mut total = init();
+        let mut total: Option<A> = None;
         for (worker_idx, res) in worker_results {
             match res {
                 Ok(local) => {
                     if first_err.is_none() {
-                        merge(&mut total, local);
+                        match &mut total {
+                            Some(acc) => merge(acc, local),
+                            None => total = Some(local),
+                        }
                     }
                 }
                 Err(err) => {
@@ -689,7 +691,7 @@ impl<W: Send> BatchExecutor<W> {
         if let Some(err) = first_err {
             return Err(err);
         }
-        Ok(total)
+        Ok(total.unwrap_or_else(init))
     }
 }
 

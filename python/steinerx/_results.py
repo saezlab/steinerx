@@ -329,3 +329,53 @@ class BatchMasks:
         if self._component_counts is None:
             self._component_counts = self._core.component_counts
         return self._component_counts
+
+
+class BatchCounts:
+    """Streaming per-vertex and per-edge selection counts returned when ``return_counts=True``."""
+
+    __slots__ = (
+        "_core",
+        "_node_counts",
+        "_edge_counts",
+        "_objectives",
+        "_component_counts",
+    )
+
+    def __init__(self, core_counts: _core.BatchCounts) -> None:
+        self._core = core_counts
+        self._node_counts: Optional[np.ndarray] = None
+        self._edge_counts: Optional[np.ndarray] = None
+        self._objectives: Optional[np.ndarray] = None
+        self._component_counts: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self._core)
+
+    @property
+    def node_counts(self) -> np.ndarray:
+        """Read-only ``uint32`` array of shape ``(num_nodes,)`` counting selections per vertex."""
+        if self._node_counts is None:
+            self._node_counts = self._core.node_counts
+        return self._node_counts
+
+    @property
+    def edge_counts(self) -> np.ndarray:
+        """Read-only ``uint32`` array of shape ``(num_edges,)`` counting selections per edge."""
+        if self._edge_counts is None:
+            self._edge_counts = self._core.edge_counts
+        return self._edge_counts
+
+    @property
+    def objectives(self) -> np.ndarray:
+        """Read-only ``float64`` array of per-query objectives."""
+        if self._objectives is None:
+            self._objectives = self._core.objectives
+        return self._objectives
+
+    @property
+    def component_counts(self) -> np.ndarray:
+        """Read-only ``int64`` array of per-query component counts."""
+        if self._component_counts is None:
+            self._component_counts = self._core.component_counts
+        return self._component_counts

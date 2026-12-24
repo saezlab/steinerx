@@ -9,7 +9,7 @@ import numpy as np
 
 from steinerx import _core
 from steinerx._graph import Graph
-from steinerx._results import BatchMasks, BatchSummary, Solution
+from steinerx._results import BatchCounts, BatchMasks, BatchSummary, Solution
 from steinerx._validation import (
     PruningMethod,
     _coerce_float_1d,
@@ -75,7 +75,10 @@ class BatchSolver:
         cost_arr: Any,
         return_solution: bool,
         return_masks: bool,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
+        if return_counts:
+            return BatchCounts(raw)
         if return_masks:
             return BatchMasks(raw)
         if return_solution:
@@ -104,8 +107,11 @@ class BatchSolver:
         *,
         return_solution: bool,
         return_masks: bool,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
-        if return_masks:
+        return_counts: bool,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
+        if return_counts:
+            fn = self._core.counts_trees_sparse
+        elif return_masks:
             fn = self._core.masks_trees_sparse
         elif return_solution:
             fn = self._core.prize_collecting_trees_sparse
@@ -116,6 +122,7 @@ class BatchSolver:
             cost_arr=cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def _run_forest_sparse(
@@ -129,8 +136,11 @@ class BatchSolver:
         *,
         return_solution: bool,
         return_masks: bool,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
-        if return_masks:
+        return_counts: bool,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
+        if return_counts:
+            fn = self._core.counts_forests_sparse
+        elif return_masks:
             fn = self._core.masks_forests_sparse
         elif return_solution:
             fn = self._core.prize_collecting_forests_sparse
@@ -141,6 +151,7 @@ class BatchSolver:
             cost_arr=cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def _run_steiner_sparse(
@@ -151,8 +162,11 @@ class BatchSolver:
         *,
         return_solution: bool,
         return_masks: bool,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
-        if return_masks:
+        return_counts: bool,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
+        if return_counts:
+            fn = self._core.counts_steiner_trees
+        elif return_masks:
             fn = self._core.masks_steiner_trees
         elif return_solution:
             fn = self._core.steiner_trees
@@ -163,6 +177,7 @@ class BatchSolver:
             cost_arr=cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def prize_collecting_tree(
@@ -174,21 +189,24 @@ class BatchSolver:
         edge_costs: Any = None,
         return_solution: bool = True,
         return_masks: bool = False,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool = False,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
         """Solve a batch of prize-collecting Steiner tree problems.
 
         ``prizes`` may be a sequence of per-query ``dict`` prize mappings or a
         2D array of shape ``(num_queries, num_nodes)``. ``edge_costs`` may be
         ``None`` (graph defaults), a 1D array of shape ``(num_edges,)`` shared
         across all queries, or a 2D array of shape ``(num_queries, num_edges)``.
-        Set ``return_masks=True`` to return dense binary :class:`BatchMasks`
-        arrays without allocating per-query :class:`Solution` objects, or
-        ``return_solution=False`` to return compact :class:`BatchSummary` arrays
-        (combining ``return_masks=True`` with ``return_solution=False`` raises
-        ``ValueError``).
+        Set ``return_counts=True`` to stream per-vertex and per-edge selection
+        counts into :class:`BatchCounts` without materializing per-query masks,
+        ``return_masks=True`` to return dense binary :class:`BatchMasks` arrays,
+        or ``return_solution=False`` to return compact :class:`BatchSummary`
+        arrays. These alternative return modes are mutually exclusive.
         """
         _validate_batch_return_mode(
-            return_solution=return_solution, return_masks=return_masks
+            return_solution=return_solution,
+            return_masks=return_masks,
+            return_counts=return_counts,
         )
         pruning_mode = _validate_pruning(pruning)
         req_idx = self._graph._resolve_required_node(required_node)
@@ -204,9 +222,12 @@ class BatchSolver:
                 cost_arr,
                 return_solution=return_solution,
                 return_masks=return_masks,
+                return_counts=return_counts,
             )
         mat = _coerce_float_2d(prizes, "prizes")
-        if return_masks:
+        if return_counts:
+            fn = self._core.counts_trees_dense
+        elif return_masks:
             fn = self._core.masks_trees_dense
         elif return_solution:
             fn = self._core.prize_collecting_trees_dense
@@ -217,6 +238,7 @@ class BatchSolver:
             cost_arr=cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def prize_collecting_tree_sparse(
@@ -230,10 +252,13 @@ class BatchSolver:
         edge_costs: Any = None,
         return_solution: bool = True,
         return_masks: bool = False,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool = False,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
         """Solve a CSR-encoded sparse batch ``(offsets, nodes, prizes)`` of tree problems."""
         _validate_batch_return_mode(
-            return_solution=return_solution, return_masks=return_masks
+            return_solution=return_solution,
+            return_masks=return_masks,
+            return_counts=return_counts,
         )
         pruning_mode = _validate_pruning(pruning)
         req_idx = self._graph._resolve_required_node(required_node)
@@ -248,6 +273,7 @@ class BatchSolver:
             cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def prize_collecting_forest(
@@ -259,10 +285,13 @@ class BatchSolver:
         edge_costs: Any = None,
         return_solution: bool = True,
         return_masks: bool = False,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool = False,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
         """Solve a batch of prize-collecting Steiner forest problems."""
         _validate_batch_return_mode(
-            return_solution=return_solution, return_masks=return_masks
+            return_solution=return_solution,
+            return_masks=return_masks,
+            return_counts=return_counts,
         )
         pruning_mode = _validate_pruning(pruning)
         k = _coerce_nonneg_int(num_trees, "num_trees")
@@ -278,9 +307,12 @@ class BatchSolver:
                 cost_arr,
                 return_solution=return_solution,
                 return_masks=return_masks,
+                return_counts=return_counts,
             )
         mat = _coerce_float_2d(prizes, "prizes")
-        if return_masks:
+        if return_counts:
+            fn = self._core.counts_forests_dense
+        elif return_masks:
             fn = self._core.masks_forests_dense
         elif return_solution:
             fn = self._core.prize_collecting_forests_dense
@@ -291,6 +323,7 @@ class BatchSolver:
             cost_arr=cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def prize_collecting_forest_sparse(
@@ -304,10 +337,13 @@ class BatchSolver:
         edge_costs: Any = None,
         return_solution: bool = True,
         return_masks: bool = False,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool = False,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
         """Solve a CSR-encoded sparse batch ``(offsets, nodes, prizes)`` of forest problems."""
         _validate_batch_return_mode(
-            return_solution=return_solution, return_masks=return_masks
+            return_solution=return_solution,
+            return_masks=return_masks,
+            return_counts=return_counts,
         )
         pruning_mode = _validate_pruning(pruning)
         k = _coerce_nonneg_int(num_trees, "num_trees")
@@ -322,6 +358,7 @@ class BatchSolver:
             cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def steiner_tree(
@@ -331,10 +368,13 @@ class BatchSolver:
         edge_costs: Any = None,
         return_solution: bool = True,
         return_masks: bool = False,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool = False,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
         """Solve a batch of mandatory-terminal Steiner tree queries via Mehlhorn's algorithm."""
         _validate_batch_return_mode(
-            return_solution=return_solution, return_masks=return_masks
+            return_solution=return_solution,
+            return_masks=return_masks,
+            return_counts=return_counts,
         )
         offsets, flat_terminals = self._graph._resolve_terminal_batch(terminals)
         cost_arr = _coerce_optional_batch_edge_costs(edge_costs)
@@ -344,6 +384,7 @@ class BatchSolver:
             cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
 
     def steiner_tree_sparse(
@@ -354,10 +395,13 @@ class BatchSolver:
         edge_costs: Any = None,
         return_solution: bool = True,
         return_masks: bool = False,
-    ) -> Union[list[Solution], BatchSummary, BatchMasks]:
+        return_counts: bool = False,
+    ) -> Union[list[Solution], BatchSummary, BatchMasks, BatchCounts]:
         """Solve a CSR-encoded ``(offsets, terminals)`` batch of Steiner tree queries."""
         _validate_batch_return_mode(
-            return_solution=return_solution, return_masks=return_masks
+            return_solution=return_solution,
+            return_masks=return_masks,
+            return_counts=return_counts,
         )
         off_arr = _coerce_int_1d(offsets, "offsets")
         term_arr = _coerce_int_1d(terminals, "terminals")
@@ -368,4 +412,5 @@ class BatchSolver:
             cost_arr,
             return_solution=return_solution,
             return_masks=return_masks,
+            return_counts=return_counts,
         )
